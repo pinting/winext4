@@ -7,9 +7,9 @@
 
 #include "e4_int.h"
 
-/* until the write path exists every mount is read-only */
+/* a build can still be made read-only */
 #ifndef E4_WRITE_SUPPORT
-#define E4_WRITE_SUPPORT 0
+#define E4_WRITE_SUPPORT 1
 #endif
 
 uint64_t e4_sb_blocks(const struct e4_super *sb) {
@@ -167,7 +167,53 @@ int e4_corrupt(struct e4_fs *fs, const char *what, uint64_t where) {
     __atomic_add_fetch(&fs->corrupt_count, 1, __ATOMIC_RELAXED);
     E4_ERR("corruption: %s (%llu)", what, (unsigned long long)where);
     e4_os_corrupt(fs->dev, what, where);
+    if (!fs->readonly) {
+        /* recorded in the superblock with the next commit (Linux: __ext4_error) */
+        fs->err_what = what;
+        fs->err_where = where;
+        __atomic_store_n(&fs->err_pending, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELEASE);
+    }
     return E4_ERR_CORRUPT;
+}
+
+/* the counters and error records into the in-memory superblock; sb_lock held */
+void e4_super_update(struct e4_fs *fs) {
+    int64_t sec;
+    uint32_t nsec;
+    e4_os_now(&sec, &nsec);
+    if (fs->alloc_lock) {
+        e4_os_lock_shared(fs->alloc_lock);
+        uint64_t freeb = e4_min(fs->free_clusters << fs->cluster_bits, fs->blocks);
+        fs->sb.s_free_blocks_count_lo = (uint32_t)freeb;
+        if (fs->incompat & E4_INCOMPAT_64BIT)
+            fs->sb.s_free_blocks_count_hi = (uint32_t)(freeb >> 32);
+        fs->sb.s_free_inodes_count = (uint32_t)fs->free_inodes;
+        e4_os_unlock(fs->alloc_lock);
+    }
+    if (__atomic_exchange_n(&fs->err_pending, 0, __ATOMIC_ACQ_REL)) {
+        struct e4_super *sb = &fs->sb;
+        sb->s_state |= E4_ERROR_FS;
+        sb->s_error_count++;
+        if (!sb->s_first_error_time) {
+            sb->s_first_error_time = (uint32_t)sec;
+            sb->s_first_error_time_hi = (uint8_t)(sec >> 32);
+            sb->s_first_error_block = fs->err_where;
+            e4_memset(sb->s_first_error_func, 0, sizeof(sb->s_first_error_func));
+            e4_strlcpy((char *)sb->s_first_error_func, fs->err_what ? fs->err_what : "?", sizeof(sb->s_first_error_func));
+            sb->s_first_error_errcode = 117; /* EUCLEAN, as Linux records corruption */
+        }
+        sb->s_last_error_time = (uint32_t)sec;
+        sb->s_last_error_time_hi = (uint8_t)(sec >> 32);
+        sb->s_last_error_block = fs->err_where;
+        e4_memset(sb->s_last_error_func, 0, sizeof(sb->s_last_error_func));
+        e4_strlcpy((char *)sb->s_last_error_func, fs->err_what ? fs->err_what : "?", sizeof(sb->s_last_error_func));
+        sb->s_last_error_errcode = 117;
+        fs->mount_state |= E4_ERROR_FS;
+    }
+    fs->sb.s_wtime = (uint32_t)sec;
+    fs->sb.s_wtime_hi = (uint8_t)(sec >> 32);
+    fs->sb.s_kbytes_written = fs->kbytes_written;
 }
 
 /* ------------------------------------------------------------------------
@@ -345,6 +391,11 @@ static void geometry(struct e4_fs *fs) {
 }
 
 static void fs_free(struct e4_fs *fs) {
+    e4_orphan_free(fs);
+    e4_quota_free(fs);
+    e4_jw_free(fs);
+    e4_tx_free(fs);
+    e4_alloc_free(fs);
     gdt_release(fs);
     e4_bc_free(fs);
     if (fs->icache_lock)
@@ -353,6 +404,84 @@ static void fs_free(struct e4_fs *fs) {
     if (fs->sb_lock)
         e4_os_lock_free(fs->sb_lock);
     e4_os_free(fs);
+}
+
+/* gives up writing for the rest of the mount */
+static void go_readonly(struct e4_fs *fs, const char *why) {
+    e4_mmp_stop(fs);
+    e4_jw_free(fs);
+    fs->readonly = true;
+    e4_strlcpy(fs->ro_reason, why, sizeof(fs->ro_reason));
+    E4_WARN("read-only: %s", why);
+}
+
+/* the read-write part of mounting: journal writer, allocator, MMP, orphans, mount state */
+static int mount_rw(struct e4_fs *fs, const struct e4_mount_opts *opts) {
+    char reason[96] = "";
+    int err;
+
+    if (opts && opts->commit_sec)
+        fs->commit_ms = opts->commit_sec * 1000;
+    err = e4_tx_init(fs);
+    if (!err)
+        err = e4_alloc_init(fs);
+    if (err)
+        return err;
+    err = e4_jw_init(fs, reason, sizeof(reason));
+    if (!err)
+        err = e4_quota_init(fs, reason, sizeof(reason));
+    if (!err)
+        err = e4_mmp_start(fs, reason, sizeof(reason));
+    if (!err) {
+        err = e4_orphan_init(fs);
+        if (err)
+            e4_snprintf(reason, sizeof(reason), "the orphan file is damaged");
+    }
+    if (err == E4_ERR_NOMEM)
+        return err;
+    if (err) {
+        go_readonly(fs, reason[0] ? reason : e4_strerror(err));
+        return 0;
+    }
+
+    /* Linux's ext4_setup_super */
+    int64_t sec;
+    uint32_t nsec;
+    e4_os_now(&sec, &nsec);
+    e4_os_lock_excl(fs->sb_lock);
+    fs->mount_state = fs->sb.s_state;
+    if (!(fs->sb.s_state & E4_VALID_FS))
+        E4_WARN("mounting a volume that wasn't checked after an unclean shutdown (e2fsck recommended)");
+    if (fs->sb.s_state & E4_ERROR_FS)
+        E4_WARN("the volume has errors recorded (e2fsck recommended)");
+    if (!fs->jw)
+        fs->sb.s_state &= ~E4_VALID_FS;
+    fs->sb.s_mnt_count++;
+    fs->sb.s_mtime = (uint32_t)sec;
+    fs->sb.s_mtime_hi = (uint8_t)(sec >> 32);
+    if (fs->jw) {
+        fs->sb.s_feature_incompat |= E4_INCOMPAT_RECOVER;
+        fs->incompat |= E4_INCOMPAT_RECOVER;
+    }
+    fs->kbytes_written = fs->sb.s_kbytes_written;
+    e4_super_update(fs);
+    err = e4_super_write(fs);
+    e4_os_unlock(fs->sb_lock);
+    if (!err)
+        err = e4_os_flush(fs->dev);
+    if (err) {
+        e4_write_failed(fs, err, "writing the superblock");
+        go_readonly(fs, "the superblock can't be written");
+        return 0;
+    }
+    err = e4_orphan_recover(fs);
+    if (!err)
+        err = e4_commit(fs);
+    if (err && err != E4_ERR_NOMEM) {
+        E4_WARN("finishing orphans failed (%s)", e4_strerror(err));
+        err = 0; /* the volume stays mounted; a write error already made it read-only */
+    }
+    return err;
 }
 
 int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4_mount_opts *opts,
@@ -469,6 +598,14 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
         goto fail;
     }
 
+    if (!fs->readonly) {
+        err = mount_rw(fs, opts);
+        if (err) {
+            e4_snprintf(why, why_len, "%s", e4_strerror(err));
+            goto fail;
+        }
+    }
+
     if (fs->readonly)
         e4_strlcpy(why, fs->ro_reason, why_len);
     E4_LOG("mounted %s: %llu blocks of %u bytes, %u groups, features 0x%x/0x%x/0x%x%s%s", fs->readonly ? "read-only" : "read-write",
@@ -485,6 +622,34 @@ fail:
 }
 
 int e4_unmount(struct e4_fs *fs) {
+    int err = 0;
+    e4_orphan_free(fs);
+    if (!fs->readonly && fs->tx_lock) {
+        err = e4_commit(fs);
+        if (!err && !fs->write_error) {
+            /* clean: the state from before the mount, no recovery needed */
+            e4_os_lock_excl(fs->sb_lock);
+            e4_super_update(fs);
+            fs->sb.s_state = fs->mount_state | (fs->sb.s_state & E4_ERROR_FS);
+            if (fs->jw)
+                fs->sb.s_state |= E4_VALID_FS & fs->mount_state;
+            else if (!(fs->sb.s_state & E4_ERROR_FS))
+                fs->sb.s_state |= fs->mount_state & E4_VALID_FS;
+            fs->sb.s_feature_incompat &= ~E4_INCOMPAT_RECOVER;
+            fs->incompat &= ~E4_INCOMPAT_RECOVER;
+            if (!fs->sb.s_last_orphan && !fs->orphans) {
+                fs->sb.s_feature_ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
+                fs->ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
+            }
+            err = e4_super_write(fs);
+            e4_os_unlock(fs->sb_lock);
+            if (!err)
+                err = e4_os_flush(fs->dev);
+        }
+        e4_mmp_stop(fs);
+    }
+    e4_jw_free(fs);
+    e4_quota_free(fs);
     if (fs->icount)
         E4_WARN("unmount with %u inodes still referenced", fs->icount);
     /* inodes still cached without references */
@@ -502,7 +667,46 @@ int e4_unmount(struct e4_fs *fs) {
     }
     e4_os_unlock(fs->icache_lock);
     fs_free(fs);
-    return 0;
+    return err;
+}
+
+int e4_set_label(struct e4_fs *fs, const char *label, unsigned len) {
+    int err = e4_writable(fs);
+    if (err)
+        return err;
+    if (len > E4_LABEL_MAX)
+        return E4_ERR_NAMETOOLONG;
+    e4_os_lock_excl(fs->sb_lock);
+    e4_memset(fs->sb.s_volume_name, 0, sizeof(fs->sb.s_volume_name));
+    e4_memcpy(fs->sb.s_volume_name, label, len);
+    fs->sb_dirty = 1;
+    e4_os_unlock(fs->sb_lock);
+    err = e4_commit(fs);
+    if (err)
+        return err;
+    /* the backup copies too (Linux updates them when the label changes) */
+    uint8_t *blk = e4_os_alloc(fs->block_size);
+    if (!blk)
+        return E4_ERR_NOMEM;
+    for (uint32_t g = 1; g < fs->groups && !err; g++) {
+        if (!e4_group_has_super(fs, g))
+            continue;
+        uint64_t b = e4_group_first_block(fs, g);
+        err = e4_dev_read(fs, b, 1, blk);
+        if (err)
+            break;
+        struct e4_super *bs = (struct e4_super *)blk;
+        if (bs->s_magic != E4_SUPER_MAGIC)
+            continue; /* not a backup we know: leave it */
+        e4_memcpy(bs->s_volume_name, fs->sb.s_volume_name, sizeof(bs->s_volume_name));
+        if (fs->csum)
+            bs->s_checksum = e4_csum_super(bs);
+        err = e4_dev_write(fs, b, 1, blk, 0);
+    }
+    e4_os_free(blk);
+    if (!err)
+        err = e4_os_flush(fs->dev);
+    return err;
 }
 
 bool e4_readonly(struct e4_fs *fs) { return fs->readonly; }
@@ -520,6 +724,12 @@ void e4_statfs(struct e4_fs *fs, struct e4_statfs *st) {
     st->block_size = fs->block_size;
     st->cluster_size = fs->block_size << fs->cluster_bits;
     st->blocks = fs->blocks;
+    if (fs->alloc_lock) {
+        e4_os_lock_shared(fs->alloc_lock);
+        uint64_t res = fs->reserved_clusters;
+        e4_os_unlock(fs->alloc_lock);
+        free_clusters = free_clusters > res ? free_clusters - res : 0;
+    }
     st->free_blocks = e4_min(free_clusters << fs->cluster_bits, fs->blocks);
     uint64_t r = e4_sb_r_blocks(&fs->sb);
     st->avail_blocks = st->free_blocks > r ? st->free_blocks - r : 0;

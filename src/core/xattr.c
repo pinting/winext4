@@ -260,3 +260,575 @@ int e4_inline_read(struct e4_inode *in, uint32_t off, void *buf, uint32_t len) {
         e4_memcpy(out, v + (off - E4_MIN_INLINE_DATA_SIZE), len);
     return 0;
 }
+
+/* ------------------------------------------------------------------------
+ * Writing. An inode's xattrs are read into a list, changed, and laid out again: in the
+ * inode first (system.data always there), the rest in an xattr block sorted like Linux
+ * sorts them, values too large for a block in EA inodes (ea_inode). A block shared with
+ * other inodes (h_refcount > 1) is never changed: the inode gets a new one. Hashes as
+ * Linux's ext4_xattr_hash_entry and ext4_xattr_rehash.
+ * ------------------------------------------------------------------------ */
+
+struct xa {
+    uint8_t index, nlen;
+    char name[255];
+    uint32_t vsize;
+    uint8_t *value;     /* NULL: in an EA inode */
+    uint32_t inum;
+    uint32_t hash;      /* e_hash as read (EA inode entries keep theirs) */
+    bool from_block;
+};
+
+struct xlist {
+    struct xa *a;
+    unsigned n, cap;
+};
+
+static void xlist_free(struct xlist *l) {
+    for (unsigned i = 0; i < l->n; i++)
+        e4_os_free(l->a[i].value);
+    e4_os_free(l->a);
+    l->a = NULL;
+    l->n = l->cap = 0;
+}
+
+static struct xa *xlist_add(struct xlist *l) {
+    if (l->n == l->cap) {
+        unsigned nc = l->cap ? l->cap * 2 : 8;
+        struct xa *na = e4_os_zalloc(nc * sizeof(*na));
+        if (!na)
+            return NULL;
+        if (l->n)
+            e4_memcpy(na, l->a, l->n * sizeof(*na));
+        e4_os_free(l->a);
+        l->a = na;
+        l->cap = nc;
+    }
+    struct xa *x = &l->a[l->n++];
+    e4_memset(x, 0, sizeof(*x));
+    return x;
+}
+
+static int collect_one(void *ctx, struct e4_inode *in, const struct xregion *r, const struct e4_xattr_entry *e) {
+    (void)in;
+    struct xlist *l = ctx;
+    struct xa *x = xlist_add(l);
+    if (!x)
+        return E4_ERR_NOMEM;
+    x->index = e->e_name_index;
+    x->nlen = e->e_name_len;
+    e4_memcpy(x->name, e->e_name, e->e_name_len);
+    x->vsize = e->e_value_size;
+    x->inum = e->e_value_inum;
+    x->hash = e->e_hash;
+    x->from_block = r->first != r->vbase;
+    if (!x->inum) {
+        x->value = e4_os_alloc(x->vsize ? x->vsize : 1);
+        if (!x->value)
+            return E4_ERR_NOMEM;
+        e4_memcpy(x->value, r->vbase + e->e_value_offs, x->vsize);
+    }
+    return 0;
+}
+
+static uint32_t hash_entry(const char *name, unsigned nlen, const uint8_t *value, uint32_t vsize) {
+    uint32_t h = 0;
+    for (unsigned i = 0; i < nlen; i++)
+        h = (h << 5) ^ (h >> 27) ^ (uint8_t)name[i];
+    for (uint32_t i = 0; i < vsize; i += 4) {
+        uint8_t w[4] = {0, 0, 0, 0};
+        e4_memcpy(w, value + i, e4_min(4u, vsize - i));
+        h = (h << 16) ^ (h >> 16) ^ e4_le32(w);
+    }
+    return h;
+}
+
+static uint32_t hash_ea_entry(const char *name, unsigned nlen, uint32_t ea_hash) {
+    uint8_t w[4];
+    e4_memcpy(w, &ea_hash, 4);
+    return hash_entry(name, nlen, w, 4);
+}
+
+static bool xa_is_data(const struct xa *x) {
+    return x->index == E4_XATTR_INDEX_SYSTEM && x->nlen == 4 && !e4_memcmp(x->name, "data", 4);
+}
+
+static uint32_t entry_bytes(const struct xa *x) {
+    return E4_XATTR_ENTRY_SIZE(x->nlen) + (x->inum ? 0 : E4_XATTR_PAD(x->vsize));
+}
+
+/* Linux's block entry order: index, name length, name */
+static int xa_cmp(const struct xa *a, const struct xa *b) {
+    if (a->index != b->index)
+        return a->index - b->index;
+    if (a->nlen != b->nlen)
+        return a->nlen - b->nlen;
+    return e4_memcmp(a->name, b->name, a->nlen);
+}
+
+/* writes entries into a region: entries from first, values from end down (offsets from
+ * vbase); returns the bytes left or -1 */
+static void lay_out(struct e4_fs *fs, uint8_t *first, uint8_t *end, uint8_t *vbase, struct xa **v, unsigned n,
+                    bool block) {
+    (void)fs;
+    uint8_t *p = first, *vend = end;
+    for (unsigned i = 0; i < n; i++) {
+        struct xa *x = v[i];
+        struct e4_xattr_entry *e = (void *)p;
+        e->e_name_len = x->nlen;
+        e->e_name_index = x->index;
+        e->e_value_inum = x->inum;
+        e->e_value_size = x->vsize;
+        e4_memcpy(e->e_name, x->name, x->nlen);
+        if (x->inum) {
+            e->e_value_offs = 0;
+            e->e_hash = x->hash;
+        } else {
+            uint32_t pad = E4_XATTR_PAD(x->vsize);
+            if (x->vsize) {
+                vend -= pad;
+                e4_memset(vend, 0, pad);
+                e4_memcpy(vend, x->value, x->vsize);
+                e->e_value_offs = (uint16_t)(vend - vbase);
+            } else
+                e->e_value_offs = 0;
+            e->e_hash = block ? hash_entry(x->name, x->nlen, x->value, x->vsize) : 0;
+        }
+        p += E4_XATTR_ENTRY_SIZE(x->nlen);
+    }
+    e4_memset(p, 0, 4); /* terminator */
+}
+
+static uint32_t ea_ref_get(struct e4_inode *ea) {
+    struct e4_inode_raw *r = e4_raw(ea);
+    return r->i_version_lo; /* the high half (i_ctime) is 0 below 2^32 references */
+}
+
+static void ea_ref_set(struct e4_inode *ea, uint64_t ref) {
+    struct e4_inode_raw *r = e4_raw(ea);
+    r->i_ctime = (uint32_t)(ref >> 32);
+    r->i_version_lo = (uint32_t)ref;
+}
+
+/* drops one reference to an EA inode; frees it at zero (inside the handle) */
+static int ea_inode_put(struct e4_tx *h, struct e4_inode *parent, uint32_t ino) {
+    struct e4_inode *ea;
+    int err = e4_iget(parent->fs, ino, &ea);
+    if (err)
+        return err == E4_ERR_NOENT ? 0 : err;
+    if (!(ea->flags & E4_EA_INODE_FL)) {
+        e4_iput(ea);
+        return e4_corrupt(parent->fs, "xattr value inode", ino);
+    }
+    uint64_t ref = ((uint64_t)e4_raw(ea)->i_ctime << 32) | ea_ref_get(ea);
+    if (ref > 1) {
+        ea_ref_set(ea, ref - 1);
+        err = e4_inode_write(h, ea);
+        e4_iput(ea);
+        return err;
+    }
+    /* the last reference: free its blocks and number now (small values: one handle) */
+    uint32_t budget = 1u << 20;
+    if (ea->flags & E4_EXTENTS_FL)
+        err = e4_ext_remove(h, ea, 0, UINT32_MAX, false, &budget);
+    else
+        err = e4_ind_remove(h, ea, 0, UINT32_MAX, &budget);
+    if (err > 0)
+        err = 0;
+    if (!err) {
+        e4_raw(ea)->i_links_count = 0;
+        int64_t s;
+        uint32_t ns;
+        e4_os_now(&s, &ns);
+        e4_raw(ea)->i_dtime = (uint32_t)s;
+        ea->size = 0;
+        ea->dying = true; /* iput must not evict it again */
+        err = e4_inode_write(h, ea);
+    }
+    if (!err) {
+        e4_quota_charge(ea, 0, -1);
+        err = e4_free_inode_nr(h, ino, false);
+    }
+    e4_iput(ea);
+    return err;
+}
+
+static int ea_inode_get(struct e4_tx *h, struct e4_inode *parent, uint32_t ino) {
+    struct e4_inode *ea;
+    int err = e4_iget(parent->fs, ino, &ea);
+    if (err)
+        return err;
+    uint64_t ref = ((uint64_t)e4_raw(ea)->i_ctime << 32) | ea_ref_get(ea);
+    ea_ref_set(ea, ref + 1);
+    err = e4_inode_write(h, ea);
+    e4_iput(ea);
+    return err;
+}
+
+/* a new EA inode holding value (Linux: ext4_xattr_inode_create) */
+static int ea_inode_new(struct e4_tx *h, struct e4_inode *parent, const uint8_t *value, uint32_t vsize, uint32_t *ino,
+                        uint32_t *hash) {
+    struct e4_fs *fs = parent->fs;
+    struct e4_inode *ea;
+    int err = e4_inode_new(h, NULL, E4_S_IFREG | 0600, e4_inode_uid(parent), e4_inode_gid(parent), &ea);
+    if (err)
+        return err;
+    ea->flags = (ea->flags & E4_EXTENTS_FL) | E4_EA_INODE_FL;
+    e4_raw(ea)->i_links_count = 1;
+    uint32_t bs = fs->block_size;
+    uint8_t *blk = e4_os_alloc(bs);
+    if (!blk)
+        err = E4_ERR_NOMEM;
+    for (uint32_t off = 0; !err && off < vsize;) {
+        struct e4_map m;
+        err = e4_map_alloc(h, ea, off >> fs->block_bits, (vsize - off + bs - 1) >> fs->block_bits, false, &m);
+        for (uint32_t i = 0; !err && i < m.len && off < vsize; i++) {
+            uint32_t n = e4_min(bs, vsize - off);
+            e4_memset(blk, 0, bs);
+            e4_memcpy(blk, value + off, n);
+            err = e4_dev_write(fs, m.pblk + i, 1, blk, 0);
+            off += n;
+        }
+    }
+    e4_os_free(blk);
+    if (!err) {
+        ea->size = vsize;
+        *hash = e4_crc32c(fs->csum_seed, value, vsize);
+        e4_raw(ea)->i_atime = *hash;
+        ea_ref_set(ea, 1);
+        err = e4_inode_write(h, ea);
+    }
+    if (err) {
+        e4_inode_discard(h, ea);
+        return err;
+    }
+    *ino = ea->ino;
+    e4_iput(ea);
+    return 0;
+}
+
+/* the block's reference: decrement a shared one, free one of ours */
+static int release_block(struct e4_tx *h, struct e4_inode *in, uint64_t blk) {
+    struct e4_fs *fs = in->fs;
+    struct e4_buf *b;
+    int err = e4_bread(fs, blk, &b);
+    if (err)
+        return err;
+    struct e4_xattr_header *xh = (void *)b->data;
+    if (xh->h_magic != E4_XATTR_MAGIC) {
+        e4_brelse(b);
+        return e4_corrupt(fs, "xattr block header", blk);
+    }
+    if (xh->h_refcount > 1) {
+        xh->h_refcount--;
+        if (fs->csum)
+            xh->h_checksum = e4_csum_xattr_block(fs, blk, b->data);
+        err = e4_tx_dirty(h, b);
+        e4_brelse(b);
+        /* this inode no longer pays for it */
+        uint64_t sect = (uint64_t)fs->block_size << fs->cluster_bits >> 9;
+        uint64_t cur = e4_inode_iblocks(in);
+        e4_inode_set_iblocks(in, cur > sect ? cur - sect : 0);
+        e4_quota_charge(in, -(int64_t)(sect << 9), 0);
+        return err;
+    }
+    /* EA inodes referenced only from this block */
+    struct xregion r = {b->data + sizeof(*xh), b->data + fs->block_size, b->data, NULL};
+    err = check_region(in, &r);
+    for (const uint8_t *p = r.first; !err && e4_le32(p) != 0;) {
+        const struct e4_xattr_entry *e = (const void *)p;
+        if (e->e_value_inum)
+            err = ea_inode_put(h, in, e->e_value_inum);
+        p += E4_XATTR_ENTRY_SIZE(e->e_name_len);
+    }
+    e4_brelse(b);
+    if (!err)
+        err = e4_free_blocks(h, in, blk, 1);
+    return err;
+}
+
+static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uint64_t old_block, bool old_shared) {
+    struct e4_fs *fs = in->fs;
+    uint32_t istart = E4_GOOD_OLD_INODE_SIZE + in->extra_isize;
+    bool has_ibody = fs->inode_size > E4_GOOD_OLD_INODE_SIZE && istart + 8 <= fs->inode_size;
+    uint32_t iroom = has_ibody ? fs->inode_size - istart - 4 - 4 : 0; /* magic, terminator */
+    uint32_t broom = fs->block_size - sizeof(struct e4_xattr_header) - 4;
+    struct xa **iv = NULL, **bv = NULL;
+    unsigned ni = 0, nb = 0;
+    int err = 0;
+
+    iv = e4_os_alloc((l->n + 1) * sizeof(*iv));
+    bv = e4_os_alloc((l->n + 1) * sizeof(*bv));
+    if (!iv || !bv) {
+        err = E4_ERR_NOMEM;
+        goto out;
+    }
+    /* system.data first, into the inode */
+    uint32_t iused = 0, bused = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (unsigned i = 0; i < l->n; i++) {
+            struct xa *x = &l->a[i];
+            if (xa_is_data(x) != (pass == 0))
+                continue;
+            uint32_t need = entry_bytes(x);
+            if (iused + need <= iroom) {
+                iv[ni++] = x;
+                iused += need;
+            } else if (pass == 0) {
+                err = E4_ERR_NOSPC;
+                goto out;
+            } else
+                bv[nb++] = x;
+        }
+    for (unsigned i = 0; i < nb; i++)
+        bused += entry_bytes(bv[i]);
+    /* too much for the block: the largest values move to EA inodes */
+    while (bused > broom) {
+        struct xa *big = NULL;
+        for (unsigned i = 0; i < nb; i++)
+            if (!bv[i]->inum && (!big || bv[i]->vsize > big->vsize))
+                big = bv[i];
+        if (!big || !(fs->incompat & E4_INCOMPAT_EA_INODE) || big->vsize <= 64) {
+            err = E4_ERR_NOSPC;
+            goto out;
+        }
+        uint32_t ino, hash;
+        err = ea_inode_new(h, in, big->value, big->vsize, &ino, &hash);
+        if (err)
+            goto out;
+        bused -= E4_XATTR_PAD(big->vsize);
+        big->inum = ino;
+        big->hash = hash_ea_entry(big->name, big->nlen, hash);
+        e4_os_free(big->value);
+        big->value = NULL;
+    }
+    /* sort the block's entries */
+    for (unsigned i = 1; i < nb; i++) {
+        struct xa *t = bv[i];
+        unsigned j = i;
+        while (j > 0 && xa_cmp(bv[j - 1], t) > 0) {
+            bv[j] = bv[j - 1];
+            j--;
+        }
+        bv[j] = t;
+    }
+
+    /* the inode's region */
+    if (has_ibody) {
+        uint8_t *start = in->raw + istart;
+        e4_memset(start, 0, fs->inode_size - istart);
+        if (ni) {
+            uint32_t magic = E4_XATTR_MAGIC;
+            e4_memcpy(start, &magic, 4);
+            lay_out(fs, start + 4, in->raw + fs->inode_size, start + 4, iv, ni, false);
+        }
+    }
+    /* the block */
+    uint64_t blk = 0;
+    if (nb) {
+        struct e4_buf *b;
+        if (old_block && !old_shared) {
+            blk = old_block;
+            err = e4_bread(fs, blk, &b);
+        } else {
+            uint32_t got;
+            uint64_t goal = old_block ? old_block : e4_data_goal(in);
+            goal &= ~(uint64_t)((1u << fs->cluster_bits) - 1);
+            err = e4_new_blocks(h, in, goal, 1, true, &blk, &got);
+            if (!err) {
+                err = e4_bnew(fs, blk, &b);
+                if (err)
+                    e4_free_blocks(h, in, blk, 1);
+            }
+        }
+        if (err)
+            goto out;
+        e4_memset(b->data, 0, fs->block_size);
+        struct e4_xattr_header *xh = (void *)b->data;
+        xh->h_magic = E4_XATTR_MAGIC;
+        xh->h_refcount = 1;
+        xh->h_blocks = 1;
+        lay_out(fs, b->data + sizeof(*xh), b->data + fs->block_size, b->data, bv, nb, true);
+        uint32_t hash = 0;
+        for (const uint8_t *p = b->data + sizeof(*xh); e4_le32(p) != 0;) {
+            const struct e4_xattr_entry *e = (const void *)p;
+            if (!e->e_hash) {
+                hash = 0;
+                break;
+            }
+            hash = (hash << 16) ^ (hash >> 16) ^ e->e_hash;
+            p += E4_XATTR_ENTRY_SIZE(e->e_name_len);
+        }
+        xh->h_hash = hash;
+        if (fs->csum)
+            xh->h_checksum = e4_csum_xattr_block(fs, blk, b->data);
+        __atomic_or_fetch(&b->flags, E4_BUF_VERIFIED, __ATOMIC_RELAXED);
+        err = e4_tx_dirty(h, b);
+        e4_brelse(b);
+        if (err)
+            goto out;
+    }
+    if (old_block && (old_shared || !nb))
+        err = old_shared ? release_block(h, in, old_block) : e4_free_blocks(h, in, old_block, 1);
+    if (!err) {
+        in->file_acl = blk;
+        if (nb && !(fs->compat & E4_COMPAT_EXT_ATTR)) {
+            e4_os_lock_excl(fs->sb_lock);
+            fs->sb.s_feature_compat |= E4_COMPAT_EXT_ATTR;
+            fs->compat |= E4_COMPAT_EXT_ATTR;
+            fs->sb_dirty = 1;
+            e4_os_unlock(fs->sb_lock);
+        }
+        err = e4_inode_write(h, in);
+    }
+out:
+    e4_os_free(iv);
+    e4_os_free(bv);
+    return err;
+}
+
+/* what an inode pays for the values of its entries that live in EA inodes, in 512-byte
+ * sectors: like Linux (ext4_xattr_inode_alloc_quota) and e2fsck, the value's size in
+ * clusters goes into the parent's i_blocks too */
+static int64_t ea_charge(struct e4_fs *fs, const struct xlist *l) {
+    int64_t sect = 0;
+    uint64_t csize = (uint64_t)fs->block_size << fs->cluster_bits;
+    for (unsigned i = 0; i < l->n; i++)
+        if (l->a[i].inum)
+            sect += (int64_t)(((l->a[i].vsize + csize - 1) / csize) * (csize >> 9));
+    return sect;
+}
+
+int e4_xattr_set_int(struct e4_tx *h, struct e4_inode *in, int index, const char *name, unsigned len,
+                     const void *value, size_t vlen, unsigned flags) {
+    struct e4_fs *fs = in->fs;
+    struct xlist l = {0};
+    int err;
+
+    if (len == 0 || len > 255)
+        return E4_ERR_RANGE;
+    if (value && vlen > 65536)
+        return E4_ERR_RANGE;
+    err = walk(in, collect_one, &l);
+    if (err < 0) {
+        xlist_free(&l);
+        return err;
+    }
+    int64_t old_charge = ea_charge(fs, &l);
+    uint64_t old_block = in->file_acl;
+    bool shared = false;
+    if (old_block) {
+        struct e4_buf *b;
+        err = e4_bread(fs, old_block, &b);
+        if (err) {
+            xlist_free(&l);
+            return err;
+        }
+        shared = ((struct e4_xattr_header *)b->data)->h_refcount > 1;
+        e4_brelse(b);
+    }
+    int at = -1;
+    for (unsigned i = 0; i < l.n; i++)
+        if (l.a[i].index == index && l.a[i].nlen == len && !e4_memcmp(l.a[i].name, name, len))
+            at = (int)i;
+    if (at >= 0 && (flags & E4_XATTR_CREATE)) {
+        xlist_free(&l);
+        return E4_ERR_EXIST;
+    }
+    if (at < 0 && (!value || (flags & E4_XATTR_REPLACE))) {
+        xlist_free(&l);
+        return E4_ERR_NODATA;
+    }
+    uint32_t drop_inum = 0;
+    err = 0;
+    if (at >= 0) {
+        drop_inum = l.a[at].inum;
+        e4_os_free(l.a[at].value);
+        l.a[at].value = NULL;
+        if (!value) {
+            l.a[at] = l.a[l.n - 1];
+            l.n--;
+        }
+    }
+    if (value) {
+        struct xa *x = at >= 0 ? &l.a[at] : xlist_add(&l);
+        if (!x) {
+            xlist_free(&l);
+            return E4_ERR_NOMEM;
+        }
+        x->index = (uint8_t)index;
+        x->nlen = (uint8_t)len;
+        e4_memcpy(x->name, name, len);
+        x->vsize = (uint32_t)vlen;
+        x->inum = 0;
+        x->hash = 0;
+        x->value = e4_os_alloc(vlen ? vlen : 1);
+        if (!x->value) {
+            xlist_free(&l);
+            return E4_ERR_NOMEM;
+        }
+        e4_memcpy(x->value, value, vlen);
+    }
+    /* entries copied out of a shared block take their own EA inode references */
+    for (unsigned i = 0; shared && i < l.n && !err; i++)
+        if (l.a[i].inum && l.a[i].from_block)
+            err = ea_inode_get(h, in, l.a[i].inum);
+    if (!err)
+        err = write_list(h, in, &l, old_block, shared);
+    /* the old value's EA inode, if this inode's copy pointed at one (a shared block kept
+     * its own reference) */
+    if (!err && drop_inum && !shared)
+        err = ea_inode_put(h, in, drop_inum);
+    int64_t diff = ea_charge(fs, &l) - old_charge;
+    if (!err && diff) {
+        int64_t cur = (int64_t)e4_inode_iblocks(in);
+        e4_inode_set_iblocks(in, (uint64_t)(cur + diff < 0 ? 0 : cur + diff));
+        e4_quota_charge(in, diff * 512, 0);
+        err = e4_inode_write(h, in);
+    }
+    xlist_free(&l);
+    return err;
+}
+
+int e4_xattr_set(struct e4_inode *in, int index, const char *name, unsigned len, const void *value, size_t vlen,
+                 unsigned flags) {
+    struct e4_tx h;
+    int err = e4_writable(in->fs);
+    if (err)
+        return err;
+    if (in->flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
+        return E4_ERR_PERM;
+    if (index == E4_XATTR_INDEX_SYSTEM && len == 4 && !e4_memcmp(name, "data", 4))
+        return E4_ERR_PERM; /* inline data is the core's */
+    if (index == E4_XATTR_INDEX_ENCRYPTION)
+        return E4_ERR_PERM;
+    err = e4_tx_begin(in->fs, 16, &h);
+    if (err)
+        return err;
+    err = e4_xattr_set_int(&h, in, index, name, len, value, vlen, flags);
+    if (!err) {
+        e4_inode_touch(in, E4_T_CTIME);
+        err = e4_inode_write(&h, in);
+    }
+    int e2 = e4_tx_end(&h);
+    return err ? err : e2;
+}
+
+int e4_xattr_delete_inode(struct e4_tx *h, struct e4_inode *in) {
+    struct xregion r;
+    int err = 0;
+    if (ibody(in, &r) && check_region(in, &r) == 0) {
+        for (const uint8_t *p = r.first; !err && e4_le32(p) != 0;) {
+            const struct e4_xattr_entry *e = (const void *)p;
+            if (e->e_value_inum)
+                err = ea_inode_put(h, in, e->e_value_inum);
+            p += E4_XATTR_ENTRY_SIZE(e->e_name_len);
+        }
+    }
+    if (!err && in->file_acl) {
+        err = release_block(h, in, in->file_acl);
+        if (!err)
+            in->file_acl = 0;
+    }
+    return err;
+}

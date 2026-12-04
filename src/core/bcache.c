@@ -207,6 +207,58 @@ void e4_brelse(struct e4_buf *b) {
     e4_os_unlock(bc->lock);
 }
 
+int e4_bnew(struct e4_fs *fs, uint64_t blk, struct e4_buf **out) {
+    struct e4_buf *b;
+    int err = lookup(fs, blk, &b);
+    if (err)
+        return err;
+    e4_lock *l = fs->bc.shard[blk % E4_BC_SHARDS];
+    e4_os_lock_excl(l);
+    e4_memset(b->data, 0, fs->block_size);
+    __atomic_or_fetch(&b->flags, E4_BUF_UPTODATE, __ATOMIC_RELEASE);
+    e4_os_unlock(l);
+    *out = b;
+    return 0;
+}
+
+e4_lock *e4_bc_shard(struct e4_fs *fs, uint64_t blk) { return fs->bc.shard[blk % E4_BC_SHARDS]; }
+
+void e4_bforget(struct e4_fs *fs, uint64_t blk, uint64_t count) {
+    struct e4_bcache *bc = &fs->bc;
+    e4_os_lock_excl(bc->lock);
+    if (count > bc->count) {
+        /* fewer cached buffers than blocks: walk the table */
+        for (uint32_t i = 0; i <= bc->hash_mask; i++) {
+            struct e4_buf **pp = &bc->hash[i];
+            while (*pp) {
+                struct e4_buf *b = *pp;
+                if (b->blk >= blk && b->blk - blk < count && !b->refs && !(b->flags & (E4_BUF_DIRTY | E4_BUF_PINNED))) {
+                    *pp = b->hnext;
+                    bc->count--;
+                    lru_del(b);
+                    buf_free(b);
+                    continue;
+                }
+                pp = &b->hnext;
+            }
+        }
+    } else {
+        for (uint64_t k = blk; k < blk + count; k++) {
+            struct e4_buf **pp = &bc->hash[bhash(bc, k)];
+            while (*pp && (*pp)->blk != k)
+                pp = &(*pp)->hnext;
+            struct e4_buf *b = *pp;
+            if (b && !b->refs && !(b->flags & (E4_BUF_DIRTY | E4_BUF_PINNED))) {
+                *pp = b->hnext;
+                bc->count--;
+                lru_del(b);
+                buf_free(b);
+            }
+        }
+    }
+    e4_os_unlock(bc->lock);
+}
+
 struct e4_buf *e4_bc_overlay(struct e4_fs *fs, uint64_t blk) {
     struct e4_bcache *bc = &fs->bc;
     struct e4_buf *b;

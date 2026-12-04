@@ -1,0 +1,285 @@
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (C) 2026 Dénes Tornyi
+ *
+ * Orphans (Linux fs/ext4/orphan.c): inodes whose last name is gone while they are open,
+ * and files in the middle of a truncation. They are linked from s_last_orphan through
+ * i_dtime, or (orphan_file) listed in the slots of a special file whose blocks end with
+ * a magic number and a checksum. A mount after a crash finishes them: deletes the
+ * unlinked ones, truncates the others to their size. */
+
+#include "e4_int.h"
+
+/* ------------------------------------------------------------------------
+ * The orphan file
+ * ------------------------------------------------------------------------ */
+
+/* Linux: ext4_orphan_file_block_csum_verify (the physical block number) */
+static uint32_t of_csum(struct e4_fs *fs, uint64_t pblk, const uint8_t *data) {
+    uint64_t b = pblk;
+    uint32_t c = e4_crc32c(fs->orphan_file->csum_seed, &b, 8);
+    return e4_crc32c(c, data, fs->orphan_per_block * 4);
+}
+
+static int of_block(struct e4_fs *fs, uint32_t lblk, struct e4_buf **out) {
+    struct e4_map m;
+    int err = e4_bmap(fs->orphan_file, lblk, 1, &m);
+    if (err)
+        return err;
+    if (m.kind != E4_MAP_DATA)
+        return e4_corrupt(fs, "hole in the orphan file", lblk);
+    err = e4_bread(fs, m.pblk, out);
+    if (err)
+        return err;
+    if (!((*out)->flags & E4_BUF_VERIFIED)) {
+        const struct e4_orphan_block_tail *t = (const void *)((*out)->data + fs->block_size - sizeof(*t));
+        if (t->ob_magic != E4_ORPHAN_BLOCK_MAGIC || (fs->csum && t->ob_checksum != of_csum(fs, m.pblk, (*out)->data))) {
+            e4_brelse(*out);
+            *out = NULL;
+            return e4_corrupt(fs, "orphan file block", lblk);
+        }
+        __atomic_or_fetch(&(*out)->flags, E4_BUF_VERIFIED, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+
+static int of_set(struct e4_tx *h, uint32_t slot, uint32_t ino) {
+    struct e4_fs *fs = h->fs;
+    uint32_t lblk = slot / fs->orphan_per_block, at = slot % fs->orphan_per_block;
+    struct e4_buf *b;
+    int err = of_block(fs, lblk, &b);
+    if (err)
+        return err;
+    e4_memcpy(b->data + at * 4, &ino, 4);
+    struct e4_orphan_block_tail *t = (void *)(b->data + fs->block_size - sizeof(*t));
+    if (fs->csum)
+        t->ob_checksum = of_csum(fs, b->blk, b->data);
+    err = e4_tx_dirty(h, b);
+    e4_brelse(b);
+    return err;
+}
+
+int e4_orphan_init(struct e4_fs *fs) {
+    if (!(fs->compat & E4_COMPAT_ORPHAN_FILE) || !fs->sb.s_orphan_file_inum)
+        return 0;
+    int err = e4_iget(fs, fs->sb.s_orphan_file_inum, &fs->orphan_file);
+    if (err)
+        return err;
+    fs->orphan_per_block = (fs->block_size - (uint32_t)sizeof(struct e4_orphan_block_tail)) / 4;
+    uint32_t blocks = (uint32_t)(fs->orphan_file->size >> fs->block_bits);
+    fs->orphan_slots = blocks * fs->orphan_per_block;
+    fs->orphan_used = e4_os_zalloc((fs->orphan_slots + 7) / 8 + 1);
+    if (!fs->orphan_used)
+        return E4_ERR_NOMEM;
+    for (uint32_t l = 0; l < blocks; l++) {
+        struct e4_buf *b;
+        err = of_block(fs, l, &b);
+        if (err)
+            return err;
+        for (uint32_t i = 0; i < fs->orphan_per_block; i++)
+            if (e4_le32(b->data + i * 4)) {
+                uint32_t s = l * fs->orphan_per_block + i;
+                fs->orphan_used[s >> 3] |= (uint8_t)(1u << (s & 7));
+            }
+        e4_brelse(b);
+    }
+    return 0;
+}
+
+void e4_orphan_free(struct e4_fs *fs) {
+    e4_iput(fs->orphan_file);
+    fs->orphan_file = NULL;
+    e4_os_free(fs->orphan_used);
+    fs->orphan_used = NULL;
+}
+
+/* ------------------------------------------------------------------------
+ * Adding and removing
+ * ------------------------------------------------------------------------ */
+
+int e4_orphan_add(struct e4_tx *h, struct e4_inode *in) {
+    struct e4_fs *fs = h->fs;
+    int err;
+
+    if (in->on_orphan)
+        return 0;
+    e4_os_lock_excl(fs->sb_lock);
+    if (fs->orphan_used) {
+        for (uint32_t s = 0; s < fs->orphan_slots; s++) {
+            if (fs->orphan_used[s >> 3] & (1u << (s & 7)))
+                continue;
+            fs->orphan_used[s >> 3] |= (uint8_t)(1u << (s & 7));
+            if (!(fs->sb.s_feature_ro_compat & E4_RO_COMPAT_ORPHAN_PRESENT)) {
+                fs->sb.s_feature_ro_compat |= E4_RO_COMPAT_ORPHAN_PRESENT;
+                fs->ro_compat |= E4_RO_COMPAT_ORPHAN_PRESENT;
+                fs->sb_dirty = 1;
+            }
+            e4_os_unlock(fs->sb_lock);
+            err = of_set(h, s, in->ino);
+            e4_os_lock_excl(fs->sb_lock);
+            if (err) {
+                fs->orphan_used[s >> 3] &= (uint8_t)~(1u << (s & 7));
+                e4_os_unlock(fs->sb_lock);
+                return err;
+            }
+            in->orph_slot = (int32_t)s;
+            in->on_orphan = true;
+            e4_os_unlock(fs->sb_lock);
+            return 0;
+        }
+        /* full: the list, as Linux does */
+    }
+    e4_raw(in)->i_dtime = fs->sb.s_last_orphan;
+    fs->sb.s_last_orphan = in->ino;
+    fs->sb_dirty = 1;
+    in->orph_prev = NULL;
+    in->orph_next = fs->orphans;
+    if (fs->orphans)
+        fs->orphans->orph_prev = in;
+    fs->orphans = in;
+    in->on_orphan = true;
+    e4_os_unlock(fs->sb_lock);
+    return e4_inode_write(h, in);
+}
+
+int e4_orphan_del(struct e4_tx *h, struct e4_inode *in) {
+    struct e4_fs *fs = h->fs;
+    int err = 0;
+
+    if (!in->on_orphan)
+        return 0;
+    if (in->orph_slot >= 0) {
+        uint32_t s = (uint32_t)in->orph_slot;
+        err = of_set(h, s, 0);
+        if (err)
+            return err;
+        e4_os_lock_excl(fs->sb_lock);
+        fs->orphan_used[s >> 3] &= (uint8_t)~(1u << (s & 7));
+        e4_os_unlock(fs->sb_lock);
+        in->orph_slot = -1;
+        in->on_orphan = false;
+        return 0;
+    }
+    e4_os_lock_excl(fs->sb_lock);
+    uint32_t next = e4_raw(in)->i_dtime;
+    struct e4_inode *prev = in->orph_prev;
+    if (!prev) {
+        fs->sb.s_last_orphan = next;
+        fs->sb_dirty = 1;
+        fs->orphans = in->orph_next;
+    } else {
+        e4_raw(prev)->i_dtime = next;
+        prev->orph_next = in->orph_next;
+    }
+    if (in->orph_next)
+        in->orph_next->orph_prev = prev;
+    in->orph_prev = in->orph_next = NULL;
+    in->on_orphan = false;
+    e4_raw(in)->i_dtime = 0;
+    e4_os_unlock(fs->sb_lock);
+    if (prev)
+        err = e4_inode_write(h, prev);
+    if (!err)
+        err = e4_inode_write(h, in);
+    return err;
+}
+
+/* ------------------------------------------------------------------------
+ * Recovery at mount
+ * ------------------------------------------------------------------------ */
+
+/* finishes one orphan, which is on the in-memory list as its only (head) entry */
+static int finish(struct e4_fs *fs, struct e4_inode *in) {
+    int err;
+    if (e4_inode_links(in) == 0) {
+        in->dying = true;
+        err = e4_inode_evict(in);
+        if (!err)
+            E4_LOG("orphan inode %u deleted", in->ino);
+        return err;
+    }
+    struct e4_tx h;
+    if ((e4_is_reg(in) || e4_is_dir(in)) && !(in->flags & E4_INLINE_DATA_FL)) {
+        uint64_t from = (in->size + fs->block_size - 1) >> fs->block_bits;
+        err = e4_free_range(in, (uint32_t)e4_min(from, (uint64_t)UINT32_MAX), UINT32_MAX);
+        if (err)
+            return err;
+    }
+    err = e4_tx_begin(fs, 8, &h);
+    if (err)
+        return err;
+    err = e4_orphan_del(&h, in);
+    int e2 = e4_tx_end(&h);
+    if (!err)
+        E4_LOG("orphan inode %u truncated to %llu bytes", in->ino, (unsigned long long)in->size);
+    return err ? err : e2;
+}
+
+int e4_orphan_recover(struct e4_fs *fs) {
+    int err = 0;
+    unsigned n = 0;
+
+    while (fs->sb.s_last_orphan && !err) {
+        uint32_t ino = fs->sb.s_last_orphan;
+        if (++n > fs->inodes_count || ino < fs->first_ino || ino > fs->inodes_count) {
+            E4_WARN("orphan list is damaged at inode %u: left for e2fsck", ino);
+            e4_corrupt(fs, "orphan list", ino);
+            fs->sb.s_last_orphan = 0;
+            fs->sb_dirty = 1;
+            break;
+        }
+        struct e4_inode *in;
+        err = e4_iget_flags(fs, ino, true, &in);
+        if (err) {
+            E4_WARN("orphan inode %u can't be read (%s): orphan list dropped", ino, e4_strerror(err));
+            fs->sb.s_last_orphan = 0;
+            fs->sb_dirty = 1;
+            err = 0;
+            break;
+        }
+        in->on_orphan = true;
+        in->orph_prev = in->orph_next = NULL;
+        fs->orphans = in;
+        err = finish(fs, in);
+        if (fs->orphans == in) {
+            fs->orphans = NULL;
+            in->on_orphan = false;
+        }
+        e4_iput(in);
+    }
+    for (uint32_t s = 0; !err && fs->orphan_used && s < fs->orphan_slots; s++) {
+        if (!(fs->orphan_used[s >> 3] & (1u << (s & 7))))
+            continue;
+        struct e4_buf *b;
+        err = of_block(fs, s / fs->orphan_per_block, &b);
+        if (err)
+            break;
+        uint32_t ino = e4_le32(b->data + (s % fs->orphan_per_block) * 4);
+        e4_brelse(b);
+        struct e4_inode *in;
+        if (ino < fs->first_ino || ino > fs->inodes_count || e4_iget_flags(fs, ino, true, &in)) {
+            struct e4_tx h;
+            E4_WARN("orphan file slot %u names a bad inode %u: cleared", s, ino);
+            err = e4_tx_begin(fs, 4, &h);
+            if (!err) {
+                err = of_set(&h, s, 0);
+                fs->orphan_used[s >> 3] &= (uint8_t)~(1u << (s & 7));
+                int e2 = e4_tx_end(&h);
+                if (!err)
+                    err = e2;
+            }
+            continue;
+        }
+        in->on_orphan = true;
+        in->orph_slot = (int32_t)s;
+        err = finish(fs, in);
+        e4_iput(in);
+    }
+    if (!err && (fs->sb.s_feature_ro_compat & E4_RO_COMPAT_ORPHAN_PRESENT)) {
+        e4_os_lock_excl(fs->sb_lock);
+        fs->sb.s_feature_ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
+        fs->ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
+        fs->sb_dirty = 1;
+        e4_os_unlock(fs->sb_lock);
+    }
+    return err;
+}

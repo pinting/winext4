@@ -32,6 +32,11 @@ struct e4_buf {
     struct e4_buf *lru_prev, *lru_next;
     struct e4_fs *fs;
     uint8_t *data;
+    /* writing (tx.c): the running transaction's list; tx_tid is its tid while the buffer
+     * is on it (0: not), commits counts commits that still have to write it home */
+    struct e4_buf *tx_next;
+    uint32_t tx_tid;
+    uint32_t commits;
 };
 
 #define E4_BC_SHARDS 32
@@ -54,8 +59,16 @@ int e4_bget(struct e4_fs *fs, uint64_t blk, struct e4_buf **out);
 void e4_brelse(struct e4_buf *b);
 /* evicts unreferenced clean buffers (all of them with all = true) */
 void e4_bc_shrink(struct e4_fs *fs, bool all);
+/* drops cached copies of freed blocks that nobody references */
+void e4_bforget(struct e4_fs *fs, uint64_t blk, uint64_t count);
 /* the replayed copy of blk on a read-only mount, if any (referenced) */
 struct e4_buf *e4_bc_overlay(struct e4_fs *fs, uint64_t blk);
+
+/* a new block: in the cache, zeroed and up to date, without reading it */
+int e4_bnew(struct e4_fs *fs, uint64_t blk, struct e4_buf **out);
+/* the shard lock of a block: held while copying bytes into a buffer shared by several
+ * inodes or groups (inode tables, descriptor blocks) */
+e4_lock *e4_bc_shard(struct e4_fs *fs, uint64_t blk);
 
 /* device access in blocks */
 int e4_dev_read(struct e4_fs *fs, uint64_t blk, uint32_t count, void *buf);
@@ -68,6 +81,8 @@ int e4_data_read(struct e4_fs *fs, uint64_t blk, uint32_t count, void *buf);
  * ------------------------------------------------------------------------ */
 
 struct e4_journal;
+struct e4_txn;
+struct e4_jwriter;
 
 struct e4_fs {
     void *dev;
@@ -118,6 +133,48 @@ struct e4_fs {
     bool cf_strict;
 
     volatile long corrupt_count;
+
+    /* writing (tx.c): handles hold tx_lock shared, a commit's freeze holds it exclusive */
+    e4_lock *tx_lock;
+    e4_lock *commit_lock;       /* one commit at a time */
+    e4_lock *txlist_lock;       /* the running transaction's buffer list */
+    struct e4_txn *running;
+    uint32_t max_tx_bufs;       /* commit before a transaction grows past this */
+    struct e4_jwriter *jw;      /* NULL without a journal (or read-only) */
+    uint32_t commit_ms;         /* commit interval */
+    uint64_t last_commit_ms;
+    volatile long sb_dirty;     /* the superblock changed: write it with the next commit */
+    int write_error;            /* a failed write stopped writing: the volume is read-only now */
+    uint16_t mount_state;       /* s_state before the mount: restored at unmount */
+    volatile int err_pending;   /* a corruption to record in the superblock */
+    const char *err_what;
+    uint64_t err_where;
+    uint64_t kbytes_written;
+
+    /* allocation (alloc.c); alloc_lock protects the counters and the bitmaps' contents */
+    e4_lock *alloc_lock;
+    uint64_t free_clusters;
+    uint64_t free_inodes;
+    uint64_t dirs;
+    uint64_t reserved_clusters; /* promised to files that grew in the cache (delayed allocation) */
+    uint8_t **pend[2];          /* per group: clusters freed by a transaction not yet committed (by tid parity) */
+    uint32_t last_group;        /* where the last new file went */
+    uint32_t next_generation;
+
+    /* orphans (orphan.c): the in-memory order of the on-disk list */
+    struct e4_inode *orphans;
+    uint8_t *orphan_used;       /* orphan file: slots in use */
+    uint32_t orphan_slots, orphan_per_block;
+    struct e4_inode *orphan_file;
+
+    /* multiple-mount protection (mmp.c) */
+    uint64_t mmp_block;
+    uint32_t mmp_seq;
+    uint64_t mmp_last_ms;
+    uint32_t mmp_interval;
+
+    /* quota (quota.c) */
+    struct e4_quota *quota[3];
 };
 
 static inline uint32_t e4_le32(const void *p) { uint32_t v; e4_memcpy(&v, p, 4); return v; }
@@ -138,6 +195,8 @@ uint64_t e4_sb_r_blocks(const struct e4_super *sb);
 uint64_t e4_group_first_block(struct e4_fs *fs, uint32_t group);
 bool e4_group_has_super(struct e4_fs *fs, uint32_t group);
 
+/* the counters and error records into fs->sb; sb_lock held */
+void e4_super_update(struct e4_fs *fs);
 /* writes the in-memory superblock (with its checksum) to disk, sb_lock held or exclusive use */
 int e4_super_write(struct e4_fs *fs);
 
@@ -187,6 +246,12 @@ struct e4_inode {
     uint16_t extra_isize;
     uint64_t file_acl;
     bool bad;                   /* failed validation after load */
+
+    /* writing */
+    bool dying;                 /* being deleted at its last reference: iget refuses it */
+    bool on_orphan;             /* on the orphan list (or in the orphan file) */
+    struct e4_inode *orph_prev, *orph_next;
+    int32_t orph_slot;          /* orphan file slot, -1: none */
 };
 
 static inline struct e4_inode_raw *e4_raw(struct e4_inode *inode) { return (struct e4_inode_raw *)inode->raw; }
@@ -194,6 +259,8 @@ static inline bool e4_is_dir(const struct e4_inode *i) { return (i->mode & E4_S_
 static inline bool e4_is_reg(const struct e4_inode *i) { return (i->mode & E4_S_IFMT) == E4_S_IFREG; }
 static inline bool e4_is_lnk(const struct e4_inode *i) { return (i->mode & E4_S_IFMT) == E4_S_IFLNK; }
 
+/* iget that also loads deleted inodes (orphans) */
+int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode **out);
 /* the inode's block and byte offset in it */
 int e4_inode_loc(struct e4_fs *fs, uint32_t ino, uint64_t *blk, uint32_t *off);
 uint32_t e4_inode_blocks_used(struct e4_inode *inode); /* i_block blocks of non-extent maps */
@@ -285,6 +352,148 @@ int e4_xattr_get_int(struct e4_inode *inode, int index, const char *name, unsign
 /* replays the journal if it needs recovery: to disk on read-write mounts, into pinned
  * overlay buffers on read-only ones */
 int e4_journal_recover(struct e4_fs *fs, char *why, size_t why_len);
+
+/* ------------------------------------------------------------------------
+ * Transactions (tx.c)
+ * ------------------------------------------------------------------------ */
+
+/* A handle on the running transaction: every change to metadata happens inside one.
+ * Lock order: inode locks (directory before child) → handle → allocator → buffers. No
+ * inode lock may be taken while holding a handle unless it is only ever taken inside
+ * handles (EA inodes, quota files). */
+struct e4_tx {
+    struct e4_fs *fs;
+    uint32_t credits;
+    uint32_t tid;
+};
+
+/* starts a handle for an operation that changes at most credits blocks */
+int e4_tx_begin(struct e4_fs *fs, uint32_t credits, struct e4_tx *h);
+/* the buffer's contents changed (or will before the handle ends) */
+int e4_tx_dirty(struct e4_tx *h, struct e4_buf *b);
+int e4_tx_end(struct e4_tx *h);
+/* remembers clusters freed by the running transaction: not reused before it commits */
+int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t count);
+bool e4_tx_is_pending(struct e4_fs *fs, uint32_t group, uint32_t cluster);
+int e4_tx_init(struct e4_fs *fs);
+void e4_tx_free(struct e4_fs *fs);
+/* the journal writer: needs a recovered (empty) journal */
+int e4_jw_init(struct e4_fs *fs, char *why, size_t why_len);
+void e4_jw_free(struct e4_fs *fs);
+/* marks the volume read-only after a failed write; returns err */
+int e4_write_failed(struct e4_fs *fs, int err, const char *what);
+
+/* time stamps */
+void e4_encode_time(const struct e4_time *t, uint32_t *base, uint32_t *extra);
+
+/* ------------------------------------------------------------------------
+ * Allocation (alloc.c)
+ * ------------------------------------------------------------------------ */
+
+int e4_alloc_init(struct e4_fs *fs);
+void e4_alloc_free(struct e4_fs *fs);
+uint32_t e4_group_clusters(struct e4_fs *fs, uint32_t group);
+/* up to want blocks near goal (bigalloc: goal's offset in its cluster is kept); meta may use
+ * the root reserve. Charges in's i_blocks and quota. */
+int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t want, bool meta, uint64_t *pblk,
+                  uint32_t *got);
+int e4_free_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t pblk, uint64_t count);
+int e4_new_inode_nr(struct e4_tx *h, struct e4_inode *dir, bool is_dir, uint32_t *ino);
+int e4_free_inode_nr(struct e4_tx *h, uint32_t ino, bool is_dir);
+uint64_t e4_data_goal(struct e4_inode *in);
+uint64_t e4_inode_iblocks(struct e4_inode *in);
+void e4_inode_set_iblocks(struct e4_inode *in, uint64_t sectors);
+
+/* ------------------------------------------------------------------------
+ * Inode writing (inodew.c)
+ * ------------------------------------------------------------------------ */
+
+/* encodes the in-memory fields into raw and copies the inode into its table block */
+int e4_inode_write(struct e4_tx *h, struct e4_inode *in);
+/* a new inode (links 0) in the icache, referenced */
+int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t uid, uint32_t gid,
+                 struct e4_inode **out);
+/* gives up a new inode inside the handle that made it; drops the reference */
+void e4_inode_discard(struct e4_tx *h, struct e4_inode *in);
+#define E4_T_ATIME  1
+#define E4_T_MTIME  2
+#define E4_T_CTIME  4
+#define E4_T_CRTIME 8
+void e4_inode_set_time(struct e4_inode *in, unsigned which, const struct e4_time *t);
+void e4_inode_touch(struct e4_inode *in, unsigned which);
+void e4_inode_set_links(struct e4_inode *in, uint32_t links);
+uint32_t e4_inode_links(struct e4_inode *in);
+void e4_inode_set_size(struct e4_inode *in, uint64_t size);
+uint32_t e4_inode_uid(struct e4_inode *in);
+uint32_t e4_inode_gid(struct e4_inode *in);
+uint32_t e4_inode_projid(struct e4_inode *in);
+/* frees a deleted inode's blocks and number (its last reference is gone); no handle held */
+int e4_inode_evict(struct e4_inode *in);
+/* whether the volume can be changed (else the error) */
+int e4_writable(struct e4_fs *fs);
+
+/* ------------------------------------------------------------------------
+ * Block maps, writing (extents.c, indirect.c, map.c)
+ * ------------------------------------------------------------------------ */
+
+void e4_ext_init_root(struct e4_inode *in);
+int e4_ext_insert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint64_t pblk, uint32_t len, bool unwritten);
+/* removes the mapping of [from, to): frees the blocks unless keep; *budget limits the extents
+ * handled (0 left: call again in a new handle); returns 1 when more remains */
+int e4_ext_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t to, bool keep, uint32_t *budget);
+/* allocates blocks for the hole at lblk (at most len, within the hole) */
+int e4_ext_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, bool unwritten, struct e4_map *m);
+int e4_ind_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, struct e4_map *m);
+/* frees the blocks of [from, to) of a block-mapped file; returns 1 when more remains */
+int e4_ind_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t to, uint32_t *budget);
+
+/* maps [lblk, lblk + len) allocating holes (and with !unwritten converting unwritten
+ * extents): m gets the first piece */
+int e4_map_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, bool unwritten, struct e4_map *m);
+/* frees the blocks of logical blocks >= from in handles of their own (the inode is locked);
+ * the caller has set the size */
+int e4_free_range(struct e4_inode *in, uint32_t from, uint32_t to);
+/* inline data becomes an extent-mapped (or block-mapped) file */
+int e4_inline_convert(struct e4_tx *h, struct e4_inode *in);
+
+/* ------------------------------------------------------------------------
+ * Orphans, MMP, quota (orphan.c, mmp.c, quota.c)
+ * ------------------------------------------------------------------------ */
+
+int e4_orphan_init(struct e4_fs *fs);
+void e4_orphan_free(struct e4_fs *fs);
+int e4_orphan_add(struct e4_tx *h, struct e4_inode *in);
+int e4_orphan_del(struct e4_tx *h, struct e4_inode *in);
+/* processes the orphans a crash left (read-write mounts) */
+int e4_orphan_recover(struct e4_fs *fs);
+
+int e4_mmp_start(struct e4_fs *fs, char *why, size_t why_len);
+int e4_mmp_tick(struct e4_fs *fs);
+void e4_mmp_stop(struct e4_fs *fs);
+
+int e4_quota_init(struct e4_fs *fs, char *why, size_t why_len);
+void e4_quota_free(struct e4_fs *fs);
+/* usage changes of an inode's owners: bytes and inodes */
+void e4_quota_charge(struct e4_inode *in, int64_t bytes, int64_t inodes);
+/* moves an inode's usage between owners (chown / project change) */
+void e4_quota_transfer(struct e4_inode *in, uint32_t uid, uint32_t gid, uint32_t projid);
+int e4_quota_sync(struct e4_tx *h);
+
+/* xattr writing (xattr.c) */
+int e4_xattr_set_int(struct e4_tx *h, struct e4_inode *in, int index, const char *name, unsigned len,
+                     const void *value, size_t vlen, unsigned flags);
+/* drops the xattr block and EA inodes of a deleted inode */
+int e4_xattr_delete_inode(struct e4_tx *h, struct e4_inode *in);
+
+/* directory writing (dirw.c) */
+int e4_dir_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned len, uint32_t ino, unsigned type);
+int e4_dir_remove(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned len, uint32_t *ino);
+int e4_dir_set(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned len, uint32_t ino, unsigned type);
+int e4_dir_init(struct e4_tx *h, struct e4_inode *dir, uint32_t parent);
+int e4_dir_set_parent(struct e4_tx *h, struct e4_inode *dir, uint32_t parent);
+int e4_dir_empty(struct e4_inode *dir);
+int e4_dir_inline_convert(struct e4_tx *h, struct e4_inode *dir);
+unsigned e4_mode_to_ft(uint16_t mode);
 
 /* small helpers (util.c) */
 void e4_strlcpy(char *dst, const char *src, size_t size);

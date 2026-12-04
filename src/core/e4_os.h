@@ -36,6 +36,9 @@ void e4_os_now(int64_t *sec, uint32_t *nsec);
 /* a monotonic tick count in milliseconds */
 uint64_t e4_os_ticks_ms(void);
 
+/* waits (multiple-mount protection at mount time) */
+void e4_os_sleep_ms(uint32_t ms);
+
 /* logging; level: 0 error, 1 warning, 2 info, 3 debug */
 void e4_os_log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 

@@ -219,7 +219,7 @@ static NTSTATUS path_append(struct pathbuf* p, const WCHAR* comp, USHORT bytes) 
     return STATUS_SUCCESS;
 }
 
-NTSTATUS e4_create(e4_vcb* vcb, PIRP Irp) {
+NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
     PFILE_OBJECT related = fo->RelatedFileObject;

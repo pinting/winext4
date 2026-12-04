@@ -199,6 +199,12 @@ void e4_os_now(int64_t* sec, uint32_t* nsec) {
 
 uint64_t e4_os_ticks_ms(void) { return KeQueryInterruptTime() / 10000; }
 
+void e4_os_sleep_ms(uint32_t ms) {
+    LARGE_INTEGER t;
+    t.QuadPart = -(LONGLONG)ms * 10000;
+    KeDelayExecutionThread(KernelMode, FALSE, &t);
+}
+
 void e4_os_log(int level, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);

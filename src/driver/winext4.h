@@ -144,6 +144,11 @@ bool e4_is_lower_of_voldev(PDEVICE_OBJECT dev);
  * ------------------------------------------------------------------------ */
 
 /* volume device states */
+/* the FSD's write paths (GOAL.md S5); until then volumes mount read-only */
+#ifndef E4_FSD_WRITES
+#define E4_FSD_WRITES 0
+#endif
+
 enum { VD_ACTIVE = 0, VD_CLOSING = 1, VD_DEAD = 2 };
 
 #define VCB_LOCKED      0x01
@@ -235,7 +240,7 @@ void e4_fcb_refresh(e4_fcb* fcb);
 /* dispatch routines */
 NTSTATUS e4_fsd_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 NTSTATUS e4_fs_control(PDEVICE_OBJECT DeviceObject, PIRP Irp);  /* also on the control device (mount) */
-NTSTATUS e4_create(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_close(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp);

@@ -17,7 +17,8 @@ set(CMAKE_C_STANDARD 11)
 set(CORE_SRC
     core/crc.c core/csum.c core/util.c core/bcache.c core/super.c core/inode.c core/extents.c
     core/indirect.c core/map.c core/xattr.c core/hash.c core/dir.c core/htree.c core/casefold.c
-    core/utf8norm.c core/utf8data.c core/journal.c core/name.c)
+    core/utf8norm.c core/utf8data.c core/journal.c core/name.c core/tx.c core/alloc.c core/inodew.c
+    core/dirw.c core/namei.c core/orphan.c core/mmp.c core/quota.c)
 
 # --------------------------------------
 # winext4.sys

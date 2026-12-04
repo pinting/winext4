@@ -111,3 +111,185 @@ int e4_ind_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map 
     e4_brelse(b);
     return 0;
 }
+
+/* ------------------------------------------------------------------------
+ * Writing (Linux ext4_ind_map_blocks with allocation, ext4_ind_truncate): indirect blocks
+ * are metadata (journaled, zeroed when new), data blocks are allocated in runs within one
+ * pointer block.
+ * ------------------------------------------------------------------------ */
+
+struct ipath {
+    int depth;
+    uint32_t off[4];
+    uint64_t span;
+    struct e4_buf *b[4];    /* b[l]: the pointer block at level l (l >= 1) */
+};
+
+static uint32_t *ip_arr(struct e4_inode *in, struct ipath *p, int level) {
+    return level == 0 ? e4_raw(in)->i_block : (uint32_t *)p->b[level]->data;
+}
+
+static void ip_release(struct ipath *p) {
+    for (int i = 1; i < 4; i++) {
+        e4_brelse(p->b[i]);
+        p->b[i] = NULL;
+    }
+}
+
+static int ip_dirty(struct e4_tx *h, struct e4_inode *in, struct ipath *p, int level) {
+    return level == 0 ? e4_inode_write(h, in) : e4_tx_dirty(h, p->b[level]);
+}
+
+/* walks to lblk; with h, missing pointer blocks are allocated. Returns 1 if a pointer
+ * block is missing (without h). */
+static int ip_walk(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, struct ipath *p) {
+    struct e4_fs *fs = in->fs;
+    e4_memset(p, 0, sizeof(*p));
+    p->depth = ind_path(fs, lblk, p->off, &p->span);
+    if (!p->depth)
+        return E4_ERR_FBIG;
+    for (int l = 0; l + 1 < p->depth; l++) {
+        uint32_t *arr = ip_arr(in, p, l);
+        uint32_t ptr = arr[p->off[l]];
+        int err;
+        if (ptr == 0) {
+            if (!h)
+                return 1;
+            uint64_t goal = l ? p->b[l]->blk + 1 : e4_data_goal(in), blk;
+            uint32_t got;
+            err = e4_new_blocks(h, in, goal, 1, true, &blk, &got);
+            if (err)
+                return err;
+            if (blk > 0xFFFFFFFFull) {
+                e4_free_blocks(h, in, blk, 1);
+                return E4_ERR_NOSPC;
+            }
+            err = e4_bnew(fs, blk, &p->b[l + 1]);
+            if (!err)
+                err = e4_tx_dirty(h, p->b[l + 1]);
+            if (err) {
+                e4_free_blocks(h, in, blk, 1);
+                return err;
+            }
+            arr[p->off[l]] = (uint32_t)blk;
+            err = ip_dirty(h, in, p, l);
+            if (err)
+                return err;
+            continue;
+        }
+        if (ptr < fs->first_data_block || ptr >= fs->blocks)
+            return e4_corrupt(fs, "block pointer out of range", in->ino);
+        err = e4_bread(fs, ptr, &p->b[l + 1]);
+        if (err)
+            return err;
+    }
+    return 0;
+}
+
+int e4_ind_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, struct e4_map *m) {
+    struct e4_fs *fs = in->fs;
+    struct ipath p;
+    int err = ip_walk(h, in, lblk, &p);
+    if (err) {
+        ip_release(&p);
+        return err;
+    }
+    int l = p.depth - 1;
+    uint32_t *arr = ip_arr(in, &p, l), at = p.off[l];
+    if (arr[at]) {
+        ip_release(&p);
+        return e4_corrupt(fs, "allocating a mapped block", in->ino);
+    }
+    uint32_t n = 1, limit = (uint32_t)e4_min(p.span, (uint64_t)len);
+    while (n < limit && arr[at + n] == 0)
+        n++;
+    uint64_t goal;
+    if (at > 0 && arr[at - 1])
+        goal = arr[at - 1] + 1ull;
+    else if (l > 0)
+        goal = p.b[l]->blk + 1;
+    else
+        goal = e4_data_goal(in);
+    uint64_t pblk;
+    uint32_t got;
+    err = e4_new_blocks(h, in, goal, n, false, &pblk, &got);
+    if (!err && pblk + got > 0x100000000ull) {
+        e4_free_blocks(h, in, pblk, got);
+        err = E4_ERR_NOSPC; /* block maps hold 32-bit block numbers */
+    }
+    if (!err) {
+        for (uint32_t i = 0; i < got; i++)
+            arr[at + i] = (uint32_t)(pblk + i);
+        err = ip_dirty(h, in, &p, l);
+    }
+    ip_release(&p);
+    if (err)
+        return err;
+    m->lblk = lblk;
+    m->pblk = pblk;
+    m->len = got;
+    m->kind = E4_MAP_DATA;
+    return 0;
+}
+
+static bool all_zero(const uint32_t *a, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        if (a[i])
+            return false;
+    return true;
+}
+
+int e4_ind_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t to, uint32_t *budget) {
+    struct e4_fs *fs = in->fs;
+    uint32_t per = fs->block_size / 4;
+    uint64_t lblk = from;
+    int err = 0;
+
+    while (lblk < to) {
+        if (*budget == 0)
+            return 1;
+        struct e4_map m;
+        err = e4_ind_bmap(in, (uint32_t)lblk, (uint32_t)e4_min((uint64_t)to - lblk, (uint64_t)UINT32_MAX), &m);
+        if (err)
+            return err;
+        if (m.kind == E4_MAP_HOLE) {
+            if (m.len == 0)
+                break;
+            lblk += m.len;
+            continue;
+        }
+        struct ipath p;
+        err = ip_walk(NULL, in, (uint32_t)lblk, &p);
+        if (err) {
+            ip_release(&p);
+            return err < 0 ? err : e4_corrupt(fs, "block map changed", in->ino);
+        }
+        int l = p.depth - 1;
+        uint32_t *arr = ip_arr(in, &p, l);
+        uint32_t n = (uint32_t)e4_min((uint64_t)m.len, (uint64_t)to - lblk);
+        for (uint32_t i = 0; i < n; i++)
+            arr[p.off[l] + i] = 0;
+        err = ip_dirty(h, in, &p, l);
+        if (!err)
+            err = e4_free_blocks(h, in, m.pblk, n);
+        /* pointer blocks left empty go too */
+        for (int k = l; !err && k >= 1; k--) {
+            if (!all_zero((const uint32_t *)p.b[k]->data, per))
+                break;
+            uint64_t blk = p.b[k]->blk;
+            uint32_t *up = ip_arr(in, &p, k - 1);
+            up[p.off[k - 1]] = 0;
+            err = ip_dirty(h, in, &p, k - 1);
+            e4_brelse(p.b[k]);
+            p.b[k] = NULL;
+            if (!err)
+                err = e4_free_blocks(h, in, blk, 1);
+        }
+        ip_release(&p);
+        if (err)
+            return err;
+        (*budget)--;
+        lblk += n;
+    }
+    return 0;
+}

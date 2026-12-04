@@ -100,6 +100,24 @@ void e4_statfs(struct e4_fs *fs, struct e4_statfs *st);
 bool e4_readonly(struct e4_fs *fs);
 
 /* ------------------------------------------------------------------------
+ * Writing. Callers hold the locks of every inode an operation changes exclusively: the
+ * directories and the inodes named (a rename: both directories, the source and the
+ * replaced inode). Inside the core every change is part of a transaction; e4_commit makes
+ * everything before it durable.
+ * ------------------------------------------------------------------------ */
+
+int e4_commit(struct e4_fs *fs);
+/* whether the commit interval passed with changes pending */
+bool e4_commit_due(struct e4_fs *fs);
+/* periodic work, about once a second: commits when due, MMP updates */
+int e4_tick(struct e4_fs *fs);
+/* space promised to cached data that isn't allocated yet (delayed allocation), in clusters */
+int e4_reserve_clusters(struct e4_fs *fs, uint64_t clusters);
+void e4_unreserve_clusters(struct e4_fs *fs, uint64_t clusters);
+/* the volume label (up to 16 bytes), written to every superblock copy */
+int e4_set_label(struct e4_fs *fs, const char *label, unsigned len);
+
+/* ------------------------------------------------------------------------
  * Inodes
  * ------------------------------------------------------------------------ */
 
@@ -160,6 +178,53 @@ int e4_read(struct e4_inode *inode, uint64_t off, void *buf, size_t len, size_t 
  * from the journal only into memory) instead of mapping it with e4_bmap. */
 bool e4_read_needs_core(struct e4_inode *inode);
 
+/* a new inode named name in dir: mode gives the type (regular, directory, symlink with
+ * target, device with rdev, FIFO, socket) and permissions */
+struct e4_create_args {
+    uint16_t mode;
+    uint32_t uid, gid;
+    uint32_t rdev_major, rdev_minor;
+    const char *target;     /* symlinks */
+    unsigned target_len;
+};
+int e4_create(struct e4_inode *dir, const char *name, unsigned len, const struct e4_create_args *a,
+              struct e4_inode **out);
+/* another name for in (not a directory) */
+int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in);
+/* removes the name of in from dir (an empty directory is removed); in is deleted with its
+ * last name and reference */
+int e4_unlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in);
+/* moves oname of odir (the inode src) to nname of ndir, replacing victim (NULL: none;
+ * a directory only by an empty directory) */
+#define E4_RENAME_NOREPLACE 1
+int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4_inode *src, struct e4_inode *ndir,
+              const char *nname, unsigned nlen, struct e4_inode *victim, unsigned flags);
+/* writes data, allocating and growing the file; *done bytes written */
+int e4_write(struct e4_inode *inode, uint64_t off, const void *buf, size_t len, size_t *done);
+int e4_truncate(struct e4_inode *inode, uint64_t size);
+#define E4_FALLOC_KEEP_SIZE 1   /* allocate without growing the size */
+#define E4_FALLOC_PUNCH     2   /* free the range (keeps the size) */
+#define E4_FALLOC_ZERO      4   /* the range reads as zeros afterwards */
+int e4_fallocate(struct e4_inode *inode, uint64_t off, uint64_t len, unsigned mode);
+
+struct e4_setattr {
+    unsigned mask;
+    uint16_t mode;          /* permission bits only */
+    uint32_t uid, gid, projid;
+    uint32_t flags;         /* user-changeable E4_*_FL */
+    struct e4_time atime, mtime, ctime, crtime;
+};
+#define E4_SET_MODE   0x01
+#define E4_SET_UID    0x02
+#define E4_SET_GID    0x04
+#define E4_SET_ATIME  0x08
+#define E4_SET_MTIME  0x10
+#define E4_SET_CTIME  0x20
+#define E4_SET_CRTIME 0x40
+#define E4_SET_FLAGS  0x80
+#define E4_SET_PROJID 0x100
+int e4_setattr(struct e4_inode *inode, const struct e4_setattr *sa);
+
 /* symlink target (not NUL-terminated); E4_ERR_RANGE with *len set if size is too small */
 int e4_readlink(struct e4_inode *inode, char *buf, size_t size, size_t *len);
 
@@ -193,6 +258,11 @@ typedef int (*e4_xattr_cb)(void *ctx, int index, const char *name, unsigned len,
 int e4_xattr_list(struct e4_inode *inode, e4_xattr_cb cb, void *ctx);
 /* E4_ERR_NODATA if missing; E4_ERR_RANGE (with *vlen) if size is too small; buf may be
  * NULL with size 0 to ask the size */
+/* sets (value != NULL) or removes an xattr */
+#define E4_XATTR_CREATE  1      /* fail if it exists */
+#define E4_XATTR_REPLACE 2      /* fail if it doesn't */
+int e4_xattr_set(struct e4_inode *inode, int index, const char *name, unsigned len, const void *value, size_t vlen,
+                 unsigned flags);
 int e4_xattr_get(struct e4_inode *inode, int index, const char *name, unsigned len, void *buf, size_t size,
                  size_t *vlen);
 

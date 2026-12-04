@@ -15,7 +15,7 @@ static NTSTATUS route(e4_vcb* vcb, PIRP Irp) {
 
     switch (sl->MajorFunction) {
     case IRP_MJ_CREATE:
-        return e4_create(vcb, Irp);
+        return e4_fsd_create(vcb, Irp);
     case IRP_MJ_CLEANUP:
         return e4_cleanup(vcb, Irp);
     case IRP_MJ_CLOSE:

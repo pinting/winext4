@@ -46,7 +46,7 @@ static uint64_t raw_size(struct e4_fs *fs, const struct e4_inode_raw *r) {
 }
 
 /* validates a freshly read inode */
-static int check_inode(struct e4_fs *fs, struct e4_inode *in) {
+static int check_inode(struct e4_fs *fs, struct e4_inode *in, bool orphan) {
     struct e4_inode_raw *r = e4_raw(in);
 
     if (fs->inode_size > E4_GOOD_OLD_INODE_SIZE) {
@@ -64,7 +64,7 @@ static int check_inode(struct e4_fs *fs, struct e4_inode *in) {
     if (fs->incompat & E4_INCOMPAT_64BIT)
         in->file_acl |= (uint64_t)r->i_file_acl_high << 32;
 
-    if (r->i_links_count == 0 && in->ino >= fs->first_ino && !(r->i_flags & E4_EA_INODE_FL))
+    if (r->i_links_count == 0 && in->ino >= fs->first_ino && !(r->i_flags & E4_EA_INODE_FL) && !orphan)
         return E4_ERR_NOENT; /* deleted or never allocated: a stale reference */
     if (in->mode == 0 && in->ino >= fs->first_ino)
         return E4_ERR_NOENT;
@@ -89,7 +89,7 @@ static int check_inode(struct e4_fs *fs, struct e4_inode *in) {
     return 0;
 }
 
-static int load(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
+static int load(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode **out) {
     uint64_t blk;
     uint32_t off;
     struct e4_buf *b;
@@ -111,12 +111,13 @@ static int load(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
     in->fs = fs;
     in->ino = ino;
     in->refs = 1;
+    in->orph_slot = -1;
     err = e4_bread(fs, blk, &b);
     if (err)
         goto fail;
     e4_memcpy(in->raw, b->data + off, fs->inode_size);
     e4_brelse(b);
-    err = check_inode(fs, in);
+    err = check_inode(fs, in, orphan);
     if (err)
         goto fail;
     *out = in;
@@ -129,7 +130,9 @@ fail:
     return err;
 }
 
-int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
+int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) { return e4_iget_flags(fs, ino, false, out); }
+
+int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode **out) {
     struct e4_inode *in, *nin = NULL;
     int err;
 
@@ -138,6 +141,15 @@ int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
         for (in = fs->ihash[ihash(fs, ino)]; in; in = in->hnext)
             if (in->ino == ino)
                 break;
+        if (in && in->dying) {
+            e4_os_unlock(fs->icache_lock);
+            if (nin) {
+                e4_os_lock_free(nin->lock);
+                e4_os_free(nin->raw);
+                e4_os_free(nin);
+            }
+            return E4_ERR_NOENT;
+        }
         if (in) {
             in->refs++;
             e4_os_unlock(fs->icache_lock);
@@ -159,7 +171,7 @@ int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
             return 0;
         }
         e4_os_unlock(fs->icache_lock);
-        err = load(fs, ino, &nin);
+        err = load(fs, ino, orphan, &nin);
         if (err)
             return err;
     }
@@ -181,6 +193,18 @@ void e4_iput(struct e4_inode *in) {
     if (--in->refs > 0) {
         e4_os_unlock(fs->icache_lock);
         return;
+    }
+    if (e4_raw(in)->i_links_count == 0 && in->ino >= fs->first_ino && !in->dying && !in->bad && !fs->readonly &&
+        !fs->write_error) {
+        /* the last reference to a deleted inode: free it (no handle may be held here) */
+        in->dying = true;
+        in->refs = 1;
+        e4_os_unlock(fs->icache_lock);
+        int err = e4_inode_evict(in);
+        if (err)
+            E4_WARN("inode %u: can't free it (%s); it stays an orphan", in->ino, e4_strerror(err));
+        e4_os_lock_excl(fs->icache_lock);
+        in->refs--;
     }
     struct e4_inode **pp = &fs->ihash[ihash(fs, in->ino)];
     while (*pp && *pp != in)

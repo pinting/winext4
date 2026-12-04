@@ -153,6 +153,9 @@ static NTSTATUS mount_volume(PIRP Irp) {
 
     RtlZeroMemory(&opts, sizeof(opts));
     opts.readonly = !writable || (real->Characteristics & FILE_READ_ONLY_DEVICE) != 0;
+#if !E4_FSD_WRITES
+    opts.readonly = true; /* the core writes; the FSD's write paths come next (GOAL.md S5) */
+#endif
     why[0] = 0;
     err = e4_mount(&vcb->kdev, length, sector, &opts, &vcb->fs, why, sizeof(why));
     if (err) {
