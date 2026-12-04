@@ -174,7 +174,7 @@ on the volume device, so the core controls write order:
 
 | File | Role |
 |---|---|
-| `init.c` | DriverEntry, control device `\Device\WinExt4`, file system registration, registry parameters, unload when idle |
+| `init.c` | DriverEntry, control device `\Device\WinExt4`, file system registration, registry parameters (no unload: §3.4) |
 | `provider.c` | volume provider: PnP notifications (disks, volumes, hidden volumes), superblock probe, volume devices, mount manager, drive letters, underlying device removal (§3.4) |
 | `voldev.c` | the volume devices' I/O: read/write/flush pass-through with offset, mountdev IOCTLs, length/geometry, query-remove veto |
 | `mount.c` | mount/verify/dismount, VCB, lock/unlock/dismount FSCTLs, PnP on mounted volumes, shutdown |
@@ -209,6 +209,14 @@ on the volume device, so the core controls write order:
 * The driver is a file system service started at boot (`SERVICE_SYSTEM_START`, group
   "File System"), installed by `winext4.inf` (right-click Install, or
   `rundll32 setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 132 winext4.inf`).
+  The INF is a legacy INF without `Class`/`ClassGuid`: with a class, Windows 11 imports it
+  into the driver store and requires a signed catalog, which can't be made on Linux.
+* The driver can't be unloaded: once a file system driver has called
+  `IoRegisterFileSystem`, Windows never calls its DriverUnload, even after
+  `IoUnregisterFileSystem` (tested: register and unregister in DriverEntry, then stop:
+  STOP_PENDING forever). So there is no DriverUnload (`sc stop` fails at once with 1052),
+  updates need a restart, and leak checks use the driver's pool counters
+  (`IOCTL_WINEXT4_GET_STATS`) instead of an idle unload.
 
 ### 3.5 Windows semantics on ext4
 
@@ -308,7 +316,7 @@ Each stage ends with its tests passing and a commit (here and, for the tests, in
 | Stage | Content | Status |
 |---|---|---|
 | S0 | VM files moved into volume-drivers's `vm/`, the ISO to `windows.iso`; plan (this file) | done |
-| S1 | New tree: CMake/clang build of a driver skeleton (load, register, unload), Makefile, INF, LICENSE, README; Ext4Fsd's tree, Ext2Mgr, Ext2Srv and the VS solution removed; volume-drivers: build, deploy and the ext4 host side (`internal/fs/ext4.go`) | |
+| S1 | New tree: CMake/clang build of a driver skeleton (load, register, unload), Makefile, INF, LICENSE, README; Ext4Fsd's tree, Ext2Mgr, Ext2Srv and the VS solution removed; volume-drivers: build and the ext4 host side (`internal/fs/ext4.go`) | done |
 | S2 | Core, read-only: superblock, groups, inodes, extents, indirect, directories, htree, xattrs, inline data, symlinks, checksums, casefold lookup; host tests over the image matrix; fuzzing | |
 | S3 | FSD, read-only, and the volume provider: mount, create, read, directory enumeration, information classes, volume information, reparse points, automount and drive letters, removal; E1, E2 (read part), F1 (read part) | |
 | S4 | Core, writing: bcache, transactions, jbd2 writing/recovery, allocators, inode lifecycle, extents/indirect writes, directories incl. htree splits, xattrs, inline conversion, orphans, MMP, quota, bigalloc, casefold insert; host model tests, crash simulation | |
@@ -320,3 +328,9 @@ Each stage ends with its tests passing and a commit (here and, for the tests, in
 
 * S0: VM files and the ISO moved; the old VM was shut down cleanly first and boots from
   `vm/`. The SEH toolchain was verified in the VM (§2).
+* S1: the new tree builds with CMake/clang; the skeleton installs from the INF, starts,
+  registers, answers the control device (volume-drivers's `e4diag.exe stats|log`). MinGW quirks:
+  `-fgnu89-inline` for the headers' inline functions, the intrinsic guards for
+  `InterlockedBitTestAndSet/Reset`, no `ExAllocatePool2`/`IoCreateDeviceSecure` (DACLs are
+  set by hand), the object-type import slots (`compat.h`). volume-drivers: `internal/fs/ext4.go`
+  (mkfs.ext4 -d, e2fsck -fn, debugfs rdump) passes the host round trip.

@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Dénes Tornyi
+
+cmake_minimum_required(VERSION 3.16)
+
+project(winext4 VERSION 0.1.0 LANGUAGES C RC)
+
+if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang" OR NOT MINGW)
+    message(FATAL_ERROR "WinExt4 is built with clang for MinGW-w64 (see the Makefile)")
+endif()
+
+set(CMAKE_C_STANDARD 11)
+
+# --------------------------------------
+# The ext4 core (portable; also built on the host by volume-drivers's unit tests and fuzzers)
+
+set(CORE_SRC
+    core/crc.c)
+
+# --------------------------------------
+# winext4.sys
+
+configure_file(driver/winext4.rc.in ${CMAKE_CURRENT_BINARY_DIR}/winext4.rc @ONLY)
+
+add_library(winext4 SHARED
+    ${CORE_SRC}
+    driver/init.c
+    driver/log.c
+    ${CMAKE_CURRENT_BINARY_DIR}/winext4.rc)
+
+set_target_properties(winext4 PROPERTIES PREFIX "" SUFFIX ".sys")
+target_include_directories(winext4 PRIVATE core driver include ${CMAKE_SYSROOT}/include/ddk)
+target_compile_definitions(winext4 PRIVATE _KERNEL_MODE NTDDI_VERSION=0x0A000000 _WIN32_WINNT=0x0A00
+    WINEXT4_VERSION="${PROJECT_VERSION}" E4_KERNEL
+    # wdm.h defines these again as static inline functions, which clang then emits globally
+    __INTRINSIC_DEFINED_InterlockedBitTestAndSet __INTRINSIC_DEFINED_InterlockedBitTestAndReset)
+# -fms-extensions: __try/__except/__finally. -mllvm -trap-unreachable: keeps an __except
+# label after a noreturn call out of the enclosing __finally range. -fasync-exceptions:
+# faults of instructions inside a __try body are caught too (GOAL.md §2).
+target_compile_options(winext4 PRIVATE -fgnu89-inline -fms-extensions -mllvm -trap-unreachable -Xclang -fasync-exceptions
+    -Wall -Wextra -Werror=implicit-function-declaration -Werror=incompatible-pointer-types
+    -Werror=int-conversion -Werror=return-type
+    -Wno-unused-parameter -Wno-missing-field-initializers -Wno-pragma-pack -Wno-microsoft-anon-tag
+    -Wno-unknown-pragmas -Wno-ignored-attributes
+    -fno-builtin -ffreestanding -fno-stack-protector -mno-red-zone -fno-strict-aliasing)
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_definitions(winext4 PRIVATE _DEBUG E4_DEBUG)
+endif()
+target_link_libraries(winext4 ntoskrnl hal gcc)
+target_link_options(winext4 PRIVATE -nostdlib -Wl,--subsystem,native -Wl,--entry,DriverEntry
+    -Wl,--file-alignment,0x1000 -Wl,--section-alignment,0x1000 -Wl,--exclude-all-symbols
+    -Wl,--dynamicbase -Wl,--nxcompat -Wl,--image-base,0x140000000)

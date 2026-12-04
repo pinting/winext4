@@ -1,0 +1,60 @@
+; SPDX-License-Identifier: GPL-2.0-or-later
+; Copyright (C) 2026 Dénes Tornyi
+;
+; WinExt4: installs winext4.sys as a file system driver started at boot.
+; Install:   right-click, Install (or: rundll32 setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 132 winext4.inf)
+; Uninstall: rundll32 setupapi.dll,InstallHinfSection DefaultUninstall.NTamd64 132 winext4.inf
+
+[Version]
+Signature   = "$Windows NT$"
+Provider    = %Provider%
+DriverVer   = 12/04/2026,0.1.0.0
+
+[DestinationDirs]
+DefaultDestDir      = 12
+WinExt4.DriverFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+winext4.sys = 1
+
+[DefaultInstall.NTamd64]
+CopyFiles = WinExt4.DriverFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = %ServiceName%,0x800,WinExt4.Service
+
+[DefaultUninstall.NTamd64]
+DelFiles = WinExt4.DriverFiles
+LegacyUninstall = 1
+
+[DefaultUninstall.NTamd64.Services]
+DelService = %ServiceName%,0x200
+
+[WinExt4.DriverFiles]
+winext4.sys
+
+[WinExt4.Service]
+DisplayName    = %ServiceDisplay%
+Description    = %ServiceDescription%
+ServiceBinary  = %12%\winext4.sys
+ServiceType    = 2          ; SERVICE_FILE_SYSTEM_DRIVER
+StartType      = 1          ; SERVICE_SYSTEM_START
+ErrorControl   = 1          ; SERVICE_ERROR_NORMAL
+LoadOrderGroup = "File System"
+AddReg         = WinExt4.Parameters
+
+[WinExt4.Parameters]
+HKR,Parameters,AutoMount,0x00010003,1
+HKR,Parameters,DefaultUid,0x00010001,0
+HKR,Parameters,DefaultGid,0x00010001,0
+HKR,Parameters,DefaultUmask,0x00010001,0x12
+
+[Strings]
+Provider           = "WinExt4"
+DiskName           = "WinExt4 installation disk"
+ServiceName        = "winext4"
+ServiceDisplay     = "WinExt4 file system driver"
+ServiceDescription = "Reads and writes Linux ext4 file systems"
