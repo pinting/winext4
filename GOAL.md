@@ -317,7 +317,7 @@ Each stage ends with its tests passing and a commit (here and, for the tests, in
 |---|---|---|
 | S0 | VM files moved into volume-drivers's `vm/`, the ISO to `windows.iso`; plan (this file) | done |
 | S1 | New tree: CMake/clang build of a driver skeleton (load, register, unload), Makefile, INF, LICENSE, README; Ext4Fsd's tree, Ext2Mgr, Ext2Srv and the VS solution removed; volume-drivers: build and the ext4 host side (`internal/fs/ext4.go`) | done |
-| S2 | Core, read-only: superblock, groups, inodes, extents, indirect, directories, htree, xattrs, inline data, symlinks, checksums, casefold lookup; host tests over the image matrix; fuzzing | |
+| S2 | Core, read-only: superblock, groups, inodes, extents, indirect, directories, htree, xattrs, inline data, symlinks, checksums, casefold lookup; host tests over the image matrix; fuzzing | done |
 | S3 | FSD, read-only, and the volume provider: mount, create, read, directory enumeration, information classes, volume information, reparse points, automount and drive letters, removal; E1, E2 (read part), F1 (read part) | |
 | S4 | Core, writing: bcache, transactions, jbd2 writing/recovery, allocators, inode lifecycle, extents/indirect writes, directories incl. htree splits, xattrs, inline conversion, orphans, MMP, quota, bigalloc, casefold insert; host model tests, crash simulation | |
 | S5 | FSD, writing: write paths, delayed allocation, create/delete/rename/links, set information, EAs, symlink creation, sparse/zero data, flush, shutdown; all F tests and E tests | |
@@ -334,3 +334,15 @@ Each stage ends with its tests passing and a commit (here and, for the tests, in
   `InterlockedBitTestAndSet/Reset`, no `ExAllocatePool2`/`IoCreateDeviceSecure` (DACLs are
   set by hand), the object-type import slots (`compat.h`). volume-drivers: `internal/fs/ext4.go`
   (mkfs.ext4 -d, e2fsck -fn, debugfs rdump) passes the host round trip.
+  A file system driver can't be unloaded once it registered (§3.4): updates go by
+  replacing the file and restarting.
+* S2: the read-only core: superblock/feature policy, group descriptors incl. meta_bg,
+  bcache, inodes, extents, indirect maps, inline data, xattrs incl. EA inodes,
+  linear/inline/htree directories (2 and 3 levels, hash-ordered readdir with resumable
+  cookies), Linux's casefold tables, jbd2 recovery (into memory on read-only mounts).
+  volume-drivers `tests/unit/ext4`: 30 mkfs profiles walked and compared with the source tree
+  (contents, modes, owners, xattrs, timestamps incl. epoch bits, devices, hard links,
+  casefolded lookups, journal replay checked against e2fsck's); corrupted images
+  walked under ASan/UBSan; `tests/fuzz/fuzz_ext4` (libFuzzer). The kernel build links
+  the core with `os_kernel.c` (IRP I/O independent of APCs, ERESOURCE locks);
+  `ntoskrnl_extra.def` supplies imports MinGW lacks.

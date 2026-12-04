@@ -10,4 +10,13 @@
 #include <stdbool.h>
 #include <stdarg.h>
 
+/* the compiler expands these inline or calls the kernel's / C library's exports */
+#define e4_memcpy  __builtin_memcpy
+#define e4_memmove __builtin_memmove
+#define e4_memset  __builtin_memset
+#define e4_memcmp  __builtin_memcmp
+#define e4_min(a, b) ((a) < (b) ? (a) : (b))
+#define e4_max(a, b) ((a) > (b) ? (a) : (b))
+#define e4_unlikely(x) __builtin_expect(!!(x), 0)
+
 #endif

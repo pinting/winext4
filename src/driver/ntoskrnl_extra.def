@@ -1,0 +1,4 @@
+; Kernel exports MinGW-w64's libntoskrnl.a lacks (Windows 10 has them all).
+LIBRARY ntoskrnl.exe
+EXPORTS
+KeQuerySystemTimePrecise

@@ -15,7 +15,9 @@ set(CMAKE_C_STANDARD 11)
 # The ext4 core (portable; also built on the host by volume-drivers's unit tests and fuzzers)
 
 set(CORE_SRC
-    core/crc.c)
+    core/crc.c core/csum.c core/util.c core/bcache.c core/super.c core/inode.c core/extents.c
+    core/indirect.c core/map.c core/xattr.c core/hash.c core/dir.c core/htree.c core/casefold.c
+    core/utf8norm.c core/utf8data.c core/journal.c core/name.c)
 
 # --------------------------------------
 # winext4.sys
@@ -26,9 +28,18 @@ add_library(winext4 SHARED
     ${CORE_SRC}
     driver/init.c
     driver/log.c
+    driver/os_kernel.c
     ${CMAKE_CURRENT_BINARY_DIR}/winext4.rc)
 
 set_target_properties(winext4 PROPERTIES PREFIX "" SUFFIX ".sys")
+
+# imports MinGW's ntoskrnl import library lacks
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/libntoskrnl_extra.a
+    COMMAND x86_64-w64-mingw32-dlltool -d ${CMAKE_CURRENT_SOURCE_DIR}/driver/ntoskrnl_extra.def
+            -l ${CMAKE_CURRENT_BINARY_DIR}/libntoskrnl_extra.a
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/driver/ntoskrnl_extra.def)
+add_custom_target(ntoskrnl_extra DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/libntoskrnl_extra.a)
+add_dependencies(winext4 ntoskrnl_extra)
 target_include_directories(winext4 PRIVATE core driver include ${CMAKE_SYSROOT}/include/ddk)
 target_compile_definitions(winext4 PRIVATE _KERNEL_MODE NTDDI_VERSION=0x0A000000 _WIN32_WINNT=0x0A00
     WINEXT4_VERSION="${PROJECT_VERSION}" E4_KERNEL
@@ -46,7 +57,7 @@ target_compile_options(winext4 PRIVATE -fgnu89-inline -fms-extensions -mllvm -tr
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_definitions(winext4 PRIVATE _DEBUG E4_DEBUG)
 endif()
-target_link_libraries(winext4 ntoskrnl hal gcc)
+target_link_libraries(winext4 ${CMAKE_CURRENT_BINARY_DIR}/libntoskrnl_extra.a ntoskrnl hal gcc)
 target_link_options(winext4 PRIVATE -nostdlib -Wl,--subsystem,native -Wl,--entry,DriverEntry
     -Wl,--file-alignment,0x1000 -Wl,--section-alignment,0x1000 -Wl,--exclude-all-symbols
     -Wl,--dynamicbase -Wl,--nxcompat -Wl,--image-base,0x140000000)

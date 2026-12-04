@@ -1,0 +1,390 @@
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (C) 2026 Dénes Tornyi
+ *
+ * Hashed directory indexes (htree, Daniel Phillips' design; Linux fs/ext4/namei.c
+ * dx_probe/ext4_dx_find_entry/ext4_htree_next_block, dir.c ext4_dx_readdir): lookup and
+ * hash-ordered reading. A structural problem in the index makes the callers fall back to
+ * reading the directory linearly (E4_ERR_UNSUPP), as Linux does. */
+
+#include "e4_int.h"
+
+#define MAX_LEVELS 3
+
+struct dx_frame {
+    struct e4_buf *b;
+    const struct e4_dx_entry *entries;
+    unsigned count;
+    unsigned at;
+};
+
+struct dx_path {
+    struct dx_frame f[MAX_LEVELS];
+    int levels;         /* index levels in use (1 = root only) */
+    int version;        /* hash version incl. unsigned */
+};
+
+static void path_release(struct dx_path *p) {
+    for (int i = 0; i < p->levels; i++) {
+        e4_brelse(p->f[i].b);
+        p->f[i].b = NULL;
+    }
+    p->levels = 0;
+}
+
+static uint32_t dx_block(const struct e4_dx_entry *e) { return e->block & 0x0fffffff; }
+
+static unsigned root_limit(struct e4_fs *fs) {
+    return (fs->block_size - 32 - (fs->csum ? (unsigned)sizeof(struct e4_dx_tail) : 0)) / sizeof(struct e4_dx_entry);
+}
+
+static unsigned node_limit(struct e4_fs *fs) {
+    return (fs->block_size - 8 - (fs->csum ? (unsigned)sizeof(struct e4_dx_tail) : 0)) / sizeof(struct e4_dx_entry);
+}
+
+/* reads an index node and checks it; count_off 32 for the root, 8 for others */
+static int read_node(struct e4_inode *dir, uint32_t lblk, unsigned count_off, unsigned limit, struct dx_frame *f) {
+    struct e4_fs *fs = dir->fs;
+    struct e4_map m;
+    int err = e4_bmap(dir, lblk, 1, &m);
+    if (err)
+        return err;
+    if (m.kind != E4_MAP_DATA || lblk >= (dir->size >> fs->block_bits))
+        return E4_ERR_UNSUPP;
+    err = e4_bread(fs, m.pblk, &f->b);
+    if (err)
+        return err;
+    const struct e4_dx_countlimit *cl = (const void *)(f->b->data + count_off);
+    if (cl->limit != limit || cl->count == 0 || cl->count > cl->limit) {
+        e4_brelse(f->b);
+        f->b = NULL;
+        E4_WARN("directory %u: bad htree node %u", dir->ino, lblk);
+        return E4_ERR_UNSUPP;
+    }
+    if (count_off == 8) {
+        const struct e4_dirent *d = (const void *)f->b->data;
+        if (d->inode != 0 || e4_rec_len(d->rec_len, fs->block_size) != fs->block_size) {
+            e4_brelse(f->b);
+            f->b = NULL;
+            return E4_ERR_UNSUPP;
+        }
+    }
+    if (fs->csum && !(f->b->flags & E4_BUF_VERIFIED)) {
+        if (!e4_csum_dx_ok(fs, dir->csum_seed, f->b->data, count_off)) {
+            e4_brelse(f->b);
+            f->b = NULL;
+            return e4_corrupt(fs, "htree node checksum", m.pblk);
+        }
+        __atomic_or_fetch(&f->b->flags, E4_BUF_VERIFIED, __ATOMIC_RELAXED);
+    }
+    f->entries = (const struct e4_dx_entry *)(f->b->data + count_off);
+    f->count = cl->count;
+    f->at = 0;
+    return 0;
+}
+
+/* entries[0] has no hash (it holds the count/limit): position of the last entry whose hash <= h */
+static unsigned search(const struct dx_frame *f, uint32_t h) {
+    unsigned lo = 1, hi = f->count; /* [lo, hi) */
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (f->entries[mid].hash > h)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return lo - 1;
+}
+
+/* reads the root and the hash version; levels set to 0 */
+static int read_root(struct e4_inode *dir, struct dx_path *p, unsigned *indirect) {
+    struct e4_fs *fs = dir->fs;
+    int err;
+
+    e4_memset(p, 0, sizeof(*p));
+    err = read_node(dir, 0, 32, root_limit(fs), &p->f[0]);
+    if (err)
+        return err;
+    p->levels = 1;
+    const uint8_t *d = p->f[0].b->data;
+    const struct e4_dirent *dot = (const void *)d, *dotdot = (const void *)(d + 12);
+    const struct e4_dx_root_info *info = (const void *)(d + 24);
+    if (e4_rec_len(dot->rec_len, fs->block_size) != 12 || e4_rec_len(dotdot->rec_len, fs->block_size) != fs->block_size - 12 ||
+        info->reserved_zero || info->info_length != 8 || (info->unused_flags & 1)) {
+        path_release(p);
+        return E4_ERR_UNSUPP;
+    }
+    int v = info->hash_version;
+    if (v != E4_HASH_LEGACY && v != E4_HASH_HALF_MD4 && v != E4_HASH_TEA && v != E4_HASH_SIPHASH) {
+        path_release(p);
+        return E4_ERR_UNSUPP;
+    }
+    if (fs->hash_unsigned && v <= E4_HASH_TEA)
+        v += 3;
+    p->version = v;
+    unsigned max_levels = (fs->incompat & E4_INCOMPAT_LARGEDIR) ? E4_HTREE_LEVEL : E4_HTREE_LEVEL_COMPAT;
+    if (info->indirect_levels >= max_levels) {
+        path_release(p);
+        return E4_ERR_UNSUPP;
+    }
+    *indirect = info->indirect_levels;
+    return 0;
+}
+
+/* walks from the root to the leaf for hash h (Linux: dx_probe) */
+static int probe(struct e4_inode *dir, uint32_t h, struct dx_path *p, uint32_t *leaf) {
+    unsigned indirect;
+    int err = read_root(dir, p, &indirect);
+    if (err)
+        return err;
+    for (unsigned level = 0;; level++) {
+        struct dx_frame *f = &p->f[level];
+        f->at = search(f, h);
+        if (level == indirect) {
+            *leaf = dx_block(&f->entries[f->at]);
+            return 0;
+        }
+        err = read_node(dir, dx_block(&f->entries[f->at]), 8, node_limit(dir->fs), &p->f[level + 1]);
+        if (err) {
+            path_release(p);
+            return err;
+        }
+        p->levels++;
+    }
+}
+
+/* the next leaf in hash order (Linux: ext4_htree_next_block); returns 1 at the end. With
+ * start_hash, *next_hash gets the next leaf's starting hash (collision bit included). */
+static int next_leaf(struct e4_inode *dir, struct dx_path *p, uint32_t *leaf, uint32_t *next_hash) {
+    int level = p->levels - 1;
+    while (level >= 0 && p->f[level].at + 1 >= p->f[level].count)
+        level--;
+    if (level < 0)
+        return 1;
+    p->f[level].at++;
+    if (next_hash)
+        *next_hash = p->f[level].entries[p->f[level].at].hash;
+    for (int l = level; l + 1 < p->levels; l++) {
+        e4_brelse(p->f[l + 1].b);
+        p->f[l + 1].b = NULL;
+        int err = read_node(dir, dx_block(&p->f[l].entries[p->f[l].at]), 8, node_limit(dir->fs), &p->f[l + 1]);
+        if (err) {
+            p->levels = l + 1;
+            return err;
+        }
+    }
+    *leaf = dx_block(&p->f[p->levels - 1].entries[p->f[p->levels - 1].at]);
+    return 0;
+}
+
+static int read_leaf(struct e4_inode *dir, uint32_t lblk, struct e4_buf **b) {
+    if (lblk >= (dir->size >> dir->fs->block_bits))
+        return e4_corrupt(dir->fs, "htree leaf beyond the directory", dir->ino);
+    int err = e4_dir_bread(dir, lblk, b);
+    if (!err && !*b)
+        return e4_corrupt(dir->fs, "htree leaf is a hole", dir->ino);
+    return err;
+}
+
+int e4_dx_lookup(struct e4_inode *dir, const struct e4_qname *q, uint32_t *ino, unsigned *type) {
+    struct e4_fs *fs = dir->fs;
+    struct dx_path p;
+    struct e4_dx_hash h;
+    uint32_t leaf;
+    int err;
+
+    if ((q->len == 1 && q->name[0] == '.') || (q->len == 2 && q->name[0] == '.' && q->name[1] == '.'))
+        return E4_ERR_UNSUPP; /* the linear code reads them from the root block */
+    if (dir->flags & E4_ENCRYPT_FL)
+        return E4_ERR_UNSUPP; /* hashes of encrypted names: let the linear scan compare bytes */
+    {
+        unsigned indirect;
+        err = read_root(dir, &p, &indirect);
+        if (err)
+            return err;
+        int v = p.version;
+        path_release(&p);
+        if (v == E4_HASH_SIPHASH)
+            return E4_ERR_UNSUPP;
+        err = q->flen >= 0 ? e4_dirhash_raw(v, fs->hash_seed, q->folded, (unsigned)q->flen, &h.hash, &h.minor)
+                           : e4_dirhash_raw(v, fs->hash_seed, q->name, q->len, &h.hash, &h.minor);
+        if (err)
+            return E4_ERR_UNSUPP;
+    }
+    err = probe(dir, h.hash, &p, &leaf);
+    if (err)
+        return err;
+    for (;;) {
+        struct e4_buf *b;
+        err = read_leaf(dir, leaf, &b);
+        if (err)
+            break;
+        err = e4_dir_find_in_block(dir, b->data, e4_dir_leaf_size(fs, b->data), q, ino, type, NULL);
+        e4_brelse(b);
+        if (err != E4_ERR_NOENT)
+            break;
+        /* continue into the next leaf only if it continues a run of equal hashes */
+        uint32_t nh;
+        int r = next_leaf(dir, &p, &leaf, &nh);
+        if (r < 0) {
+            err = r;
+            break;
+        }
+        if (r == 1 || !(nh & 1) || (nh & ~1u) != h.hash) {
+            err = E4_ERR_NOENT;
+            break;
+        }
+    }
+    path_release(&p);
+    return err;
+}
+
+/* ------------------------------------------------------------------------
+ * readdir in hash order. Cookies: 0 start, 1 after ".", 2 after "..", and
+ * ((hash >> 1) << 32 | minor) + 3 for entries.
+ * ------------------------------------------------------------------------ */
+
+struct dent {
+    uint64_t key;
+    uint32_t off;
+};
+
+static void heap_sift(struct dent *a, size_t n, size_t i) {
+    for (;;) {
+        size_t m = i, l = 2 * i + 1, r = l + 1;
+        if (l < n && a[l].key > a[m].key)
+            m = l;
+        if (r < n && a[r].key > a[m].key)
+            m = r;
+        if (m == i)
+            return;
+        struct dent t = a[i];
+        a[i] = a[m];
+        a[m] = t;
+        i = m;
+    }
+}
+
+static void sort_dents(struct dent *a, size_t n) {
+    for (size_t i = n / 2; i-- > 0;)
+        heap_sift(a, n, i);
+    for (size_t end = n; end > 1; end--) {
+        struct dent t = a[0];
+        a[0] = a[end - 1];
+        a[end - 1] = t;
+        heap_sift(a, end - 1, 0);
+    }
+}
+
+static inline uint64_t make_key(uint32_t hash, uint32_t minor) {
+    return (((uint64_t)(hash >> 1) << 32) | minor) + 3;
+}
+
+int e4_dx_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx) {
+    struct e4_fs *fs = dir->fs;
+    struct dx_path p;
+    unsigned indirect;
+    uint32_t leaf;
+    struct dent *ents = NULL;
+    char *fold = NULL;
+    bool stored_hash = (dir->flags & E4_ENCRYPT_FL) && (dir->flags & E4_CASEFOLD_FL);
+    int err;
+
+    err = read_root(dir, &p, &indirect);
+    if (err)
+        return err;
+    if (p.version == E4_HASH_SIPHASH && !stored_hash) {
+        path_release(&p);
+        return E4_ERR_UNSUPP;
+    }
+    if (cookie < 3) {
+        const uint8_t *d = p.f[0].b->data;
+        const struct e4_dirent *dot = (const void *)d, *dotdot = (const void *)(d + 12);
+        int r = 0;
+        if (cookie == 0)
+            r = fill(ctx, ".", 1, dot->inode, E4_FT_DIR, 1);
+        if (!r && cookie <= 1)
+            r = fill(ctx, "..", 2, dotdot->inode, E4_FT_DIR, 2);
+        if (r) {
+            err = r < 0 ? r : 0;
+            goto out;
+        }
+        cookie = 3;
+    }
+    uint32_t start_hash = (uint32_t)(((cookie - 3) >> 32) << 1);
+    path_release(&p);
+    err = probe(dir, start_hash, &p, &leaf);
+    if (err)
+        return err;
+    ents = e4_os_alloc((fs->block_size / E4_DIR_REC_LEN(1) + 1) * sizeof(*ents));
+    if (!ents) {
+        err = E4_ERR_NOMEM;
+        goto out;
+    }
+    if (e4_dir_casefolded(dir) && !(dir->flags & E4_ENCRYPT_FL) && !(fold = e4_os_alloc(E4_CF_MAX))) {
+        err = E4_ERR_NOMEM;
+        goto out;
+    }
+    for (;;) {
+        struct e4_buf *b;
+        err = read_leaf(dir, leaf, &b);
+        if (err)
+            break;
+        uint32_t size = e4_dir_leaf_size(fs, b->data);
+        size_t n = 0;
+        for (uint32_t o = 0; o < size;) {
+            if (!e4_dirent_ok(fs, b->data, o, size)) {
+                e4_corrupt(fs, "directory entry", dir->ino);
+                break;
+            }
+            const struct e4_dirent *d = (const void *)(b->data + o);
+            if (d->inode) {
+                uint32_t h, mi;
+                if (stored_hash) {
+                    uint32_t ho = o + ((8 + d->name_len + 3) & ~3u);
+                    if (ho + 8 > o + e4_rec_len(d->rec_len, fs->block_size)) {
+                        e4_corrupt(fs, "directory entry without its hash", dir->ino);
+                        h = mi = 0;
+                    } else {
+                        h = e4_le32(b->data + ho);
+                        mi = e4_le32(b->data + ho + 4);
+                    }
+                } else {
+                    int fl = fold ? e4_casefold(fs, d->name, d->name_len, fold, E4_CF_MAX) : -1;
+                    if (fl >= 0)
+                        e4_dirhash_raw(p.version, fs->hash_seed, fold, (unsigned)fl, &h, &mi);
+                    else
+                        e4_dirhash_raw(p.version, fs->hash_seed, d->name, d->name_len, &h, &mi);
+                }
+                uint64_t key = make_key(h, mi);
+                if (key >= cookie) {
+                    ents[n].key = key;
+                    ents[n].off = o;
+                    n++;
+                }
+            }
+            o += e4_rec_len(d->rec_len, fs->block_size);
+        }
+        sort_dents(ents, n);
+        for (size_t i = 0; i < n; i++) {
+            const struct e4_dirent *d = (const void *)(b->data + ents[i].off);
+            unsigned type = (fs->incompat & E4_INCOMPAT_FILETYPE) && d->file_type < E4_FT_MAX ? d->file_type : E4_FT_UNKNOWN;
+            int r = fill(ctx, d->name, d->name_len, d->inode, type, ents[i].key + 1);
+            if (r) {
+                e4_brelse(b);
+                err = r < 0 ? r : 0;
+                goto out;
+            }
+        }
+        e4_brelse(b);
+        int r = next_leaf(dir, &p, &leaf, NULL);
+        if (r) {
+            err = r < 0 ? r : 0;
+            break;
+        }
+    }
+out:
+    e4_os_free(fold);
+    e4_os_free(ents);
+    path_release(&p);
+    return err;
+}

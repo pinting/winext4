@@ -1,0 +1,538 @@
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (C) 2026 Dénes Tornyi
+ *
+ * The superblock and the group descriptors: probing, the feature policy (GOAL.md §4),
+ * mounting and unmounting. The checks follow Linux's ext4_fill_super() and
+ * ext4_check_descriptors() (fs/ext4/super.c). */
+
+#include "e4_int.h"
+
+/* until the write path exists every mount is read-only */
+#ifndef E4_WRITE_SUPPORT
+#define E4_WRITE_SUPPORT 0
+#endif
+
+uint64_t e4_sb_blocks(const struct e4_super *sb) {
+    uint64_t v = sb->s_blocks_count_lo;
+    if (sb->s_feature_incompat & E4_INCOMPAT_64BIT)
+        v |= (uint64_t)sb->s_blocks_count_hi << 32;
+    return v;
+}
+
+uint64_t e4_sb_free_blocks(const struct e4_super *sb) {
+    uint64_t v = sb->s_free_blocks_count_lo;
+    if (sb->s_feature_incompat & E4_INCOMPAT_64BIT)
+        v |= (uint64_t)sb->s_free_blocks_count_hi << 32;
+    return v;
+}
+
+uint64_t e4_sb_r_blocks(const struct e4_super *sb) {
+    uint64_t v = sb->s_r_blocks_count_lo;
+    if (sb->s_feature_incompat & E4_INCOMPAT_64BIT)
+        v |= (uint64_t)sb->s_r_blocks_count_hi << 32;
+    return v;
+}
+
+static bool is_power_of(uint32_t x, uint32_t base) {
+    uint32_t n = base;
+    while (n < x)
+        n *= base;
+    return n == x;
+}
+
+static bool sb_has_super(const struct e4_super *sb, uint32_t group) {
+    if (group == 0)
+        return true;
+    if (sb->s_feature_compat & E4_COMPAT_SPARSE_SUPER2)
+        return group == sb->s_backup_bgs[0] || group == sb->s_backup_bgs[1];
+    if (group <= 1 || !(sb->s_feature_ro_compat & E4_RO_COMPAT_SPARSE_SUPER))
+        return true;
+    if (!(group & 1))
+        return false;
+    return is_power_of(group, 3) || is_power_of(group, 5) || is_power_of(group, 7);
+}
+
+bool e4_group_has_super(struct e4_fs *fs, uint32_t group) {
+    return sb_has_super(&fs->sb, group);
+}
+
+uint64_t e4_group_first_block(struct e4_fs *fs, uint32_t group) {
+    return (uint64_t)group * fs->blocks_per_group + fs->first_data_block;
+}
+
+/* ------------------------------------------------------------------------
+ * Group descriptors
+ * ------------------------------------------------------------------------ */
+
+struct e4_group_desc *e4_gd(struct e4_fs *fs, uint32_t group) {
+    uint32_t blk = group / fs->desc_per_block, idx = group % fs->desc_per_block;
+    return (struct e4_group_desc *)(fs->gdt[blk]->data + (size_t)idx * fs->desc_size);
+}
+
+#define GD_FIELD64(name, lo, hi)                                                    \
+    uint64_t name(struct e4_fs *fs, const struct e4_group_desc *gd) {               \
+        uint64_t v = gd->lo;                                                        \
+        if (fs->desc_size >= E4_DESC_SIZE_64)                                       \
+            v |= (uint64_t)gd->hi << 32;                                            \
+        return v;                                                                   \
+    }
+#define GD_FIELD32(name, lo, hi)                                                    \
+    uint32_t name(struct e4_fs *fs, const struct e4_group_desc *gd) {               \
+        uint32_t v = gd->lo;                                                        \
+        if (fs->desc_size >= E4_DESC_SIZE_64)                                       \
+            v |= (uint32_t)gd->hi << 16;                                            \
+        return v;                                                                   \
+    }
+
+GD_FIELD64(e4_gd_block_bitmap, bg_block_bitmap_lo, bg_block_bitmap_hi)
+GD_FIELD64(e4_gd_inode_bitmap, bg_inode_bitmap_lo, bg_inode_bitmap_hi)
+GD_FIELD64(e4_gd_inode_table, bg_inode_table_lo, bg_inode_table_hi)
+GD_FIELD32(e4_gd_free_blocks, bg_free_blocks_count_lo, bg_free_blocks_count_hi)
+GD_FIELD32(e4_gd_free_inodes, bg_free_inodes_count_lo, bg_free_inodes_count_hi)
+GD_FIELD32(e4_gd_used_dirs, bg_used_dirs_count_lo, bg_used_dirs_count_hi)
+GD_FIELD32(e4_gd_itable_unused, bg_itable_unused_lo, bg_itable_unused_hi)
+
+/* where descriptor block nr lives (Linux: descriptor_loc) */
+static uint64_t desc_loc(struct e4_fs *fs, uint32_t nr) {
+    uint64_t sb_block = fs->first_data_block; /* the block holding the primary superblock */
+    uint32_t group = fs->desc_per_block * nr;
+    unsigned has_super = 0;
+
+    if (!(fs->incompat & E4_INCOMPAT_META_BG) || nr < fs->sb.s_first_meta_bg)
+        return sb_block + nr + 1;
+    if (e4_group_has_super(fs, group))
+        has_super = 1;
+    if (fs->block_size == 1024 && nr == 0 && fs->first_data_block == 0)
+        has_super++;
+    return e4_group_first_block(fs, group) + has_super;
+}
+
+static void gdt_release(struct e4_fs *fs) {
+    if (fs->gdt) {
+        for (uint32_t i = 0; i < fs->gdt_blocks; i++)
+            if (fs->gdt[i]) {
+                __atomic_and_fetch(&fs->gdt[i]->flags, ~E4_BUF_PINNED, __ATOMIC_RELAXED);
+                e4_brelse(fs->gdt[i]);
+            }
+        e4_os_free(fs->gdt);
+        fs->gdt = NULL;
+    }
+    e4_os_free(fs->gdt_loc);
+    fs->gdt_loc = NULL;
+}
+
+static int gdt_load(struct e4_fs *fs, char *why, size_t why_len) {
+    int err;
+
+    fs->gdt = e4_os_zalloc(fs->gdt_blocks * sizeof(*fs->gdt));
+    fs->gdt_loc = e4_os_zalloc(fs->gdt_blocks * sizeof(*fs->gdt_loc));
+    if (!fs->gdt || !fs->gdt_loc)
+        return E4_ERR_NOMEM;
+    for (uint32_t i = 0; i < fs->gdt_blocks; i++) {
+        fs->gdt_loc[i] = desc_loc(fs, i);
+        err = e4_bread(fs, fs->gdt_loc[i], &fs->gdt[i]);
+        if (err) {
+            e4_snprintf(why, why_len, "can't read group descriptor block %llu", (unsigned long long)fs->gdt_loc[i]);
+            return err;
+        }
+        __atomic_or_fetch(&fs->gdt[i]->flags, E4_BUF_PINNED, __ATOMIC_RELAXED);
+    }
+
+    /* Linux's ext4_check_descriptors */
+    bool flex = fs->incompat & E4_INCOMPAT_FLEX_BG;
+    uint64_t first = fs->first_data_block;
+    for (uint32_t g = 0; g < fs->groups; g++) {
+        struct e4_group_desc *gd = e4_gd(fs, g);
+        uint64_t last = (g == fs->groups - 1 || flex) ? fs->blocks - 1 : first + fs->blocks_per_group - 1;
+        uint64_t bb = e4_gd_block_bitmap(fs, gd), ib = e4_gd_inode_bitmap(fs, gd), it = e4_gd_inode_table(fs, gd);
+        if (bb < first || bb > last || ib < first || ib > last || it < first ||
+            it + fs->inode_blocks_per_group - 1 > last || it + fs->inode_blocks_per_group - 1 < it) {
+            e4_snprintf(why, why_len, "group %u's bitmaps or inode table lie outside the group", g);
+            return e4_corrupt(fs, "group descriptor", g);
+        }
+        if ((fs->csum || fs->gdt_csum) && gd->bg_checksum != e4_csum_gd(fs, g, gd)) {
+            e4_corrupt(fs, "group descriptor checksum", g);
+            if (!fs->readonly) {
+                fs->readonly = true;
+                e4_snprintf(fs->ro_reason, sizeof(fs->ro_reason), "group %u's descriptor checksum is wrong", g);
+            }
+        }
+        if (!flex)
+            first += fs->blocks_per_group;
+    }
+    return 0;
+}
+
+int e4_corrupt(struct e4_fs *fs, const char *what, uint64_t where) {
+    __atomic_add_fetch(&fs->corrupt_count, 1, __ATOMIC_RELAXED);
+    E4_ERR("corruption: %s (%llu)", what, (unsigned long long)where);
+    e4_os_corrupt(fs->dev, what, where);
+    return E4_ERR_CORRUPT;
+}
+
+/* ------------------------------------------------------------------------
+ * Probing: the policy of GOAL.md §4
+ * ------------------------------------------------------------------------ */
+
+static void verdict(struct e4_probe *p, enum e4_verdict v, const char *why) {
+    /* keep the strongest verdict: REFUSE > RO */
+    if (p->verdict == E4_REFUSE || (p->verdict == E4_MOUNT_RO && v == E4_MOUNT_RO))
+        return;
+    p->verdict = v;
+    e4_strlcpy(p->why, why, sizeof(p->why));
+}
+
+void e4_probe_super(const void *raw, uint64_t dev_size, struct e4_probe *p) {
+    const struct e4_super *sb = raw;
+
+    e4_memset(p, 0, sizeof(*p));
+    if (sb->s_magic != E4_SUPER_MAGIC || sb->s_log_block_size > E4_MAX_BLOCK_LOG - E4_MIN_BLOCK_LOG ||
+        sb->s_rev_level > 1)
+        return;
+    uint32_t bs = 1024u << sb->s_log_block_size;
+    uint32_t isize = sb->s_rev_level == 0 ? E4_GOOD_OLD_INODE_SIZE : sb->s_inode_size;
+    uint32_t cbits = (sb->s_feature_ro_compat & E4_RO_COMPAT_BIGALLOC) ? sb->s_log_cluster_size - sb->s_log_block_size : 0;
+    uint64_t blocks = e4_sb_blocks(sb);
+
+    if (isize < E4_GOOD_OLD_INODE_SIZE || isize > bs || (isize & (isize - 1)) ||
+        sb->s_inodes_per_group == 0 || sb->s_inodes_per_group > bs * 8 || sb->s_blocks_per_group == 0 ||
+        sb->s_blocks_per_group > (bs * 8) << (cbits > 30 ? 0 : cbits) || cbits > 16 ||
+        blocks <= sb->s_first_data_block || sb->s_first_data_block > (bs == 1024 ? 1u : 0u) ||
+        sb->s_inodes_count == 0)
+        return;
+    if ((sb->s_feature_ro_compat & E4_RO_COMPAT_METADATA_CSUM) &&
+        (sb->s_checksum_type != E4_CRC32C_CHKSUM || sb->s_checksum != e4_csum_super(sb)))
+        return; /* a damaged superblock: not ours to touch */
+
+    p->verdict = E4_MOUNT_RW;
+    e4_memcpy(p->uuid, sb->s_uuid, 16);
+    e4_memcpy(p->label, sb->s_volume_name, 16);
+    p->label[16] = 0;
+    p->block_size = bs;
+    p->blocks = blocks;
+    p->incompat = sb->s_feature_incompat;
+    p->ro_compat = sb->s_feature_ro_compat;
+    p->compat = sb->s_feature_compat;
+    p->needs_recovery = sb->s_feature_incompat & E4_INCOMPAT_RECOVER;
+
+    if (sb->s_feature_incompat & E4_INCOMPAT_JOURNAL_DEV) {
+        verdict(p, E4_REFUSE, "an external journal device, not a file system");
+        return;
+    }
+    if (sb->s_feature_incompat & ~E4_INCOMPAT_SUPP) {
+        char why[96];
+        e4_snprintf(why, sizeof(why), "unsupported incompatible features 0x%x", sb->s_feature_incompat & ~E4_INCOMPAT_SUPP);
+        verdict(p, E4_REFUSE, why);
+        return;
+    }
+    if (blocks > dev_size / bs) {
+        verdict(p, E4_REFUSE, "the file system is larger than the device");
+        return;
+    }
+    uint64_t groups = (blocks - sb->s_first_data_block + sb->s_blocks_per_group - 1) / sb->s_blocks_per_group;
+    if (groups * sb->s_inodes_per_group != sb->s_inodes_count) {
+        verdict(p, E4_REFUSE, "inode count doesn't match the groups");
+        return;
+    }
+    if ((sb->s_feature_incompat & E4_INCOMPAT_64BIT) &&
+        (sb->s_desc_size < E4_DESC_SIZE_64 || sb->s_desc_size > E4_MAX_DESC_SIZE || (sb->s_desc_size & (sb->s_desc_size - 1)))) {
+        verdict(p, E4_REFUSE, "bad group descriptor size");
+        return;
+    }
+    if ((sb->s_feature_incompat & E4_INCOMPAT_CASEFOLD) &&
+        (sb->s_encoding != E4_ENC_UTF8_12_1 || (sb->s_encoding_flags & ~E4_ENC_STRICT_MODE_FL))) {
+        verdict(p, E4_REFUSE, "unknown casefold encoding");
+        return;
+    }
+    if ((sb->s_feature_incompat & E4_INCOMPAT_RECOVER) && !(sb->s_feature_compat & E4_COMPAT_HAS_JOURNAL)) {
+        verdict(p, E4_REFUSE, "needs journal recovery but has no journal");
+        return;
+    }
+    if ((sb->s_feature_compat & E4_COMPAT_HAS_JOURNAL) && sb->s_journal_inum == 0) {
+        if (sb->s_feature_incompat & E4_INCOMPAT_RECOVER) {
+            verdict(p, E4_REFUSE, "needs recovery from an external journal");
+            return;
+        }
+        verdict(p, E4_MOUNT_RO, "the journal is on another device");
+    }
+    if (sb->s_feature_ro_compat & ~E4_RO_COMPAT_SUPP) {
+        char why[96];
+        e4_snprintf(why, sizeof(why), "unsupported read-only features 0x%x", sb->s_feature_ro_compat & ~E4_RO_COMPAT_SUPP);
+        verdict(p, E4_MOUNT_RO, why);
+    }
+    if (sb->s_feature_ro_compat & E4_RO_COMPAT_READONLY)
+        verdict(p, E4_MOUNT_RO, "marked read-only");
+    if (!E4_WRITE_SUPPORT)
+        verdict(p, E4_MOUNT_RO, "this build of the driver can't write");
+}
+
+/* ------------------------------------------------------------------------
+ * Mount and unmount
+ * ------------------------------------------------------------------------ */
+
+static int read_super(struct e4_fs *fs, struct e4_super *out) {
+    /* bytes 1024-2047, read in device sectors */
+    uint32_t len = e4_max(fs->sector_size, 4096u);
+    uint8_t *buf = e4_os_alloc(len);
+    int err;
+
+    if (!buf)
+        return E4_ERR_NOMEM;
+    err = e4_os_read(fs->dev, 0, buf, len);
+    if (!err)
+        e4_memcpy(out, buf + E4_SUPER_OFFSET, sizeof(*out));
+    e4_os_free(buf);
+    return err;
+}
+
+int e4_super_write(struct e4_fs *fs) {
+    uint32_t ss = fs->sector_size;
+    uint64_t start = E4_SUPER_OFFSET / ss * ss;
+    uint32_t len = (uint32_t)(((E4_SUPER_OFFSET + sizeof(struct e4_super) + ss - 1) / ss * ss) - start);
+    uint8_t *buf;
+    int err;
+
+    if (fs->readonly)
+        return E4_ERR_ROFS;
+    if (fs->csum)
+        fs->sb.s_checksum = e4_csum_super(&fs->sb);
+    buf = e4_os_alloc(len);
+    if (!buf)
+        return E4_ERR_NOMEM;
+    err = e4_os_read(fs->dev, start, buf, len);
+    if (!err) {
+        e4_memcpy(buf + (E4_SUPER_OFFSET - start), &fs->sb, sizeof(fs->sb));
+        err = e4_os_write(fs->dev, start, buf, len, E4_IO_FUA);
+    }
+    e4_os_free(buf);
+    return err;
+}
+
+/* fills the geometry from fs->sb (already probed) */
+static void geometry(struct e4_fs *fs) {
+    const struct e4_super *sb = &fs->sb;
+
+    fs->block_bits = 10 + sb->s_log_block_size;
+    fs->block_size = 1u << fs->block_bits;
+    fs->incompat = sb->s_feature_incompat;
+    fs->ro_compat = sb->s_feature_ro_compat;
+    fs->compat = sb->s_feature_compat;
+    fs->cluster_bits = (fs->ro_compat & E4_RO_COMPAT_BIGALLOC) ? sb->s_log_cluster_size - sb->s_log_block_size : 0;
+    fs->inode_size = sb->s_rev_level == 0 ? E4_GOOD_OLD_INODE_SIZE : sb->s_inode_size;
+    fs->first_ino = sb->s_rev_level == 0 ? E4_GOOD_OLD_FIRST_INO : sb->s_first_ino;
+    fs->inodes_per_group = sb->s_inodes_per_group;
+    fs->blocks_per_group = sb->s_blocks_per_group;
+    fs->clusters_per_group = (fs->ro_compat & E4_RO_COMPAT_BIGALLOC) ? sb->s_clusters_per_group : sb->s_blocks_per_group;
+    fs->desc_size = (fs->incompat & E4_INCOMPAT_64BIT) ? sb->s_desc_size : E4_DESC_SIZE_32;
+    fs->desc_per_block = fs->block_size / fs->desc_size;
+    fs->first_data_block = sb->s_first_data_block;
+    fs->blocks = e4_sb_blocks(sb);
+    fs->groups = (uint32_t)((fs->blocks - fs->first_data_block + fs->blocks_per_group - 1) / fs->blocks_per_group);
+    fs->gdt_blocks = (fs->groups + fs->desc_per_block - 1) / fs->desc_per_block;
+    fs->inodes_count = sb->s_inodes_count;
+    fs->inode_blocks_per_group = (uint32_t)(((uint64_t)fs->inodes_per_group * fs->inode_size + fs->block_size - 1) >> fs->block_bits);
+    fs->csum = fs->ro_compat & E4_RO_COMPAT_METADATA_CSUM;
+    fs->gdt_csum = !fs->csum && (fs->ro_compat & E4_RO_COMPAT_GDT_CSUM);
+    if (fs->incompat & E4_INCOMPAT_CSUM_SEED)
+        fs->csum_seed = sb->s_checksum_seed;
+    else
+        fs->csum_seed = e4_crc32c(~0u, sb->s_uuid, 16);
+    e4_memcpy(fs->hash_seed, sb->s_hash_seed, sizeof(fs->hash_seed));
+    fs->def_hash = sb->s_def_hash_version;
+    fs->hash_unsigned = sb->s_flags & E4_FLAGS_UNSIGNED_HASH;
+    fs->min_extra_isize = sb->s_min_extra_isize;
+    fs->want_extra_isize = sb->s_want_extra_isize;
+}
+
+static void fs_free(struct e4_fs *fs) {
+    gdt_release(fs);
+    e4_bc_free(fs);
+    if (fs->icache_lock)
+        e4_os_lock_free(fs->icache_lock);
+    e4_os_free(fs->ihash);
+    if (fs->sb_lock)
+        e4_os_lock_free(fs->sb_lock);
+    e4_os_free(fs);
+}
+
+int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4_mount_opts *opts,
+             struct e4_fs **out, char *why, size_t why_len) {
+    struct e4_probe p;
+    struct e4_fs *fs;
+    int err;
+    char dummy[8];
+
+    if (!why) {
+        why = dummy;
+        why_len = sizeof(dummy);
+    }
+    why[0] = 0;
+    e4_crc_init();
+    fs = e4_os_zalloc(sizeof(*fs));
+    if (!fs)
+        return E4_ERR_NOMEM;
+    fs->dev = dev;
+    fs->dev_size = dev_size;
+    fs->sector_size = sector_size ? sector_size : 512;
+    fs->sb_lock = e4_os_lock_new();
+    fs->icache_lock = e4_os_lock_new();
+    fs->ihash_mask = 1023;
+    fs->ihash = e4_os_zalloc((fs->ihash_mask + 1) * sizeof(*fs->ihash));
+    if (!fs->sb_lock || !fs->icache_lock || !fs->ihash) {
+        err = E4_ERR_NOMEM;
+        goto fail;
+    }
+
+    err = read_super(fs, &fs->sb);
+    if (err) {
+        e4_snprintf(why, why_len, "can't read the superblock");
+        goto fail;
+    }
+    e4_probe_super(&fs->sb, dev_size, &p);
+    if (p.verdict == E4_NOT_EXT4 || p.verdict == E4_REFUSE) {
+        e4_strlcpy(why, p.verdict == E4_NOT_EXT4 ? "no ext4 superblock" : p.why, why_len);
+        err = p.verdict == E4_NOT_EXT4 ? E4_ERR_INVAL : E4_ERR_UNSUPP;
+        goto fail;
+    }
+    if (fs->sector_size > (1024u << fs->sb.s_log_block_size)) {
+        e4_snprintf(why, why_len, "the block size is smaller than the device's sectors");
+        err = E4_ERR_UNSUPP;
+        goto fail;
+    }
+    geometry(fs);
+    fs->readonly = (opts && opts->readonly) || p.verdict == E4_MOUNT_RO;
+    if (p.verdict == E4_MOUNT_RO)
+        e4_strlcpy(fs->ro_reason, p.why, sizeof(fs->ro_reason));
+    else if (fs->readonly)
+        e4_strlcpy(fs->ro_reason, "mounted read-only", sizeof(fs->ro_reason));
+
+    uint64_t cache = (opts && opts->cache_mb ? opts->cache_mb : 64) * 1024ull * 1024;
+    uint32_t nbuf = (uint32_t)e4_max(cache >> fs->block_bits, 512ull);
+    err = e4_bc_init(fs, nbuf + fs->gdt_blocks);
+    if (err)
+        goto fail;
+    err = gdt_load(fs, why, why_len);
+    if (err)
+        goto fail;
+
+    if ((fs->compat & E4_COMPAT_HAS_JOURNAL) && (fs->incompat & E4_INCOMPAT_RECOVER)) {
+        err = e4_journal_recover(fs, why, why_len);
+        if (err)
+            goto fail;
+        /* the superblock and descriptors may have been replayed */
+        struct e4_buf *sbb = NULL;
+        uint64_t sbblk = E4_SUPER_OFFSET >> fs->block_bits;
+        uint32_t sboff = E4_SUPER_OFFSET & (fs->block_size - 1);
+        if (fs->overlay_count && (sbb = e4_bc_overlay(fs, sbblk))) {
+            e4_memcpy(&fs->sb, sbb->data + sboff, sizeof(fs->sb));
+            e4_brelse(sbb);
+        } else if (!fs->overlay_count) {
+            err = read_super(fs, &fs->sb);
+            if (err)
+                goto fail;
+        }
+        struct e4_probe p2;
+        e4_probe_super(&fs->sb, dev_size, &p2);
+        if (p2.verdict == E4_NOT_EXT4 || p2.verdict == E4_REFUSE ||
+            fs->sb.s_log_block_size != (uint32_t)(fs->block_bits - 10)) {
+            e4_snprintf(why, why_len, "the superblock replayed from the journal is bad");
+            err = e4_corrupt(fs, "replayed superblock", 0);
+            goto fail;
+        }
+        geometry(fs);
+        gdt_release(fs);
+        e4_bc_shrink(fs, true);
+        err = gdt_load(fs, why, why_len);
+        if (err)
+            goto fail;
+    }
+
+    if (fs->incompat & E4_INCOMPAT_CASEFOLD) {
+        err = e4_cf_init(fs);
+        if (err) {
+            e4_snprintf(why, why_len, "casefold tables unavailable");
+            goto fail;
+        }
+    }
+
+    struct e4_inode *root;
+    err = e4_iget(fs, E4_ROOT_INO, &root);
+    if (err) {
+        e4_snprintf(why, why_len, "can't read the root directory (%s)", e4_strerror(err));
+        goto fail;
+    }
+    bool dir = e4_is_dir(root);
+    e4_iput(root);
+    if (!dir) {
+        e4_snprintf(why, why_len, "the root inode isn't a directory");
+        err = e4_corrupt(fs, "root inode", E4_ROOT_INO);
+        goto fail;
+    }
+
+    if (fs->readonly)
+        e4_strlcpy(why, fs->ro_reason, why_len);
+    E4_LOG("mounted %s: %llu blocks of %u bytes, %u groups, features 0x%x/0x%x/0x%x%s%s", fs->readonly ? "read-only" : "read-write",
+           (unsigned long long)fs->blocks, fs->block_size, fs->groups, fs->compat, fs->incompat, fs->ro_compat,
+           fs->readonly ? ": " : "", fs->readonly ? fs->ro_reason : "");
+    *out = fs;
+    return 0;
+
+fail:
+    if (!why[0])
+        e4_strlcpy(why, e4_strerror(err), why_len);
+    fs_free(fs);
+    return err;
+}
+
+int e4_unmount(struct e4_fs *fs) {
+    if (fs->icount)
+        E4_WARN("unmount with %u inodes still referenced", fs->icount);
+    /* inodes still cached without references */
+    e4_os_lock_excl(fs->icache_lock);
+    for (uint32_t i = 0; i <= fs->ihash_mask; i++) {
+        struct e4_inode *in = fs->ihash[i];
+        while (in) {
+            struct e4_inode *n = in->hnext;
+            e4_os_lock_free(in->lock);
+            e4_os_free(in->raw);
+            e4_os_free(in);
+            in = n;
+        }
+        fs->ihash[i] = NULL;
+    }
+    e4_os_unlock(fs->icache_lock);
+    fs_free(fs);
+    return 0;
+}
+
+bool e4_readonly(struct e4_fs *fs) { return fs->readonly; }
+
+void e4_statfs(struct e4_fs *fs, struct e4_statfs *st) {
+    uint64_t free_clusters = 0, free_inodes = 0;
+
+    e4_memset(st, 0, sizeof(*st));
+    for (uint32_t g = 0; g < fs->groups; g++) {
+        struct e4_group_desc *gd = e4_gd(fs, g);
+        free_clusters += e4_gd_free_blocks(fs, gd);
+        free_inodes += e4_gd_free_inodes(fs, gd);
+    }
+    e4_os_lock_shared(fs->sb_lock);
+    st->block_size = fs->block_size;
+    st->cluster_size = fs->block_size << fs->cluster_bits;
+    st->blocks = fs->blocks;
+    st->free_blocks = e4_min(free_clusters << fs->cluster_bits, fs->blocks);
+    uint64_t r = e4_sb_r_blocks(&fs->sb);
+    st->avail_blocks = st->free_blocks > r ? st->free_blocks - r : 0;
+    st->inodes = fs->inodes_count;
+    st->free_inodes = free_inodes;
+    e4_memcpy(st->uuid, fs->sb.s_uuid, 16);
+    e4_memcpy(st->label, fs->sb.s_volume_name, 16);
+    st->label[16] = 0;
+    st->incompat = fs->incompat;
+    st->ro_compat = fs->ro_compat;
+    st->compat = fs->compat;
+    st->readonly = fs->readonly;
+    st->casefold = fs->incompat & E4_INCOMPAT_CASEFOLD;
+    st->max_name = E4_NAME_LEN;
+    e4_os_unlock(fs->sb_lock);
+}

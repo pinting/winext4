@@ -57,6 +57,15 @@ NTSTATUS e4_log_read(void* buf, ULONG len, ULONG* written);
 void e4_set_device_dacl(PDEVICE_OBJECT devobj, bool world_read_attributes);
 
 /* tracked pool allocations (counted, so the tests see leaks) */
+/* the device the core reads and writes (e4_os_read's dev) */
+typedef struct e4_kdev {
+    PDEVICE_OBJECT target;      /* top of the volume's stack */
+    PFILE_OBJECT fo;            /* optional file object for the IRPs */
+    ULONG sector;
+    BOOLEAN override_verify;    /* SL_OVERRIDE_VERIFY_VOLUME (during mount/verify) */
+    volatile LONG io_errors;
+} e4_kdev;
+
 void* e4_alloc(POOL_TYPE type, SIZE_T size);
 void* e4_zalloc(POOL_TYPE type, SIZE_T size);
 void e4_free(void* p);

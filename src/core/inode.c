@@ -1,0 +1,272 @@
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (C) 2026 Dénes Tornyi
+ *
+ * In-memory inodes: loading and validating on-disk inodes (after Linux's __ext4_iget,
+ * fs/ext4/inode.c), the inode table of referenced inodes, attribute decoding. */
+
+#include "e4_int.h"
+
+static inline uint32_t ihash(struct e4_fs *fs, uint32_t ino) {
+    return (ino * 0x9E3779B1u >> 16) & fs->ihash_mask;
+}
+
+int e4_inode_loc(struct e4_fs *fs, uint32_t ino, uint64_t *blk, uint32_t *off) {
+    if (ino == 0 || ino > fs->inodes_count)
+        return e4_corrupt(fs, "inode number out of range", ino);
+    uint32_t group = (ino - 1) / fs->inodes_per_group;
+    uint32_t index = (ino - 1) % fs->inodes_per_group;
+    struct e4_group_desc *gd = e4_gd(fs, group);
+    if (fs->csum || fs->gdt_csum) {
+        if (gd->bg_flags & E4_BG_INODE_UNINIT)
+            return e4_corrupt(fs, "inode in an uninitialized group", ino);
+        if (index >= fs->inodes_per_group - e4_gd_itable_unused(fs, gd) && ino >= fs->first_ino)
+            return e4_corrupt(fs, "inode in the unused part of the inode table", ino);
+    }
+    uint64_t byte = (uint64_t)index * fs->inode_size;
+    *blk = e4_gd_inode_table(fs, gd) + (byte >> fs->block_bits);
+    *off = (uint32_t)(byte & (fs->block_size - 1));
+    return 0;
+}
+
+void e4_decode_time(uint32_t base, uint32_t extra, bool has_extra, struct e4_time *t) {
+    t->sec = (int32_t)base;
+    t->nsec = 0;
+    if (has_extra) {
+        t->sec += (int64_t)(extra & 3) << 32;
+        t->nsec = extra >> 2;
+        if (t->nsec > 999999999)
+            t->nsec = 999999999;
+    }
+}
+
+static uint64_t raw_size(struct e4_fs *fs, const struct e4_inode_raw *r) {
+    if ((fs->incompat & E4_INCOMPAT_LARGEDIR) || (r->i_mode & E4_S_IFMT) == E4_S_IFREG)
+        return ((uint64_t)r->i_size_high << 32) | r->i_size_lo;
+    return r->i_size_lo;
+}
+
+/* validates a freshly read inode */
+static int check_inode(struct e4_fs *fs, struct e4_inode *in) {
+    struct e4_inode_raw *r = e4_raw(in);
+
+    if (fs->inode_size > E4_GOOD_OLD_INODE_SIZE) {
+        in->extra_isize = r->i_extra_isize;
+        if (E4_GOOD_OLD_INODE_SIZE + (uint32_t)in->extra_isize > fs->inode_size || (in->extra_isize & 3))
+            return e4_corrupt(fs, "inode extra size", in->ino);
+    }
+    in->csum_seed = fs->csum ? e4_inode_seed(fs, in->ino, r->i_generation) : 0;
+    if (!e4_csum_inode_ok(fs, in->csum_seed, in->raw))
+        return e4_corrupt(fs, "inode checksum", in->ino);
+    in->mode = r->i_mode;
+    in->flags = r->i_flags;
+    in->size = raw_size(fs, r);
+    in->file_acl = r->i_file_acl_lo;
+    if (fs->incompat & E4_INCOMPAT_64BIT)
+        in->file_acl |= (uint64_t)r->i_file_acl_high << 32;
+
+    if (r->i_links_count == 0 && in->ino >= fs->first_ino && !(r->i_flags & E4_EA_INODE_FL))
+        return E4_ERR_NOENT; /* deleted or never allocated: a stale reference */
+    if (in->mode == 0 && in->ino >= fs->first_ino)
+        return E4_ERR_NOENT;
+    if (in->file_acl && (in->file_acl < fs->first_data_block || in->file_acl >= fs->blocks))
+        return e4_corrupt(fs, "inode xattr block out of range", in->ino);
+    if ((in->flags & E4_INLINE_DATA_FL) && !(fs->incompat & E4_INCOMPAT_INLINE_DATA))
+        return e4_corrupt(fs, "inline data without the feature", in->ino);
+    if ((in->flags & E4_INLINE_DATA_FL) && (in->flags & E4_EXTENTS_FL))
+        return e4_corrupt(fs, "inode with both inline data and extents", in->ino);
+    if ((int64_t)in->size < 0)
+        return e4_corrupt(fs, "inode size", in->ino);
+
+    unsigned type = in->mode & E4_S_IFMT;
+    if (type != E4_S_IFREG && type != E4_S_IFDIR && type != E4_S_IFLNK && type != E4_S_IFCHR &&
+        type != E4_S_IFBLK && type != E4_S_IFIFO && type != E4_S_IFSOCK && in->ino >= fs->first_ino)
+        return e4_corrupt(fs, "inode type", in->ino);
+    if ((in->flags & E4_EXTENTS_FL) && (type == E4_S_IFREG || type == E4_S_IFDIR || type == E4_S_IFLNK)) {
+        int err = e4_ext_check_header(in, (const struct e4_extent_header *)r->i_block, sizeof(r->i_block), -1);
+        if (err && !(type == E4_S_IFLNK && e4_fast_symlink(in)))
+            return err;
+    }
+    return 0;
+}
+
+static int load(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
+    uint64_t blk;
+    uint32_t off;
+    struct e4_buf *b;
+    struct e4_inode *in;
+    int err;
+
+    err = e4_inode_loc(fs, ino, &blk, &off);
+    if (err)
+        return err;
+    in = e4_os_zalloc(sizeof(*in));
+    if (!in)
+        return E4_ERR_NOMEM;
+    in->raw = e4_os_zalloc(e4_max(fs->inode_size, (uint32_t)sizeof(struct e4_inode_raw)));
+    in->lock = e4_os_lock_new();
+    if (!in->raw || !in->lock) {
+        err = E4_ERR_NOMEM;
+        goto fail;
+    }
+    in->fs = fs;
+    in->ino = ino;
+    in->refs = 1;
+    err = e4_bread(fs, blk, &b);
+    if (err)
+        goto fail;
+    e4_memcpy(in->raw, b->data + off, fs->inode_size);
+    e4_brelse(b);
+    err = check_inode(fs, in);
+    if (err)
+        goto fail;
+    *out = in;
+    return 0;
+fail:
+    if (in->lock)
+        e4_os_lock_free(in->lock);
+    e4_os_free(in->raw);
+    e4_os_free(in);
+    return err;
+}
+
+int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
+    struct e4_inode *in, *nin = NULL;
+    int err;
+
+    for (;;) {
+        e4_os_lock_excl(fs->icache_lock);
+        for (in = fs->ihash[ihash(fs, ino)]; in; in = in->hnext)
+            if (in->ino == ino)
+                break;
+        if (in) {
+            in->refs++;
+            e4_os_unlock(fs->icache_lock);
+            if (nin) {
+                e4_os_lock_free(nin->lock);
+                e4_os_free(nin->raw);
+                e4_os_free(nin);
+            }
+            *out = in;
+            return 0;
+        }
+        if (nin) {
+            uint32_t h = ihash(fs, ino);
+            nin->hnext = fs->ihash[h];
+            fs->ihash[h] = nin;
+            fs->icount++;
+            e4_os_unlock(fs->icache_lock);
+            *out = nin;
+            return 0;
+        }
+        e4_os_unlock(fs->icache_lock);
+        err = load(fs, ino, &nin);
+        if (err)
+            return err;
+    }
+}
+
+void e4_iref(struct e4_inode *in) {
+    e4_os_lock_excl(in->fs->icache_lock);
+    in->refs++;
+    e4_os_unlock(in->fs->icache_lock);
+}
+
+void e4_iput(struct e4_inode *in) {
+    struct e4_fs *fs;
+
+    if (!in)
+        return;
+    fs = in->fs;
+    e4_os_lock_excl(fs->icache_lock);
+    if (--in->refs > 0) {
+        e4_os_unlock(fs->icache_lock);
+        return;
+    }
+    struct e4_inode **pp = &fs->ihash[ihash(fs, in->ino)];
+    while (*pp && *pp != in)
+        pp = &(*pp)->hnext;
+    if (*pp)
+        *pp = in->hnext;
+    fs->icount--;
+    e4_os_unlock(fs->icache_lock);
+    e4_os_lock_free(in->lock);
+    e4_os_free(in->raw);
+    e4_os_free(in);
+}
+
+uint32_t e4_ino(struct e4_inode *in) { return in->ino; }
+
+void e4_ilock_shared(struct e4_inode *in) { e4_os_lock_shared(in->lock); }
+void e4_ilock_excl(struct e4_inode *in) { e4_os_lock_excl(in->lock); }
+void e4_iunlock(struct e4_inode *in) { e4_os_unlock(in->lock); }
+
+bool e4_fast_symlink(struct e4_inode *in) {
+    struct e4_inode_raw *r = e4_raw(in);
+    if (!e4_is_lnk(in) || (in->flags & E4_INLINE_DATA_FL))
+        return false;
+    if (in->flags & E4_EA_INODE_FL)
+        return false;
+    /* Linux: ext4_inode_is_fast_symlink: no data blocks (beyond an xattr block) */
+    if (in->flags & E4_EXTENTS_FL) {
+        const struct e4_extent_header *eh = (const void *)r->i_block;
+        if (eh->eh_magic == E4_EXT_MAGIC)
+            return false;
+    }
+    uint64_t blocks = r->i_blocks_lo;
+    if (in->fs->ro_compat & E4_RO_COMPAT_HUGE_FILE)
+        blocks |= (uint64_t)r->i_blocks_high << 32;
+    uint64_t ea = in->file_acl ? (uint64_t)in->fs->block_size >> 9 : 0;
+    if (in->flags & E4_HUGE_FILE_FL)
+        ea = in->file_acl ? 1 : 0;
+    return blocks - ea == 0 && in->size < sizeof(r->i_block);
+}
+
+void e4_getattr(struct e4_inode *in, struct e4_attr *a) {
+    struct e4_fs *fs = in->fs;
+    struct e4_inode_raw *r = e4_raw(in);
+    uint16_t extra = in->extra_isize;
+    bool big = fs->inode_size > E4_GOOD_OLD_INODE_SIZE;
+
+    e4_memset(a, 0, sizeof(*a));
+    a->ino = in->ino;
+    a->mode = in->mode;
+    a->uid = r->i_uid | ((uint32_t)r->i_uid_high << 16);
+    a->gid = r->i_gid | ((uint32_t)r->i_gid_high << 16);
+    a->links = r->i_links_count;
+    if (e4_is_dir(in) && a->links == 1 && (fs->ro_compat & E4_RO_COMPAT_DIR_NLINK))
+        a->links = 1; /* over 65000 subdirectories: "unknown" */
+    a->size = in->size;
+    uint64_t blocks = r->i_blocks_lo;
+    if (fs->ro_compat & E4_RO_COMPAT_HUGE_FILE) {
+        blocks |= (uint64_t)r->i_blocks_high << 32;
+        if (in->flags & E4_HUGE_FILE_FL)
+            blocks <<= fs->block_bits - 9;
+    }
+    a->alloc_bytes = blocks << 9;
+    a->flags = in->flags;
+    a->generation = r->i_generation;
+    if (big && E4_FITS_IN_INODE(extra, i_projid) && (fs->ro_compat & E4_RO_COMPAT_PROJECT))
+        a->projid = r->i_projid;
+    e4_decode_time(r->i_atime, r->i_atime_extra, big && E4_FITS_IN_INODE(extra, i_atime_extra), &a->atime);
+    e4_decode_time(r->i_mtime, r->i_mtime_extra, big && E4_FITS_IN_INODE(extra, i_mtime_extra), &a->mtime);
+    e4_decode_time(r->i_ctime, r->i_ctime_extra, big && E4_FITS_IN_INODE(extra, i_ctime_extra), &a->ctime);
+    if (big && E4_FITS_IN_INODE(extra, i_crtime_extra)) {
+        e4_decode_time(r->i_crtime, r->i_crtime_extra, true, &a->crtime);
+        a->has_crtime = true;
+    } else if (big && E4_FITS_IN_INODE(extra, i_crtime)) {
+        e4_decode_time(r->i_crtime, 0, false, &a->crtime);
+        a->has_crtime = true;
+    }
+    unsigned type = in->mode & E4_S_IFMT;
+    if (type == E4_S_IFCHR || type == E4_S_IFBLK) {
+        uint32_t old = r->i_block[0], nw = r->i_block[1];
+        if (old) {
+            a->rdev_major = (old >> 8) & 0xff;
+            a->rdev_minor = old & 0xff;
+        } else {
+            a->rdev_major = (nw & 0xfff00) >> 8;
+            a->rdev_minor = (nw & 0xff) | ((nw >> 12) & 0xfff00);
+        }
+    }
+    a->encrypted = in->flags & E4_ENCRYPT_FL;
+}
