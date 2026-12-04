@@ -1,0 +1,213 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 Dénes Tornyi
+ *
+ * Fast I/O (cached reads and attribute queries without an IRP), byte-range locks and
+ * flushing. */
+
+#include "winext4.h"
+#include "ondisk.h"
+
+ULONG e4_fcb_attributes(e4_fcb* fcb, e4_ccb* ccb);
+
+static e4_fcb* fast_fcb(PFILE_OBJECT fo) {
+    e4_fcb* fcb = fo ? fo->FsContext : NULL;
+
+    if (!fcb || fcb->type != E4_NODE_FCB || (fcb->vcb->flags & VCB_DISMOUNTED))
+        return NULL;
+    return fcb;
+}
+
+static BOOLEAN __stdcall fast_io_check_if_possible(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG len, BOOLEAN wait,
+                                                    ULONG key, BOOLEAN read, PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
+    e4_fcb* fcb = fast_fcb(fo);
+
+    UNREFERENCED_PARAMETER(wait);
+    UNREFERENCED_PARAMETER(iosb);
+    UNREFERENCED_PARAMETER(dev);
+    if (!fcb || !fcb->inode || fcb->is_dir || !read)
+        return FALSE;
+    return FsRtlFastCheckLockForRead(&fcb->lock, off, &(LARGE_INTEGER){ .QuadPart = len }, key, fo, PsGetCurrentProcess());
+}
+
+static BOOLEAN __stdcall fast_query_basic(PFILE_OBJECT fo, BOOLEAN wait, PFILE_BASIC_INFORMATION b, PIO_STATUS_BLOCK iosb,
+                                          PDEVICE_OBJECT dev) {
+    e4_fcb* fcb = fast_fcb(fo);
+
+    UNREFERENCED_PARAMETER(dev);
+    if (!fcb || !fcb->inode || !wait)
+        return FALSE;
+    FsRtlEnterFileSystem();
+    ExAcquireResourceSharedLite(&fcb->main, TRUE);
+    b->CreationTime.QuadPart = e4_nt_time(fcb->attr.has_crtime ? &fcb->attr.crtime : &fcb->attr.mtime);
+    b->LastAccessTime.QuadPart = e4_nt_time(&fcb->attr.atime);
+    b->LastWriteTime.QuadPart = e4_nt_time(&fcb->attr.mtime);
+    b->ChangeTime.QuadPart = e4_nt_time(&fcb->attr.ctime);
+    b->FileAttributes = e4_fcb_attributes(fcb, fo->FsContext2);
+    ExReleaseResourceLite(&fcb->main);
+    FsRtlExitFileSystem();
+    iosb->Status = STATUS_SUCCESS;
+    iosb->Information = sizeof(*b);
+    return TRUE;
+}
+
+static BOOLEAN __stdcall fast_query_standard(PFILE_OBJECT fo, BOOLEAN wait, PFILE_STANDARD_INFORMATION s,
+                                             PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
+    e4_fcb* fcb = fast_fcb(fo);
+
+    UNREFERENCED_PARAMETER(dev);
+    if (!fcb || !fcb->inode || !wait)
+        return FALSE;
+    FsRtlEnterFileSystem();
+    ExAcquireResourceSharedLite(&fcb->main, TRUE);
+    RtlZeroMemory(s, sizeof(*s));
+    if (!fcb->is_dir) {
+        s->EndOfFile.QuadPart = (LONGLONG)fcb->attr.size;
+        s->AllocationSize.QuadPart = (LONGLONG)fcb->attr.alloc_bytes;
+    }
+    s->NumberOfLinks = e4_fcb_links(fcb);
+    s->Directory = fcb->is_dir;
+    ExReleaseResourceLite(&fcb->main);
+    FsRtlExitFileSystem();
+    iosb->Status = STATUS_SUCCESS;
+    iosb->Information = sizeof(*s);
+    return TRUE;
+}
+
+static BOOLEAN __stdcall fast_query_network_open(PFILE_OBJECT fo, BOOLEAN wait, PFILE_NETWORK_OPEN_INFORMATION n,
+                                                 PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
+    FILE_BASIC_INFORMATION b;
+    FILE_STANDARD_INFORMATION s;
+
+    if (!fast_query_basic(fo, wait, &b, iosb, dev) || !fast_query_standard(fo, wait, &s, iosb, dev))
+        return FALSE;
+    n->CreationTime = b.CreationTime;
+    n->LastAccessTime = b.LastAccessTime;
+    n->LastWriteTime = b.LastWriteTime;
+    n->ChangeTime = b.ChangeTime;
+    n->AllocationSize = s.AllocationSize;
+    n->EndOfFile = s.EndOfFile;
+    n->FileAttributes = b.FileAttributes;
+    iosb->Information = sizeof(*n);
+    return TRUE;
+}
+
+static BOOLEAN __stdcall fast_read(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG len, BOOLEAN wait, ULONG key, PVOID buf,
+                                   PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
+    e4_fcb* fcb = fast_fcb(fo);
+
+    if (!fcb || !fcb->inode || fcb->is_dir || fcb->attr.encrypted)
+        return FALSE;
+    return FsRtlCopyRead(fo, off, len, wait, key, buf, iosb, dev);
+}
+
+static BOOLEAN __stdcall fast_lock(PFILE_OBJECT fo, PLARGE_INTEGER off, PLARGE_INTEGER len, PEPROCESS proc, ULONG key,
+                                   BOOLEAN fail_immediately, BOOLEAN exclusive, PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
+    e4_fcb* fcb = fast_fcb(fo);
+    BOOLEAN r;
+
+    UNREFERENCED_PARAMETER(dev);
+    if (!fcb || !fcb->inode || fcb->is_dir)
+        return FALSE;
+    FsRtlEnterFileSystem();
+    ExAcquireResourceSharedLite(&fcb->main, TRUE);
+    r = FsRtlFastLock(&fcb->lock, fo, off, len, proc, key, fail_immediately, exclusive, iosb, NULL, FALSE);
+    if (r)
+        fcb->header.IsFastIoPossible = FastIoIsQuestionable;
+    ExReleaseResourceLite(&fcb->main);
+    FsRtlExitFileSystem();
+    return r;
+}
+
+static void update_fast_io(e4_fcb* fcb) {
+    fcb->header.IsFastIoPossible = FsRtlAreThereCurrentFileLocks(&fcb->lock) ? FastIoIsQuestionable : FastIoIsPossible;
+}
+
+static BOOLEAN __stdcall fast_unlock_single(PFILE_OBJECT fo, PLARGE_INTEGER off, PLARGE_INTEGER len, PEPROCESS proc,
+                                            ULONG key, PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
+    e4_fcb* fcb = fast_fcb(fo);
+
+    UNREFERENCED_PARAMETER(dev);
+    if (!fcb || !fcb->inode || fcb->is_dir)
+        return FALSE;
+    iosb->Information = 0;
+    iosb->Status = FsRtlFastUnlockSingle(&fcb->lock, fo, off, len, proc, key, NULL, FALSE);
+    update_fast_io(fcb);
+    return TRUE;
+}
+
+static BOOLEAN __stdcall fast_unlock_all(PFILE_OBJECT fo, PEPROCESS proc, PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
+    e4_fcb* fcb = fast_fcb(fo);
+
+    UNREFERENCED_PARAMETER(dev);
+    if (!fcb || !fcb->inode || fcb->is_dir)
+        return FALSE;
+    iosb->Information = 0;
+    iosb->Status = FsRtlFastUnlockAll(&fcb->lock, fo, proc, NULL);
+    update_fast_io(fcb);
+    return TRUE;
+}
+
+static BOOLEAN __stdcall fast_unlock_all_by_key(PFILE_OBJECT fo, PVOID proc, ULONG key, PIO_STATUS_BLOCK iosb,
+                                                PDEVICE_OBJECT dev) {
+    e4_fcb* fcb = fast_fcb(fo);
+
+    UNREFERENCED_PARAMETER(dev);
+    if (!fcb || !fcb->inode || fcb->is_dir)
+        return FALSE;
+    iosb->Information = 0;
+    iosb->Status = FsRtlFastUnlockAllByKey(&fcb->lock, fo, proc, key, NULL);
+    update_fast_io(fcb);
+    return TRUE;
+}
+
+static BOOLEAN __stdcall fast_mdl_read(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG len, ULONG key, PMDL* mdl,
+                                       PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
+    e4_fcb* fcb = fast_fcb(fo);
+
+    if (!fcb || !fcb->inode || fcb->is_dir || fcb->attr.encrypted)
+        return FALSE;
+    return FsRtlMdlReadDev(fo, off, len, key, mdl, iosb, dev);
+}
+
+void e4_fastio_init(void) {
+    FAST_IO_DISPATCH* f = &g_e4.fast_io;
+
+    RtlZeroMemory(f, sizeof(*f));
+    f->SizeOfFastIoDispatch = sizeof(*f);
+    f->FastIoCheckIfPossible = fast_io_check_if_possible;
+    f->FastIoRead = fast_read;
+    f->FastIoQueryBasicInfo = fast_query_basic;
+    f->FastIoQueryStandardInfo = fast_query_standard;
+    f->FastIoQueryNetworkOpenInfo = fast_query_network_open;
+    f->FastIoLock = fast_lock;
+    f->FastIoUnlockSingle = fast_unlock_single;
+    f->FastIoUnlockAll = fast_unlock_all;
+    f->FastIoUnlockAllByKey = fast_unlock_all_by_key;
+    f->MdlRead = fast_mdl_read;
+    f->MdlReadComplete = FsRtlMdlReadCompleteDev;
+    e4_cc_init();
+}
+
+/* ------------------------------------------------------------------------
+ * IRP_MJ_LOCK_CONTROL, IRP_MJ_FLUSH_BUFFERS
+ * ------------------------------------------------------------------------ */
+
+NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    e4_fcb* fcb = sl->FileObject ? sl->FileObject->FsContext : NULL;
+    NTSTATUS Status;
+
+    UNREFERENCED_PARAMETER(vcb);
+    if (!fcb || fcb->type != E4_NODE_FCB || !fcb->inode || fcb->is_dir)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    ExAcquireResourceSharedLite(&fcb->main, TRUE);
+    Status = FsRtlProcessFileLock(&fcb->lock, Irp, NULL);   /* completes the IRP */
+    update_fast_io(fcb);
+    ExReleaseResourceLite(&fcb->main);
+    return Status;
+}
+
+NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
+    /* read-only: nothing is ever dirty */
+    return e4_complete(Irp, (vcb->flags & VCB_READONLY) ? STATUS_SUCCESS : STATUS_SUCCESS, 0);
+}

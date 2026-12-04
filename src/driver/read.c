@@ -1,0 +1,242 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 Dénes Tornyi
+ *
+ * IRP_MJ_READ and IRP_MJ_WRITE. Cached reads go through the cache manager; its paging
+ * reads, and non-cached reads, through the core (e4_read: extents, holes, inline data,
+ * blocks replayed from the journal into memory). Reads of the volume itself go to the
+ * device under it. */
+
+#include "winext4.h"
+#include "ondisk.h"
+
+static NTSTATUS fwd_done(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
+    UNREFERENCED_PARAMETER(dev);
+    UNREFERENCED_PARAMETER(irp);
+    KeSetEvent((PKEVENT)ctx, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* I/O on the volume itself (DASD): straight to the device, synchronously */
+static NTSTATUS volume_io(e4_vcb* vcb, PIRP Irp, bool write) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fo = sl->FileObject;
+    LARGE_INTEGER off = write ? sl->Parameters.Write.ByteOffset : sl->Parameters.Read.ByteOffset;
+    ULONG len = write ? sl->Parameters.Write.Length : sl->Parameters.Read.Length;
+    uint64_t size = (uint64_t)vcb->volume_fcb->header.FileSize.QuadPart;
+    PIO_STACK_LOCATION next;
+    KEVENT ev;
+    NTSTATUS Status;
+
+    if (write && !(vcb->flags & (VCB_LOCKED | VCB_DISMOUNTED)))
+        return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
+    if (off.LowPart == FILE_USE_FILE_POINTER_POSITION && off.HighPart == -1)
+        off = fo->CurrentByteOffset;
+    if (off.QuadPart < 0 || (off.QuadPart | len) & (vcb->kdev.sector - 1))
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if ((uint64_t)off.QuadPart >= size)
+        return e4_complete(Irp, write ? STATUS_INVALID_PARAMETER : STATUS_END_OF_FILE, 0);
+    if (len > size - (uint64_t)off.QuadPart)
+        len = (ULONG)(size - (uint64_t)off.QuadPart);
+
+    KeInitializeEvent(&ev, NotificationEvent, FALSE);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    next = IoGetNextIrpStackLocation(Irp);
+    if (write) {
+        next->Parameters.Write.ByteOffset = off;
+        next->Parameters.Write.Length = len;
+    } else {
+        next->Parameters.Read.ByteOffset = off;
+        next->Parameters.Read.Length = len;
+    }
+    next->FileObject = NULL;
+    IoSetCompletionRoutine(Irp, fwd_done, &ev, TRUE, TRUE, TRUE);
+    Status = IoCallDriver(vcb->target, Irp);
+    if (Status == STATUS_PENDING)
+        KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+    Status = Irp->IoStatus.Status;
+    if (NT_SUCCESS(Status) && (fo->Flags & FO_SYNCHRONOUS_IO) && !(Irp->Flags & IRP_PAGING_IO))
+        fo->CurrentByteOffset.QuadPart = off.QuadPart + (LONGLONG)Irp->IoStatus.Information;
+    IoCompleteRequest(Irp, IO_DISK_INCREMENT);
+    return Status;
+}
+
+/* non-cached and paging reads */
+static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, bool paging, ULONG_PTR* info) {
+    uint8_t* buf;
+    size_t done = 0;
+    uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
+    ULONG n;
+    int err;
+
+    if (!paging && ((off | len) & (vcb->kdev.sector - 1)))
+        return STATUS_INVALID_PARAMETER;
+    if (off >= size)
+        return STATUS_END_OF_FILE;
+    if (!Irp->MdlAddress)
+        return STATUS_INVALID_PARAMETER;
+    buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+    if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    n = (ULONG)min((uint64_t)len, size - off);
+    e4_ilock_shared(fcb->inode);
+    err = e4_read(fcb->inode, off, buf, n, &done);
+    e4_iunlock(fcb->inode);
+    if (err)
+        return e4_status(err);
+    if (done < len)
+        RtlZeroMemory(buf + done, len - done);
+    /* the memory manager wants whole pages; a non-cached reader the bytes up to the end */
+    *info = paging ? len : done;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fo = sl->FileObject;
+    e4_fcb* fcb = fo ? fo->FsContext : NULL;
+    LARGE_INTEGER off = sl->Parameters.Read.ByteOffset;
+    ULONG len = sl->Parameters.Read.Length;
+    bool paging = (Irp->Flags & IRP_PAGING_IO) != 0;
+    bool nocache = (Irp->Flags & IRP_NOCACHE) != 0;
+    ULONG_PTR info = 0;
+    NTSTATUS Status;
+    bool locked = false;
+
+    if (sl->MinorFunction & IRP_MN_COMPLETE) {
+        CcMdlReadComplete(fo, Irp->MdlAddress);
+        Irp->MdlAddress = NULL;
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    }
+    if (!fcb || fcb->type != E4_NODE_FCB)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if (fcb->is_volume)
+        return volume_io(vcb, Irp, false);
+    if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
+        return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);    /* directories, links, devices */
+    if (fcb->attr.encrypted)
+        return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
+    if (len == 0)
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    if (off.LowPart == FILE_USE_FILE_POINTER_POSITION && off.HighPart == -1)
+        off = fo->CurrentByteOffset;
+    if (off.QuadPart < 0)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+
+    if (!paging && !FsRtlCheckLockForReadAccess(&fcb->lock, Irp))
+        return e4_complete(Irp, STATUS_FILE_LOCK_CONFLICT, 0);
+
+    if (!paging) {
+        ExAcquireResourceSharedLite(&fcb->main, TRUE);
+        locked = true;
+    }
+
+    if (!nocache && !paging) {
+        uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
+
+        if ((uint64_t)off.QuadPart >= size) {
+            Status = STATUS_END_OF_FILE;
+            goto out;
+        }
+        if (len > size - (uint64_t)off.QuadPart)
+            len = (ULONG)(size - (uint64_t)off.QuadPart);
+        if (!fo->PrivateCacheMap) {
+            CC_FILE_SIZES sizes;
+
+            sizes.AllocationSize = fcb->header.AllocationSize;
+            sizes.FileSize = fcb->header.FileSize;
+            sizes.ValidDataLength = fcb->header.ValidDataLength;
+            CcInitializeCacheMap(fo, &sizes, FALSE, &g_e4.cc_callbacks, fcb);
+            CcSetReadAheadGranularity(fo, 64 * 1024);
+        }
+        if (sl->MinorFunction & IRP_MN_MDL) {
+            CcMdlRead(fo, &off, len, &Irp->MdlAddress, &Irp->IoStatus);
+            Status = Irp->IoStatus.Status;
+            info = Irp->IoStatus.Information;
+        } else {
+            void* buf = e4_user_buffer(Irp);
+
+            if (!buf) {
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                goto out;
+            }
+            /* always waiting: an asynchronous request blocks its caller a little */
+            if (!CcCopyRead(fo, &off, len, TRUE, buf, &Irp->IoStatus))
+                Status = STATUS_UNSUCCESSFUL;
+            else
+                Status = Irp->IoStatus.Status;
+            info = Irp->IoStatus.Information;
+        }
+    } else
+        Status = read_direct(vcb, fcb, Irp, (uint64_t)off.QuadPart, len, paging, &info);
+
+    if (NT_SUCCESS(Status) && !paging) {
+        if (fo->Flags & FO_SYNCHRONOUS_IO)
+            fo->CurrentByteOffset.QuadPart = off.QuadPart + (LONGLONG)info;
+        if (!nocache)
+            fo->Flags |= FO_FILE_FAST_IO_READ;
+    }
+
+out:
+    if (locked)
+        ExReleaseResourceLite(&fcb->main);
+    return e4_complete(Irp, Status, NT_SUCCESS(Status) ? info : 0);
+}
+
+NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    e4_fcb* fcb = sl->FileObject ? sl->FileObject->FsContext : NULL;
+
+    if (sl->MinorFunction & IRP_MN_COMPLETE) {
+        CcMdlWriteComplete(sl->FileObject, &sl->Parameters.Write.ByteOffset, Irp->MdlAddress);
+        Irp->MdlAddress = NULL;
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    }
+    if (fcb && fcb->type == E4_NODE_FCB && fcb->is_volume)
+        return volume_io(vcb, Irp, true);
+    return e4_complete(Irp, (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_NOT_IMPLEMENTED, 0);
+}
+
+/* ------------------------------------------------------------------------
+ * Cache manager callbacks
+ * ------------------------------------------------------------------------ */
+
+static BOOLEAN __stdcall acquire_for_lazy_write(PVOID ctx, BOOLEAN wait) {
+    e4_fcb* fcb = ctx;
+
+    if (!ExAcquireResourceSharedLite(&fcb->paging, wait))
+        return FALSE;
+    IoSetTopLevelIrp((PIRP)FSRTL_CACHE_TOP_LEVEL_IRP);
+    return TRUE;
+}
+
+static void __stdcall release_from_lazy_write(PVOID ctx) {
+    e4_fcb* fcb = ctx;
+
+    IoSetTopLevelIrp(NULL);
+    ExReleaseResourceLite(&fcb->paging);
+}
+
+static BOOLEAN __stdcall acquire_for_read_ahead(PVOID ctx, BOOLEAN wait) {
+    e4_fcb* fcb = ctx;
+
+    if (!ExAcquireResourceSharedLite(&fcb->main, wait))
+        return FALSE;
+    IoSetTopLevelIrp((PIRP)FSRTL_CACHE_TOP_LEVEL_IRP);
+    return TRUE;
+}
+
+static void __stdcall release_from_read_ahead(PVOID ctx) {
+    e4_fcb* fcb = ctx;
+
+    IoSetTopLevelIrp(NULL);
+    ExReleaseResourceLite(&fcb->main);
+}
+
+NTSTATUS e4_cc_init(void) {
+    g_e4.cc_callbacks.AcquireForLazyWrite = acquire_for_lazy_write;
+    g_e4.cc_callbacks.ReleaseFromLazyWrite = release_from_lazy_write;
+    g_e4.cc_callbacks.AcquireForReadAhead = acquire_for_read_ahead;
+    g_e4.cc_callbacks.ReleaseFromReadAhead = release_from_read_ahead;
+    return STATUS_SUCCESS;
+}

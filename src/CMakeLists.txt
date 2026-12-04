@@ -29,6 +29,21 @@ add_library(winext4 SHARED
     driver/init.c
     driver/log.c
     driver/os_kernel.c
+    driver/provider.c
+    driver/mount.c
+    driver/fsd.c
+    driver/fcb.c
+    driver/create.c
+    driver/cleanup.c
+    driver/read.c
+    driver/fileinfo.c
+    driver/dirctl.c
+    driver/volinfo.c
+    driver/fsctl.c
+    driver/reparse.c
+    driver/ea.c
+    driver/security.c
+    driver/fastio.c
     ${CMAKE_CURRENT_BINARY_DIR}/winext4.rc)
 
 set_target_properties(winext4 PROPERTIES PREFIX "" SUFFIX ".sys")

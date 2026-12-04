@@ -1,0 +1,134 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 Dénes Tornyi
+ *
+ * IRP_MJ_QUERY_VOLUME_INFORMATION and IRP_MJ_SET_VOLUME_INFORMATION. */
+
+#include "winext4.h"
+
+static const WCHAR fs_name[] = L"ext4";
+
+static NTSTATUS var_copy(void* dst, ULONG room, const void* src, ULONG bytes, ULONG* copied) {
+    ULONG n = min(room, bytes) & ~1UL;
+
+    RtlCopyMemory(dst, src, n);
+    *copied = n;
+    return n < bytes ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+NTSTATUS e4_query_volume(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    ULONG len = sl->Parameters.QueryVolume.Length;
+    void* buf = Irp->AssociatedIrp.SystemBuffer;
+    struct e4_statfs st;
+    ULONG used = 0, n, sector = vcb->kdev.sector, bps, spu;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    e4_statfs(vcb->fs, &st);
+    /* allocation unit = block; a 1 KiB-block volume on a 4 KiB-sector disk is reported
+     * with block-sized "sectors" */
+    bps = sector <= st.block_size ? sector : st.block_size;
+    spu = st.block_size / bps;
+
+    switch (sl->Parameters.QueryVolume.FsInformationClass) {
+    case FileFsVolumeInformation: {
+        FILE_FS_VOLUME_INFORMATION* v = buf;
+
+        if (len < FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel))
+            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+        v->VolumeCreationTime.QuadPart = 0;
+        v->VolumeSerialNumber = vcb->vpb->SerialNumber;
+        v->VolumeLabelLength = vcb->label_len;
+        v->SupportsObjects = FALSE;
+        Status = var_copy(v->VolumeLabel, len - FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel), vcb->label,
+                          vcb->label_len, &n);
+        used = FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel) + n;
+        break;
+    }
+    case FileFsSizeInformation: {
+        FILE_FS_SIZE_INFORMATION* s = buf;
+
+        if (len < sizeof(*s))
+            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+        s->TotalAllocationUnits.QuadPart = (LONGLONG)st.blocks;
+        s->AvailableAllocationUnits.QuadPart = (LONGLONG)st.avail_blocks;
+        s->SectorsPerAllocationUnit = spu;
+        s->BytesPerSector = bps;
+        used = sizeof(*s);
+        break;
+    }
+    case FileFsFullSizeInformation: {
+        FILE_FS_FULL_SIZE_INFORMATION* s = buf;
+
+        if (len < sizeof(*s))
+            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+        s->TotalAllocationUnits.QuadPart = (LONGLONG)st.blocks;
+        s->CallerAvailableAllocationUnits.QuadPart = (LONGLONG)st.avail_blocks;
+        s->ActualAvailableAllocationUnits.QuadPart = (LONGLONG)st.free_blocks;
+        s->SectorsPerAllocationUnit = spu;
+        s->BytesPerSector = bps;
+        used = sizeof(*s);
+        break;
+    }
+    case FileFsDeviceInformation: {
+        FILE_FS_DEVICE_INFORMATION* d = buf;
+
+        if (len < sizeof(*d))
+            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+        d->DeviceType = FILE_DEVICE_DISK;
+        d->Characteristics = vcb->real->Characteristics | FILE_DEVICE_IS_MOUNTED;
+        if (vcb->flags & VCB_READONLY)
+            d->Characteristics |= FILE_READ_ONLY_DEVICE;
+        used = sizeof(*d);
+        break;
+    }
+    case FileFsAttributeInformation: {
+        FILE_FS_ATTRIBUTE_INFORMATION* a = buf;
+
+        if (len < FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName))
+            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+        a->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK |
+                                  FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_SPARSE_FILES | FILE_SUPPORTS_HARD_LINKS |
+                                  FILE_SUPPORTS_EXTENDED_ATTRIBUTES | FILE_SUPPORTS_OPEN_BY_FILE_ID |
+                                  FILE_SUPPORTS_POSIX_UNLINK_RENAME;
+        if (vcb->flags & VCB_READONLY)
+            a->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
+        a->MaximumComponentNameLength = 255;
+        a->FileSystemNameLength = sizeof(fs_name) - sizeof(WCHAR);
+        Status = var_copy(a->FileSystemName, len - FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName), fs_name,
+                          sizeof(fs_name) - sizeof(WCHAR), &n);
+        used = FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName) + n;
+        break;
+    }
+    case FileFsSectorSizeInformation: {
+        E4_FILE_FS_SECTOR_SIZE_INFORMATION* s = buf;
+
+        if (len < sizeof(*s))
+            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+        RtlZeroMemory(s, sizeof(*s));
+        s->LogicalBytesPerSector = sector;
+        s->PhysicalBytesPerSectorForAtomicity = sector;
+        s->PhysicalBytesPerSectorForPerformance = sector;
+        s->FileSystemEffectivePhysicalBytesPerSectorForAtomicity = sector;
+        s->Flags = E4_SSINFO_FLAGS_ALIGNED_DEVICE | E4_SSINFO_FLAGS_PARTITION_ALIGNED_ON_DEVICE;
+        used = sizeof(*s);
+        break;
+    }
+    case FileFsObjectIdInformation: {
+        FILE_FS_OBJECTID_INFORMATION* o = buf;
+
+        if (len < sizeof(*o))
+            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+        RtlZeroMemory(o, sizeof(*o));
+        RtlCopyMemory(o->ObjectId, vcb->uuid, 16);
+        used = sizeof(*o);
+        break;
+    }
+    default:
+        Status = STATUS_INVALID_PARAMETER;
+    }
+    return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? used : 0);
+}
+
+NTSTATUS e4_set_volume(e4_vcb* vcb, PIRP Irp) {
+    return e4_complete(Irp, (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_NOT_IMPLEMENTED, 0);
+}

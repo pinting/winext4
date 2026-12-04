@@ -9,6 +9,10 @@
 int e4_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map *out) {
     if (max == 0)
         max = 1;
+    /* only files, directories and slow symlinks have a block map: device numbers and fast
+     * symlink targets live in i_block */
+    if (!e4_is_reg(in) && !e4_is_dir(in) && (!e4_is_lnk(in) || e4_fast_symlink(in)))
+        return E4_ERR_INVAL;
     if (in->flags & E4_INLINE_DATA_FL)
         return E4_ERR_UNSUPP;
     if (in->flags & E4_EXTENTS_FL)

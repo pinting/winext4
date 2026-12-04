@@ -7,12 +7,18 @@
 
 #include <ntifs.h>
 #include <ntddk.h>
+#include <ntdddisk.h>
+#include <ntddstor.h>
+#include <ntddvol.h>
+#include <mountdev.h>
+#include <mountmgr.h>
 #include <ntstrsafe.h>
 #include <stdint.h>
 #include <stdbool.h>
 
 #include "compat.h"
 #include "winext4_ioctl.h"
+#include "e4.h"
 
 #define E4_TAG 'x4tE'
 
@@ -29,6 +35,15 @@ typedef struct {
     volatile LONG64 corruption_errors;
     volatile LONG64 io_errors;
     ULONG self_test_failures;
+    LIST_ENTRY vcbs;                /* mounted volumes (lock) */
+    LIST_ENTRY voldevs;             /* volume devices of the provider (lock) */
+    volatile LONG next_voldev;
+    PVOID notify_hidden, notify_disk;
+    bool automount;                 /* Parameters\AutoMount */
+    uint32_t default_uid, default_gid, default_umask;
+    CACHE_MANAGER_CALLBACKS cc_callbacks;
+    FAST_IO_DISPATCH fast_io;
+    bool shutting_down;
 } e4_driver;
 
 extern e4_driver g_e4;
@@ -69,5 +84,188 @@ typedef struct e4_kdev {
 void* e4_alloc(POOL_TYPE type, SIZE_T size);
 void* e4_zalloc(POOL_TYPE type, SIZE_T size);
 void e4_free(void* p);
+
+NTSTATUS e4_complete(PIRP Irp, NTSTATUS Status, ULONG_PTR info);
+NTSTATUS e4_status(int err);    /* core error → NTSTATUS */
+void e4_lock_global_excl(void);
+void e4_lock_global_shared(void);
+void e4_unlock_global(void);
+void e4_sleep_ms(ULONG ms);
+NTSTATUS e4_dev_ioctl(PDEVICE_OBJECT dev, PFILE_OBJECT fo, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen,
+                      ULONG_PTR* ret_len);
+
+/* every device extension starts with its type */
+#define E4_NODE_VCB     0x34564358  /* file system volume device (the mounted ext4) */
+#define E4_NODE_VOLDEV  0x34564456  /* provider volume device (\Device\WinExt4Volume<n>) */
+#define E4_NODE_FCB     0x34464342
+#define E4_NODE_CCB     0x34434342
+
+/* ------------------------------------------------------------------------
+ * The provider's volume devices (provider.c, voldev.c)
+ * ------------------------------------------------------------------------ */
+
+#define E4_VOLDEV_PREFIX L"\\Device\\WinExt4Volume"
+#define E4_MAX_DEVNAME 64
+
+typedef struct e4_voldev {
+    ULONG type;                         /* E4_NODE_VOLDEV */
+    PDEVICE_OBJECT devobj;
+    ULONG number;
+    UNICODE_STRING devname;
+    WCHAR devname_buf[E4_MAX_DEVNAME];
+    UNICODE_STRING lower_path;          /* the hidden volume or disk it sits on */
+    PFILE_OBJECT lower_fo;
+    PDEVICE_OBJECT lower_dev;           /* top of the lower stack */
+    PDEVICE_OBJECT lower_base;          /* lower_fo->DeviceObject */
+    HANDLE lock_handle;                 /* exclusive open of the lower device */
+    uint64_t length;
+    ULONG sector_size;
+    bool readonly, removable;
+    uint8_t uuid[16];
+    uint8_t unique_id[24];              /* "WINEXT4:" + UUID */
+    ULONG unique_id_len;
+    volatile LONG state;                /* 0 active, 1 closing, 2 dead */
+    volatile LONG teardown_started;
+    volatile LONG no_target_relation;
+    bool lettered;          /* went through the drive letter step (automount on) */
+    PVOID pnp_notify;
+    EX_RUNDOWN_REF rundown;
+    void* work;                         /* preallocated work item (provider.c) */
+    LIST_ENTRY list;
+} e4_voldev;
+
+void e4_provider_start(void);
+void e4_provider_stop(void);
+NTSTATUS e4_voldev_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+bool e4_is_lower_of_voldev(PDEVICE_OBJECT dev);
+
+/* ------------------------------------------------------------------------
+ * The file system (fsctl.c and the rest)
+ * ------------------------------------------------------------------------ */
+
+/* volume device states */
+enum { VD_ACTIVE = 0, VD_CLOSING = 1, VD_DEAD = 2 };
+
+#define VCB_LOCKED      0x01
+#define VCB_DISMOUNTED  0x02
+#define VCB_READONLY    0x04
+#define VCB_REMOVABLE   0x08
+#define VCB_SHUTDOWN    0x10
+
+struct e4_fcb;
+
+typedef struct e4_vcb {
+    ULONG type;                         /* E4_NODE_VCB */
+    PDEVICE_OBJECT vdo;
+    PDEVICE_OBJECT target;              /* where the file system sends its I/O */
+    PDEVICE_OBJECT real;                /* Vpb->RealDevice */
+    PVPB vpb;
+    e4_kdev kdev;
+    struct e4_fs* fs;
+    ERESOURCE resource;                 /* FCB table, state */
+    LIST_ENTRY fcbs;
+    volatile LONG open_files;           /* file objects referencing the volume */
+    volatile LONG open_handles;
+    volatile LONG freed;
+    ULONG flags;
+    PFILE_OBJECT locker;
+    struct e4_fcb* root_fcb;
+    struct e4_fcb* volume_fcb;
+    PNOTIFY_SYNC notify_sync;
+    LIST_ENTRY notify_list;
+    uint8_t uuid[16];
+    uint32_t block_size;
+    WCHAR label[32];
+    USHORT label_len;                   /* bytes */
+    LIST_ENTRY list;                    /* g_e4.vcbs */
+} e4_vcb;
+
+typedef struct e4_fcb {
+    FSRTL_ADVANCED_FCB_HEADER header;   /* first: the cache manager and FsRtl look at it */
+    FAST_MUTEX header_mutex;
+    SECTION_OBJECT_POINTERS sop;
+    ERESOURCE main, paging;
+    ULONG type;                         /* E4_NODE_FCB */
+    e4_vcb* vcb;
+    struct e4_inode* inode;             /* NULL for the volume */
+    uint32_t ino;
+    LONG refs;                          /* file objects + internal references (vcb resource) */
+    LONG handles;
+    SHARE_ACCESS share;
+    FILE_LOCK lock;
+    OPLOCK oplock;
+    struct e4_attr attr;
+    ULONG attributes;                   /* FILE_ATTRIBUTE_* */
+    bool is_dir, is_volume;
+    LIST_ENTRY list;                    /* vcb->fcbs */
+} e4_fcb;
+
+typedef struct e4_ccb {
+    ULONG type;                         /* E4_NODE_CCB */
+    UNICODE_STRING name;                /* path from the root, \-separated, leading \ */
+    uint64_t cookie;                    /* directory enumeration */
+    bool enum_started, enum_done;
+    UNICODE_STRING pattern;
+    bool match_all, pattern_wild;
+    bool case_sensitive;
+    bool dasd;                          /* volume opened for raw access */
+    ULONG ea_index;                     /* EA enumeration */
+} e4_ccb;
+
+/* time conversion */
+LONGLONG e4_nt_time(const struct e4_time* t);
+ULONG e4_file_attributes(const struct e4_attr* a, PCUNICODE_STRING name, bool readonly_vol);
+ULONG e4_reparse_tag(uint16_t mode);
+
+/* fcb.c */
+NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out);
+NTSTATUS e4_fcb_volume(e4_vcb* vcb, e4_fcb** out);
+void e4_fcb_ref(e4_fcb* fcb);
+void e4_fcb_put(e4_fcb* fcb);
+
+/* the link count Windows sees: 1 for directories (theirs count subdirectories, and
+ * Windows tools take NumberOfLinks > 1 for a hard-linked file) */
+static inline ULONG e4_fcb_links(const e4_fcb* fcb) {
+    return fcb->is_dir || !fcb->attr.links ? 1 : fcb->attr.links;
+}
+e4_ccb* e4_ccb_new(void);
+void e4_ccb_free(e4_ccb* ccb);
+void e4_fcb_refresh(e4_fcb* fcb);
+
+/* dispatch routines */
+NTSTATUS e4_fsd_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+NTSTATUS e4_fs_control(PDEVICE_OBJECT DeviceObject, PIRP Irp);  /* also on the control device (mount) */
+NTSTATUS e4_create(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_close(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_query_volume(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_set_volume(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_dir_control(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_set_ea(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_query_security(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_set_security(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_fsd_pnp(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_get_reparse(e4_fcb* fcb, PIRP Irp, void* out, ULONG outlen, ULONG_PTR* written);
+NTSTATUS e4_build_symlink_reparse(e4_fcb* fcb, void** out, ULONG* outlen);
+void e4_fastio_init(void);
+void* e4_user_buffer(PIRP Irp);
+NTSTATUS e4_cc_init(void);
+
+/* mount.c */
+NTSTATUS e4_dismount(e4_vcb* vcb, bool force);
+bool e4_vcb_check_free(e4_vcb* vcb);
+void e4_vcb_ref_internal(e4_vcb* vcb);
+void e4_vcb_unref_internal(e4_vcb* vcb);
+void e4_unlock_on_cleanup(e4_vcb* vcb, PFILE_OBJECT fo);
+NTSTATUS e4_volume_fsctl(e4_vcb* vcb, PIRP Irp, ULONG code, bool* handled);
+void e4_shutdown_all(void);
+NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp);
 
 #endif

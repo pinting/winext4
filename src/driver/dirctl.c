@@ -1,0 +1,337 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 Dénes Tornyi
+ *
+ * IRP_MJ_DIRECTORY_CONTROL: enumeration (every information class Windows uses) and
+ * change notification. The enumeration position is the core's readdir cookie, kept in
+ * the CCB; patterns match case-insensitively, like on NTFS. */
+
+#include "winext4.h"
+#include "ondisk.h"
+
+#define MAX_NAME_UNITS 256
+
+struct fill_ctx {
+    e4_vcb* vcb;
+    e4_fcb* dir;
+    e4_ccb* ccb;
+    FILE_INFORMATION_CLASS cls;
+    uint8_t* buf;
+    ULONG len;
+    ULONG used;             /* end of the last entry */
+    ULONG last;             /* offset of the last entry (for NextEntryOffset) */
+    ULONG count;
+    bool single;
+    bool skip_dots;
+    bool stopped;           /* fill stopped the walk (buffer full, single entry): not the end */
+    NTSTATUS status;
+    WCHAR* name;            /* MAX_NAME_UNITS */
+    UNICODE_STRING upat;    /* upcased pattern */
+};
+
+static ULONG fixed_size(FILE_INFORMATION_CLASS cls) {
+    switch (cls) {
+    case FileDirectoryInformation: return FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName);
+    case FileFullDirectoryInformation: return FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName);
+    case FileIdFullDirectoryInformation: return FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileName);
+    case FileBothDirectoryInformation: return FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName);
+    case FileIdBothDirectoryInformation: return FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName);
+    case FileNamesInformation: return FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName);
+    case FileIdExtdDirectoryInformation: return FIELD_OFFSET(E4_FILE_ID_EXTD_DIR_INFORMATION, FileName);
+    case FileIdExtdBothDirectoryInformation: return FIELD_OFFSET(E4_FILE_ID_EXTD_BOTH_DIR_INFORMATION, FileName);
+    default: return 0;
+    }
+}
+
+/* the common part of FILE_DIRECTORY_INFORMATION and the classes that extend it */
+static void fill_common(FILE_DIRECTORY_INFORMATION* d, const struct e4_attr* a, ULONG attrs) {
+    bool dir = (a->mode & E4_S_IFMT) == E4_S_IFDIR;
+
+    d->FileIndex = 0;
+    d->CreationTime.QuadPart = e4_nt_time(a->has_crtime ? &a->crtime : &a->mtime);
+    d->LastAccessTime.QuadPart = e4_nt_time(&a->atime);
+    d->LastWriteTime.QuadPart = e4_nt_time(&a->mtime);
+    d->ChangeTime.QuadPart = e4_nt_time(&a->ctime);
+    d->EndOfFile.QuadPart = dir ? 0 : (LONGLONG)a->size;
+    d->AllocationSize.QuadPart = dir ? 0 : (LONGLONG)a->alloc_bytes;
+    d->FileAttributes = attrs;
+}
+
+static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, unsigned type, uint64_t next) {
+    struct fill_ctx* c = ctx;
+    UNICODE_STRING us;
+    struct e4_attr a;
+    ULONG fixed = fixed_size(c->cls), start, size, attrs = 0, tag = 0;
+    uint8_t* e;
+    int n;
+
+    UNREFERENCED_PARAMETER(type);
+    if (c->single && c->count)
+        return 1;
+    if ((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.')) {
+        if (c->skip_dots) {
+            c->ccb->cookie = next;
+            return 0;
+        }
+    }
+
+    n = e4_name_to_utf16(name, len, (uint16_t*)c->name, MAX_NAME_UNITS);
+    if (n <= 0) {
+        c->ccb->cookie = next;
+        return 0;
+    }
+    us.Buffer = c->name;
+    us.Length = us.MaximumLength = (USHORT)(n * sizeof(WCHAR));
+    if (!c->ccb->match_all && !FsRtlIsNameInExpression(&c->upat, &us, TRUE, NULL)) {
+        c->ccb->cookie = next;
+        return 0;
+    }
+
+    RtlZeroMemory(&a, sizeof(a));
+    if (c->cls != FileNamesInformation) {
+        struct e4_inode* in;
+        int err;
+
+        if (ino == c->dir->ino)
+            a = c->dir->attr;
+        else {
+            err = e4_iget(c->vcb->fs, ino, &in);
+            if (err) {
+                /* a damaged entry: leave it out rather than fail the listing */
+                WARN("directory %u: entry %u: %s\n", c->dir->ino, ino, e4_strerror(err));
+                c->ccb->cookie = next;
+                return err == E4_ERR_NOMEM ? err : 0;
+            }
+            e4_getattr(in, &a);
+            e4_iput(in);
+        }
+        attrs = ino == E4_ROOT_INO ? FILE_ATTRIBUTE_DIRECTORY
+                                   : e4_file_attributes(&a, &us, (c->vcb->flags & VCB_READONLY) != 0);
+        tag = e4_reparse_tag(a.mode);
+    }
+
+    start = c->count ? (c->used + 7) & ~7UL : 0;
+    size = fixed + us.Length;
+    if (start > c->len || c->len - start < size) {
+        if (c->count)
+            return 1;   /* next time */
+        if (c->len < fixed) {
+            c->status = STATUS_BUFFER_OVERFLOW;
+            return 1;
+        }
+        /* the first entry doesn't fit whole: as much of the name as fits */
+        us.Length = (USHORT)((c->len - fixed) & ~1UL);
+        size = fixed + us.Length;
+        c->status = STATUS_BUFFER_OVERFLOW;
+    }
+
+    e = c->buf + start;
+    RtlZeroMemory(e, fixed);
+    switch (c->cls) {
+    case FileDirectoryInformation: {
+        FILE_DIRECTORY_INFORMATION* d = (void*)e;
+        fill_common(d, &a, attrs);
+        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
+        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+        break;
+    }
+    case FileFullDirectoryInformation: {
+        FILE_FULL_DIR_INFORMATION* d = (void*)e;
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
+        d->EaSize = tag;
+        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+        break;
+    }
+    case FileIdFullDirectoryInformation: {
+        FILE_ID_FULL_DIR_INFORMATION* d = (void*)e;
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
+        d->EaSize = tag;
+        d->FileId.QuadPart = ino;
+        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+        break;
+    }
+    case FileBothDirectoryInformation: {
+        FILE_BOTH_DIR_INFORMATION* d = (void*)e;
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
+        d->EaSize = tag;
+        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+        break;
+    }
+    case FileIdBothDirectoryInformation: {
+        FILE_ID_BOTH_DIR_INFORMATION* d = (void*)e;
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
+        d->EaSize = tag;
+        d->FileId.QuadPart = ino;
+        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+        break;
+    }
+    case FileNamesInformation: {
+        FILE_NAMES_INFORMATION* d = (void*)e;
+        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
+        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+        break;
+    }
+    case FileIdExtdDirectoryInformation: {
+        E4_FILE_ID_EXTD_DIR_INFORMATION* d = (void*)e;
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
+        d->ReparsePointTag = tag;
+        RtlCopyMemory(d->FileId.Identifier, &ino, sizeof(ino));
+        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+        break;
+    }
+    case FileIdExtdBothDirectoryInformation: {
+        E4_FILE_ID_EXTD_BOTH_DIR_INFORMATION* d = (void*)e;
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
+        d->ReparsePointTag = tag;
+        RtlCopyMemory(d->FileId.Identifier, &ino, sizeof(ino));
+        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+        break;
+    }
+    default:
+        break;
+    }
+
+    if (c->count)
+        *(ULONG*)(c->buf + c->last) = start - c->last;     /* NextEntryOffset */
+    c->last = start;
+    c->used = start + size;
+    c->count++;
+    c->ccb->cookie = next;
+    return c->status == STATUS_BUFFER_OVERFLOW ? 1 : 0;
+}
+
+/* the core returns 0 both at the end and when fill stops it: remember which */
+static int fill(void* ctx, const char* name, unsigned len, uint32_t ino, unsigned type, uint64_t next) {
+    int r = fill_one(ctx, name, len, ino, type, next);
+
+    if (r > 0)
+        ((struct fill_ctx*)ctx)->stopped = true;
+    return r;
+}
+
+static NTSTATUS set_pattern(e4_ccb* ccb, PUNICODE_STRING pat) {
+    e4_free(ccb->pattern.Buffer);
+    RtlZeroMemory(&ccb->pattern, sizeof(ccb->pattern));
+    ccb->match_all = !pat || !pat->Length || (pat->Length == sizeof(WCHAR) && pat->Buffer[0] == L'*');
+    if (ccb->match_all)
+        return STATUS_SUCCESS;
+    ccb->pattern.Buffer = e4_alloc(PagedPool, pat->Length);
+    if (!ccb->pattern.Buffer)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    ccb->pattern.Length = ccb->pattern.MaximumLength = pat->Length;
+    RtlUpcaseUnicodeString(&ccb->pattern, pat, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS query_directory(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fo = sl->FileObject;
+    e4_fcb* fcb = fo->FsContext;
+    e4_ccb* ccb = fo->FsContext2;
+    struct fill_ctx c;
+    NTSTATUS Status;
+    bool first;
+    int err;
+
+    if (!fcb->is_dir)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    RtlZeroMemory(&c, sizeof(c));
+    c.cls = sl->Parameters.QueryDirectory.FileInformationClass;
+    if (!fixed_size(c.cls))
+        return e4_complete(Irp, STATUS_INVALID_INFO_CLASS, 0);
+    c.len = sl->Parameters.QueryDirectory.Length;
+    if (c.len < fixed_size(c.cls))
+        return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+    c.buf = e4_user_buffer(Irp);
+    if (!c.buf)
+        return e4_complete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+    if (fcb->attr.encrypted)
+        return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
+
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    first = !ccb->enum_started;
+    if (first || (sl->Flags & SL_RESTART_SCAN)) {
+        if (first || sl->Parameters.QueryDirectory.FileName) {
+            Status = set_pattern(ccb, sl->Parameters.QueryDirectory.FileName);
+            if (!NT_SUCCESS(Status))
+                goto out;
+        }
+        ccb->cookie = 0;
+        ccb->enum_done = false;
+        ccb->enum_started = true;
+    }
+    if (ccb->enum_done) {
+        Status = STATUS_NO_MORE_FILES;
+        goto out;
+    }
+
+    c.vcb = vcb;
+    c.dir = fcb;
+    c.ccb = ccb;
+    c.single = (sl->Flags & SL_RETURN_SINGLE_ENTRY) != 0;
+    c.skip_dots = fcb->ino == E4_ROOT_INO;
+    c.status = STATUS_SUCCESS;
+    c.upat = ccb->pattern;
+    c.name = e4_alloc(PagedPool, MAX_NAME_UNITS * sizeof(WCHAR));
+    if (!c.name) {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto out;
+    }
+
+    e4_ilock_shared(fcb->inode);
+    err = e4_readdir(fcb->inode, ccb->cookie, fill, &c);
+    e4_iunlock(fcb->inode);
+    e4_free(c.name);
+
+    if (err < 0) {
+        Status = e4_status(err);
+        goto out;
+    }
+    if (err == 0 && !c.stopped)
+        ccb->enum_done = true;      /* ran to the end */
+    if (ccb->cookie == E4_COOKIE_EOF)
+        ccb->enum_done = true;
+
+    if (c.count == 0)
+        Status = c.status != STATUS_SUCCESS ? c.status : first ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
+    else
+        Status = c.status;
+
+out:
+    ExReleaseResourceLite(&fcb->main);
+    return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? c.used : 0);
+}
+
+static NTSTATUS notify_change(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fo = sl->FileObject;
+    e4_fcb* fcb = fo->FsContext;
+    e4_ccb* ccb = fo->FsContext2;
+
+    if (!fcb->is_dir || (fo->Flags & FO_CLEANUP_COMPLETE))
+        return e4_complete(Irp, fcb->is_dir ? STATUS_NOTIFY_CLEANUP : STATUS_INVALID_PARAMETER, 0);
+    FsRtlNotifyFullChangeDirectory(vcb->notify_sync, &vcb->notify_list, ccb, (PSTRING)&ccb->name,
+                                   (sl->Flags & SL_WATCH_TREE) != 0, FALSE,
+                                   sl->Parameters.NotifyDirectory.CompletionFilter, Irp, NULL, NULL);
+    return STATUS_PENDING;
+}
+
+NTSTATUS e4_dir_control(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    e4_fcb* fcb = sl->FileObject ? sl->FileObject->FsContext : NULL;
+
+    if (!fcb || fcb->type != E4_NODE_FCB || !fcb->inode)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    switch (sl->MinorFunction) {
+    case IRP_MN_QUERY_DIRECTORY:
+        return query_directory(vcb, Irp);
+    case IRP_MN_NOTIFY_CHANGE_DIRECTORY:
+        return notify_change(vcb, Irp);
+    }
+    return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+}

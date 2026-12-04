@@ -59,10 +59,84 @@ void e4_free(void* p) {
  * Control device
  * ------------------------------------------------------------------------ */
 
-static NTSTATUS complete(PIRP Irp, NTSTATUS Status, ULONG_PTR info) {
+NTSTATUS e4_complete(PIRP Irp, NTSTATUS Status, ULONG_PTR info) {
     Irp->IoStatus.Status = Status;
     Irp->IoStatus.Information = info;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    IoCompleteRequest(Irp, NT_SUCCESS(Status) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);
+    return Status;
+}
+#define complete e4_complete
+
+NTSTATUS e4_status(int err) {
+    switch (err) {
+    case E4_OK: return STATUS_SUCCESS;
+    case E4_ERR_IO: return STATUS_IO_DEVICE_ERROR;
+    case E4_ERR_CORRUPT: return STATUS_FILE_CORRUPT_ERROR;
+    case E4_ERR_NOMEM: return STATUS_INSUFFICIENT_RESOURCES;
+    case E4_ERR_NOENT: return STATUS_OBJECT_NAME_NOT_FOUND;
+    case E4_ERR_NOTDIR: return STATUS_NOT_A_DIRECTORY;
+    case E4_ERR_ISDIR: return STATUS_FILE_IS_A_DIRECTORY;
+    case E4_ERR_EXIST: return STATUS_OBJECT_NAME_COLLISION;
+    case E4_ERR_NOSPC: return STATUS_DISK_FULL;
+    case E4_ERR_ROFS: return STATUS_MEDIA_WRITE_PROTECTED;
+    case E4_ERR_NOTEMPTY: return STATUS_DIRECTORY_NOT_EMPTY;
+    case E4_ERR_INVAL: return STATUS_INVALID_PARAMETER;
+    case E4_ERR_NAMETOOLONG: return STATUS_OBJECT_NAME_INVALID;
+    case E4_ERR_FBIG: return STATUS_DISK_FULL;
+    case E4_ERR_PERM: return STATUS_ACCESS_DENIED;
+    case E4_ERR_UNSUPP: return STATUS_NOT_SUPPORTED;
+    case E4_ERR_RANGE: return STATUS_BUFFER_OVERFLOW;
+    case E4_ERR_NODATA: return STATUS_NO_EAS_ON_FILE;
+    case E4_ERR_MLINK: return STATUS_TOO_MANY_LINKS;
+    case E4_ERR_ACCESS: return STATUS_ACCESS_DENIED;
+    case E4_ERR_BUSY: return STATUS_DEVICE_BUSY;
+    case E4_ERR_DQUOT: return STATUS_QUOTA_EXCEEDED;
+    case E4_ERR_LOOP: return STATUS_REPARSE_POINT_NOT_RESOLVED;
+    default: return STATUS_UNSUCCESSFUL;
+    }
+}
+
+void e4_lock_global_excl(void) {
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&g_e4.lock, TRUE);
+}
+
+void e4_lock_global_shared(void) {
+    KeEnterCriticalRegion();
+    ExAcquireResourceSharedLite(&g_e4.lock, TRUE);
+}
+
+void e4_unlock_global(void) {
+    ExReleaseResourceLite(&g_e4.lock);
+    KeLeaveCriticalRegion();
+}
+
+void e4_sleep_ms(ULONG ms) {
+    LARGE_INTEGER t;
+    t.QuadPart = -(LONGLONG)ms * 10000;
+    KeDelayExecutionThread(KernelMode, FALSE, &t);
+}
+
+NTSTATUS e4_dev_ioctl(PDEVICE_OBJECT dev, PFILE_OBJECT fo, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen,
+                      ULONG_PTR* ret_len) {
+    KEVENT event;
+    IO_STATUS_BLOCK iosb;
+    PIRP Irp;
+    NTSTATUS Status;
+
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    Irp = IoBuildDeviceIoControlRequest(code, dev, in, inlen, out, outlen, FALSE, &event, &iosb);
+    if (!Irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    IoGetNextIrpStackLocation(Irp)->FileObject = fo;
+    IoGetNextIrpStackLocation(Irp)->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+    Status = IoCallDriver(dev, Irp);
+    if (Status == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+        Status = iosb.Status;
+    }
+    if (ret_len)
+        *ret_len = iosb.Information;
     return Status;
 }
 
@@ -110,17 +184,44 @@ static NTSTATUS control_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     case IRP_MJ_DEVICE_CONTROL:
         return control_ioctl(Irp);
     case IRP_MJ_FILE_SYSTEM_CONTROL:
-        if (sl->MinorFunction == IRP_MN_MOUNT_VOLUME)
-            return complete(Irp, STATUS_UNRECOGNIZED_VOLUME, 0);
-        break;
+        return e4_fs_control(DeviceObject, Irp);
+    case IRP_MJ_SHUTDOWN:
+        g_e4.shutting_down = true;
+        return complete(Irp, STATUS_SUCCESS, 0);
     }
     return complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
 static NTSTATUS dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    ULONG type;
+
     if (DeviceObject == g_e4.ctldev)
         return control_dispatch(DeviceObject, Irp);
+    type = DeviceObject->DeviceExtension ? *(ULONG*)DeviceObject->DeviceExtension : 0;
+    if (type == E4_NODE_VCB)
+        return e4_fsd_dispatch(DeviceObject, Irp);
+    if (type == E4_NODE_VOLDEV)
+        return e4_voldev_dispatch(DeviceObject, Irp);
     return complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+}
+
+static ULONG reg_dword(PCWSTR name, ULONG def) {
+    ULONG v = def;
+    RTL_QUERY_REGISTRY_TABLE q[2];
+    UNICODE_STRING path;
+    WCHAR buf[300];
+
+    RtlInitEmptyUnicodeString(&path, buf, sizeof(buf));
+    RtlAppendUnicodeStringToString(&path, &g_e4.regpath);
+    RtlAppendUnicodeToString(&path, L"\\Parameters");
+    buf[path.Length / sizeof(WCHAR)] = 0;
+    RtlZeroMemory(q, sizeof(q));
+    q[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    q[0].Name = (PWSTR)name;
+    q[0].EntryContext = &v;
+    q[0].DefaultType = REG_NONE;
+    RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, buf, q, NULL, NULL);
+    return v;
 }
 
 typedef struct {
@@ -220,9 +321,18 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_e4.regpath.Length = RegistryPath->Length;
     g_e4.regpath.MaximumLength = RegistryPath->Length + sizeof(WCHAR);
 
+    InitializeListHead(&g_e4.vcbs);
+    InitializeListHead(&g_e4.voldevs);
+    g_e4.automount = reg_dword(L"AutoMount", 1) != 0;
+    g_e4.default_uid = reg_dword(L"DefaultUid", 0);
+    g_e4.default_gid = reg_dword(L"DefaultGid", 0);
+    g_e4.default_umask = reg_dword(L"DefaultUmask", 022) & 0777;
+
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         DriverObject->MajorFunction[i] = dispatch;
     DriverObject->DriverUnload = NULL;
+    e4_fastio_init();
+    DriverObject->FastIoDispatch = &g_e4.fast_io;
 
     Status = create_control_device(DriverObject);
     if (!NT_SUCCESS(Status)) {
@@ -231,7 +341,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
 
     IoRegisterFileSystem(g_e4.ctldev);
-    LOG("WinExt4 %s loaded\n", WINEXT4_VERSION);
+    IoRegisterShutdownNotification(g_e4.ctldev);
+    if (g_e4.automount)
+        e4_provider_start();
+    LOG("WinExt4 %s loaded%s\n", WINEXT4_VERSION, g_e4.automount ? "" : " (AutoMount off)");
     return STATUS_SUCCESS;
 
 fail:

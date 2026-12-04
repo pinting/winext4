@@ -175,11 +175,13 @@ on the volume device, so the core controls write order:
 | File | Role |
 |---|---|
 | `init.c` | DriverEntry, control device `\Device\WinExt4`, file system registration, registry parameters (no unload: §3.4) |
-| `provider.c` | volume provider: PnP notifications (disks, volumes, hidden volumes), superblock probe, volume devices, mount manager, drive letters, underlying device removal (§3.4) |
-| `voldev.c` | the volume devices' I/O: read/write/flush pass-through with offset, mountdev IOCTLs, length/geometry, query-remove veto |
-| `mount.c` | mount/verify/dismount, VCB, lock/unlock/dismount FSCTLs, PnP on mounted volumes, shutdown |
-| `create.c` | IRP_MJ_CREATE: path walk through the core, FCB/CCB, share access, oplocks, dispositions, delete on close, symlink reparse, case-insensitive fallback |
-| `cleanup.c`, `close.c` | handle and object teardown; deletion of unlinked files on last close |
+| `provider.c` | volume provider: PnP notifications (disks, hidden volumes), superblock probe, volume devices and their I/O (pass-through, mountdev IOCTLs, length, partition info), mount manager, drive letters, underlying device removal (§3.4) |
+| `mount.c` | mount/verify/dismount, VCB and VPB lifetime, lock/unlock/dismount FSCTLs, PnP on mounted volumes, shutdown |
+| `fsd.c` | the mounted volumes' dispatch: top-level IRP, exception filter, dismounted-volume refusal |
+| `fcb.c` | FCBs (one per open inode) and CCBs, attributes and times for Windows |
+| `create.c` | IRP_MJ_CREATE: path walk through the core, FCB/CCB, share access, oplocks, dispositions, delete on close, symlink reparse, case-insensitive fallback, open by file ID |
+| `reparse.c` | reparse data for symlinks (`SYMLINK`, `LX_SYMLINK`) and special files |
+| `cleanup.c` | handle and object teardown (cleanup and close); deletion of unlinked files on last close |
 | `read.c`, `write.c` | cached, non-cached and paging I/O; delayed allocation; write-through/FUA |
 | `fileinfo.c` | query/set information, incl. `FileDispositionInformationEx`, `FileRenameInformationEx` (POSIX semantics), links, `FileId*`, `FileStat*`, `FileStatLx*`, case sensitivity |
 | `dirctl.c` | directory enumeration (all classes) and change notification |
@@ -198,10 +200,19 @@ on the volume device, so the core controls write order:
 * Hidden volumes and partitionless fixed disks with ext4 get a volume device
   `\Device\WinExt4Volume<n>` (`FILE_DEVICE_DISK`, I/O passed to the underlying device),
   announced to the mount manager; the unique ID is `WINEXT4:` + the ext4 UUID.
-* If the mount manager didn't restore a letter, the provider asks for the next free one
-  (`IOCTL_MOUNTMGR_NEXT_DRIVE_LETTER`; `IOCTL_MOUNTMGR_CREATE_POINT` with the first free
-  letter as fallback). `mountvol /N` (automount off) is respected. Ordinary volumes with
-  ext4 already got their letter from the mount manager.
+* If the mount manager didn't restore a letter, the provider uses the letter it remembers
+  for the UUID (`IOCTL_MOUNTMGR_CREATE_POINT`), or asks for the next free one
+  (`IOCTL_MOUNTMGR_NEXT_DRIVE_LETTER`). The mount manager forgets a volume's points when
+  they are deleted at teardown (and a non-PnP volume has to delete them: nothing else tells
+  the mount manager it's gone), so WinExt4 remembers letters itself in
+  `Parameters\DriveLetters` (UUID → letter, or empty when the letter was removed), written
+  when a letter is assigned and at teardown (a letter changed in Disk Management sticks).
+  `mountvol /N` (automount off) is respected. Ordinary volumes with ext4 (a basic-data
+  partition, a removable superfloppy) get their letter from the mount manager and are
+  mounted by the FSD directly.
+* The volume device accepts direct opens in every state (the mount manager opens it
+  during teardown to find its points); named opens never reach it while a file system is
+  mounted, and are refused otherwise.
 * The underlying device is opened exclusively for writing by the volume device, so
   nothing else (another file system, raw writers) can write under the mounted ext4.
 * Removal: query-remove dismounts cleanly or vetoes (open files); surprise removal fails
@@ -318,7 +329,7 @@ Each stage ends with its tests passing and a commit (here and, for the tests, in
 | S0 | VM files moved into volume-drivers's `vm/`, the ISO to `windows.iso`; plan (this file) | done |
 | S1 | New tree: CMake/clang build of a driver skeleton (load, register, unload), Makefile, INF, LICENSE, README; Ext4Fsd's tree, Ext2Mgr, Ext2Srv and the VS solution removed; volume-drivers: build and the ext4 host side (`internal/fs/ext4.go`) | done |
 | S2 | Core, read-only: superblock, groups, inodes, extents, indirect, directories, htree, xattrs, inline data, symlinks, checksums, casefold lookup; host tests over the image matrix; fuzzing | done |
-| S3 | FSD, read-only, and the volume provider: mount, create, read, directory enumeration, information classes, volume information, reparse points, automount and drive letters, removal; E1, E2 (read part), F1 (read part) | |
+| S3 | FSD, read-only, and the volume provider: mount, create, read, directory enumeration, information classes, volume information, reparse points, automount and drive letters, removal; E1, E2 (read part), F1 (read part) | done |
 | S4 | Core, writing: bcache, transactions, jbd2 writing/recovery, allocators, inode lifecycle, extents/indirect writes, directories incl. htree splits, xattrs, inline conversion, orphans, MMP, quota, bigalloc, casefold insert; host model tests, crash simulation | |
 | S5 | FSD, writing: write paths, delayed allocation, create/delete/rename/links, set information, EAs, symlink creation, sparse/zero data, flush, shutdown; all F tests and E tests | |
 | S6 | Hardening: Driver Verifier, IfsTest, winfsp-tests, fsx, power cuts, low resources, large volumes, corrupted images; fix everything found | |
@@ -346,3 +357,20 @@ Each stage ends with its tests passing and a commit (here and, for the tests, in
   walked under ASan/UBSan; `tests/fuzz/fuzz_ext4` (libFuzzer). The kernel build links
   the core with `os_kernel.c` (IRP I/O independent of APCs, ERESOURCE locks);
   `ntoskrnl_extra.def` supplies imports MinGW lacks.
+* S3: the read-only FSD (mount/verify/dismount with FastFAT's VPB handling, create with
+  reparse points and case-insensitive fallback, cached/non-cached/paging reads, every
+  query class Windows tools use, directory enumeration in all classes, EAs, fixed
+  security, retrieval pointers/allocated ranges, fast I/O) and the volume provider
+  (hidden volumes and partitionless disks; WinLUKS' design: exclusive lower open, RAW
+  below, target-device notifications, mount manager). Found by the VM tests: enumeration
+  stopped after the first buffer (the core returns 0 both at the end and when the
+  callback stops it), the mount manager couldn't open a dying volume device to delete
+  its points (stale volumes, letters changing on every plug), Defender's reads of fast
+  symlinks walked their target as a block map (the core now refuses block maps of inodes
+  without one). volume-drivers: `internal/ext4img` (source trees and profiles shared by the host
+  and VM tests), `e4diag walk|volumes`, WinExt4 deployment (install, replace, restart),
+  per-test leak checks (no mount, no volume device, no pool allocation left), plain disks
+  with partition type 0x83 and the driver's own letters, `Test.FSOnly`; E1 (7 layouts,
+  letters across replug), E2 (the 30-image matrix read from Windows identical to the
+  host core, disks unchanged), E3 names, E6 links, E11 corrupted images in the guest,
+  E14 read-only refusals, E15 safe/surprise removal pass.

@@ -1,0 +1,1129 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 Dénes Tornyi
+ *
+ * The volume provider. Windows gives no drive letter to partitions it doesn't know (MBR
+ * type 0x83, GPT "Linux filesystem": hidden volumes) and no volume at all to a fixed
+ * disk without a partition table. For those holding ext4, the provider creates a volume
+ * device \Device\WinExt4Volume<n> on top, announces it to the mount manager (unique ID
+ * "WINEXT4:" + the ext4 UUID, so the letter is remembered) and asks for a drive letter;
+ * the file system then mounts on it like on any volume.
+ *
+ * The device underneath is opened exclusively (RAW gets mounted there), so nothing else
+ * can write under the file system. Safe removal of the disk dismounts cleanly or is
+ * vetoed while files are open; surprise removal fails everything and tears down.
+ *
+ * Adapted from WinLUKS' volume.c (same author, LGPL-2.1-or-later). */
+
+#include "winext4.h"
+#include <initguid.h>
+#include <wdmguid.h>
+
+/* defined here: ntddstor.h, already included, only declares them */
+DEFINE_GUID(E4_GUID_DEVINTERFACE_DISK, 0x53f56307L, 0xb6bf, 0x11d0, 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b);
+DEFINE_GUID(E4_GUID_DEVINTERFACE_HIDDEN_VOLUME, 0x7f108a28L, 0x9833, 0x4b3b, 0xb7, 0x80, 0x2c, 0x6b, 0x5f, 0xa5, 0xc0, 0x62);
+
+#define LOCK_RETRIES 20
+#define LOCK_RETRY_MS 250
+
+
+
+static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pnp_callback);
+
+/* ------------------------------------------------------------------------
+ * Mount manager
+ * ------------------------------------------------------------------------ */
+
+static NTSTATUS mountmgr_ioctl(ULONG code, void* in, ULONG inlen, void* out, ULONG outlen, ULONG_PTR* ret_len) {
+    UNICODE_STRING name;
+    PFILE_OBJECT fo;
+    PDEVICE_OBJECT dev;
+    NTSTATUS Status;
+
+    RtlInitUnicodeString(&name, MOUNTMGR_DEVICE_NAME);
+    Status = IoGetDeviceObjectPointer(&name, FILE_READ_ATTRIBUTES, &fo, &dev);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = e4_dev_ioctl(dev, fo, code, in, inlen, out, outlen, ret_len);
+    ObDereferenceObject(fo);
+    return Status;
+}
+
+static NTSTATUS mountmgr_arrival(e4_voldev* vd) {
+    ULONG len = FIELD_OFFSET(MOUNTMGR_TARGET_NAME, DeviceName) + vd->devname.Length;
+    MOUNTMGR_TARGET_NAME* tn = e4_alloc(PagedPool, len);
+    NTSTATUS Status;
+
+    if (!tn)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    tn->DeviceNameLength = vd->devname.Length;
+    RtlCopyMemory(tn->DeviceName, vd->devname.Buffer, vd->devname.Length);
+    Status = mountmgr_ioctl(IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION, tn, len, NULL, 0, NULL);
+    e4_free(tn);
+    return Status;
+}
+
+/* ------------------------------------------------------------------------
+ * Drive letters
+ *
+ * The mount manager keeps a volume's letter in its database (by unique ID) only while the
+ * volume is there: deleting the points at teardown deletes the database entries too. So
+ * WinExt4 remembers letters itself, by ext4 UUID, in Parameters\DriveLetters (value: the
+ * UUID, data: "X" or "" for a volume whose letter was removed), updated whenever a volume
+ * gets a letter and when it goes away (a letter changed in Disk Management sticks).
+ * ------------------------------------------------------------------------ */
+
+static void uuid_text(const uint8_t* u, WCHAR* out) {
+    static const char hex[] = "0123456789abcdef";
+    unsigned o = 0;
+
+    for (unsigned i = 0; i < 16; i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10)
+            out[o++] = L'-';
+        out[o++] = (WCHAR)hex[u[i] >> 4];
+        out[o++] = (WCHAR)hex[u[i] & 15];
+    }
+    out[o] = 0;
+}
+
+static NTSTATUS letters_key(HANDLE* h) {
+    static const WCHAR sub[] = L"\\Parameters\\DriveLetters";
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    NTSTATUS Status;
+
+    path.MaximumLength = g_e4.regpath.Length + sizeof(sub);
+    path.Length = 0;
+    path.Buffer = e4_alloc(PagedPool, path.MaximumLength);
+    if (!path.Buffer)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlAppendUnicodeStringToString(&path, &g_e4.regpath);
+    RtlAppendUnicodeToString(&path, sub);
+    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = ZwCreateKey(h, KEY_QUERY_VALUE | KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
+    e4_free(path.Buffer);
+    return Status;
+}
+
+/* the remembered letter: false if there is none; *letter 0 for "no letter" */
+static bool remembered_letter(e4_voldev* vd, WCHAR* letter) {
+    WCHAR name[40];
+    UNICODE_STRING us;
+    uint8_t buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 16];
+    KEY_VALUE_PARTIAL_INFORMATION* kv = (void*)buf;
+    ULONG ret;
+    HANDLE h;
+    bool found = false;
+
+    *letter = 0;
+    if (!NT_SUCCESS(letters_key(&h)))
+        return false;
+    uuid_text(vd->uuid, name);
+    RtlInitUnicodeString(&us, name);
+    if (NT_SUCCESS(ZwQueryValueKey(h, &us, KeyValuePartialInformation, kv, sizeof(buf), &ret)) && kv->Type == REG_SZ) {
+        WCHAR c = kv->DataLength >= sizeof(WCHAR) ? *(WCHAR*)kv->Data : 0;
+        found = true;
+        if (c >= L'a' && c <= L'z')
+            c -= 32;
+        *letter = c >= L'A' && c <= L'Z' ? c : 0;
+    }
+    ZwClose(h);
+    return found;
+}
+
+static void remember_letter(e4_voldev* vd, WCHAR letter) {
+    WCHAR name[40], data[2] = { letter, 0 };
+    UNICODE_STRING us;
+    HANDLE h;
+
+    if (!NT_SUCCESS(letters_key(&h)))
+        return;
+    uuid_text(vd->uuid, name);
+    RtlInitUnicodeString(&us, name);
+    ZwSetValueKey(h, &us, 0, REG_SZ, data, letter ? sizeof(data) : sizeof(WCHAR));
+    ZwClose(h);
+}
+
+/* the drive letter among mount points (0: none) */
+static WCHAR letter_of(const MOUNTMGR_MOUNT_POINTS* mps, ULONG len) {
+    static const WCHAR dos[] = L"\\DosDevices\\";
+
+    for (ULONG i = 0; i < mps->NumberOfMountPoints; i++) {
+        const MOUNTMGR_MOUNT_POINT* mp = &mps->MountPoints[i];
+        const WCHAR* n;
+
+        if ((ULONG_PTR)(&mps->MountPoints[i + 1]) > (ULONG_PTR)mps + len || mp->SymbolicLinkNameOffset + mp->SymbolicLinkNameLength > len)
+            break;
+        n = (const WCHAR*)((const uint8_t*)mps + mp->SymbolicLinkNameOffset);
+        if (mp->SymbolicLinkNameLength == sizeof(dos) + sizeof(WCHAR) && !memcmp(n, dos, sizeof(dos) - sizeof(WCHAR)) && n[13] == L':')
+            return n[12];
+    }
+    return 0;
+}
+
+/* IOCTL_MOUNTMGR_QUERY_POINTS or _DELETE_POINTS for the volume device; *letter gets the
+ * drive letter among the points */
+static NTSTATUS mountmgr_points(e4_voldev* vd, ULONG code, WCHAR* letter) {
+    ULONG inlen = sizeof(MOUNTMGR_MOUNT_POINT) + vd->devname.Length;
+    ULONG outlen = 4096;
+    MOUNTMGR_MOUNT_POINT* mp;
+    void* out = NULL;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    *letter = 0;
+    mp = e4_zalloc(PagedPool, inlen);
+    if (!mp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    mp->DeviceNameOffset = sizeof(MOUNTMGR_MOUNT_POINT);
+    mp->DeviceNameLength = vd->devname.Length;
+    RtlCopyMemory((uint8_t*)mp + sizeof(MOUNTMGR_MOUNT_POINT), vd->devname.Buffer, vd->devname.Length);
+
+    for (int tries = 0; tries < 3; tries++) {
+        ULONG_PTR ret = 0;
+
+        out = e4_zalloc(PagedPool, outlen);
+        if (!out) {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        Status = mountmgr_ioctl(code, mp, inlen, out, outlen, &ret);
+        if (Status == STATUS_BUFFER_OVERFLOW && ret >= sizeof(ULONG) && ((MOUNTMGR_MOUNT_POINTS*)out)->Size > outlen) {
+            outlen = ((MOUNTMGR_MOUNT_POINTS*)out)->Size + 1024;
+            e4_free(out);
+            out = NULL;
+            continue;
+        }
+        if (NT_SUCCESS(Status))
+            *letter = letter_of(out, (ULONG)min(ret, (ULONG_PTR)outlen));
+        break;
+    }
+    e4_free(out);
+    e4_free(mp);
+    return Status;
+}
+
+static NTSTATUS mountmgr_create_letter(e4_voldev* vd, WCHAR letter) {
+    WCHAR link[] = L"\\DosDevices\\X:";
+    ULONG linklen = sizeof(link) - sizeof(WCHAR);
+    ULONG len = sizeof(MOUNTMGR_CREATE_POINT_INPUT) + linklen + vd->devname.Length;
+    MOUNTMGR_CREATE_POINT_INPUT* cp = e4_zalloc(PagedPool, len);
+    NTSTATUS Status;
+
+    if (!cp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    link[12] = letter;
+    cp->SymbolicLinkNameOffset = sizeof(*cp);
+    cp->SymbolicLinkNameLength = (USHORT)linklen;
+    cp->DeviceNameOffset = (USHORT)(sizeof(*cp) + linklen);
+    cp->DeviceNameLength = vd->devname.Length;
+    RtlCopyMemory((uint8_t*)cp + cp->SymbolicLinkNameOffset, link, linklen);
+    RtlCopyMemory((uint8_t*)cp + cp->DeviceNameOffset, vd->devname.Buffer, vd->devname.Length);
+    Status = mountmgr_ioctl(IOCTL_MOUNTMGR_CREATE_POINT, cp, len, NULL, 0, NULL);
+    e4_free(cp);
+    return Status;
+}
+
+/* a drive letter: the one the mount manager restored, the one we remember, or the next
+ * free one (unless automount is off or the volume's letter was removed) */
+static void mountmgr_letter(e4_voldev* vd) {
+    MOUNTMGR_QUERY_AUTO_MOUNT am;
+    MOUNTMGR_DRIVE_LETTER_INFORMATION dli;
+    ULONG len = FIELD_OFFSET(MOUNTMGR_DRIVE_LETTER_TARGET, DeviceName) + vd->devname.Length;
+    MOUNTMGR_DRIVE_LETTER_TARGET* t;
+    ULONG_PTR ret = 0;
+    WCHAR letter;
+    NTSTATUS Status;
+
+    if (NT_SUCCESS(mountmgr_points(vd, IOCTL_MOUNTMGR_QUERY_POINTS, &letter)) && letter) {
+        LOG("volume %lu: drive letter %c: (restored by the mount manager)\n", vd->number, (char)letter);
+        remember_letter(vd, letter);
+        vd->lettered = true;
+        return;
+    }
+    Status = mountmgr_ioctl(IOCTL_MOUNTMGR_QUERY_AUTO_MOUNT, NULL, 0, &am, sizeof(am), &ret);
+    if (NT_SUCCESS(Status) && ret >= sizeof(am) && am.CurrentState == Disabled) {
+        LOG("volume %lu: automount is off: no drive letter\n", vd->number);
+        return;
+    }
+    vd->lettered = true;
+    if (remembered_letter(vd, &letter)) {
+        if (!letter) {
+            LOG("volume %lu: no drive letter (it was removed)\n", vd->number);
+            return;
+        }
+        Status = mountmgr_create_letter(vd, letter);
+        if (NT_SUCCESS(Status)) {
+            LOG("volume %lu: drive letter %c: (remembered)\n", vd->number, (char)letter);
+            return;
+        }
+        LOG("volume %lu: the remembered drive letter %c: isn't available (%08lx)\n", vd->number, (char)letter, Status);
+    }
+    t = e4_alloc(PagedPool, len);
+    if (!t)
+        return;
+    t->DeviceNameLength = vd->devname.Length;
+    RtlCopyMemory(t->DeviceName, vd->devname.Buffer, vd->devname.Length);
+    RtlZeroMemory(&dli, sizeof(dli));
+    Status = mountmgr_ioctl(IOCTL_MOUNTMGR_NEXT_DRIVE_LETTER, t, len, &dli, sizeof(dli), &ret);
+    e4_free(t);
+    if (!NT_SUCCESS(Status))
+        WARN("volume %lu: IOCTL_MOUNTMGR_NEXT_DRIVE_LETTER returned %08lx\n", vd->number, Status);
+    else if (dli.CurrentDriveLetter) {
+        LOG("volume %lu: drive letter %c:\n", vd->number, dli.CurrentDriveLetter);
+        remember_letter(vd, (WCHAR)dli.CurrentDriveLetter);
+    }
+}
+
+/* ------------------------------------------------------------------------
+ * The device list
+ * ------------------------------------------------------------------------ */
+
+bool e4_is_lower_of_voldev(PDEVICE_OBJECT dev) {
+    LIST_ENTRY* le;
+    bool r = false;
+
+    e4_lock_global_shared();
+    for (le = g_e4.voldevs.Flink; le != &g_e4.voldevs; le = le->Flink) {
+        e4_voldev* vd = CONTAINING_RECORD(le, e4_voldev, list);
+        if (vd->lower_base == dev) {
+            r = true;
+            break;
+        }
+    }
+    e4_unlock_global();
+    return r;
+}
+
+/* ------------------------------------------------------------------------
+ * Work items (PnP callbacks can't do everything themselves)
+ * ------------------------------------------------------------------------ */
+
+typedef struct {
+    PIO_WORKITEM item;
+    e4_voldev* vd;          /* teardown / unregister */
+    bool teardown, unregister;
+    PVOID notify;
+    UNICODE_STRING path;    /* arrival */
+    bool is_disk;
+} e4_work;
+
+static void probe_device(PUNICODE_STRING path, bool is_disk);
+
+static void free_work(e4_work* w) {
+    IoFreeWorkItem(w->item);
+    e4_free(w->path.Buffer);
+    e4_free(w);
+}
+
+static void __stdcall work_routine(PDEVICE_OBJECT DeviceObject, PVOID ctx) {
+    e4_work* w = ctx;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (w->path.Buffer)
+        probe_device(&w->path, w->is_disk);
+    if (w->vd) {
+        PDEVICE_OBJECT devobj = w->vd->devobj;
+
+        if (w->teardown) {
+            LOG("volume %lu: underlying device removed, tearing down\n", w->vd->number);
+            teardown(w->vd, true, true, false);
+        }
+        if (w->unregister && w->notify)
+            IoUnregisterPlugPlayNotificationEx(w->notify);
+        ObDereferenceObject(devobj);
+    }
+    free_work(w);
+}
+
+static e4_work* alloc_work(void) {
+    e4_work* w = e4_zalloc(NonPagedPoolNx, sizeof(e4_work));
+
+    if (!w)
+        return NULL;
+    w->item = IoAllocateWorkItem(g_e4.ctldev);
+    if (!w->item) {
+        e4_free(w);
+        return NULL;
+    }
+    return w;
+}
+
+/* the volume's preallocated work item: removal paths can't fail for want of memory */
+static bool queue_vd_work(e4_voldev* vd, bool td, bool unregister, PVOID notify) {
+    e4_work* w = InterlockedExchangePointer((PVOID*)&vd->work, NULL);
+
+    if (!w)
+        w = alloc_work();
+    if (!w)
+        return false;
+    w->vd = vd;
+    w->teardown = td;
+    w->unregister = unregister;
+    w->notify = notify;
+    ObReferenceObject(vd->devobj);
+    IoQueueWorkItem(w->item, work_routine, DelayedWorkQueue, w);
+    return true;
+}
+
+/* ------------------------------------------------------------------------
+ * PnP on the device underneath
+ * ------------------------------------------------------------------------ */
+
+static NTSTATUS __stdcall target_callback(PVOID NotificationStructure, PVOID Context) {
+    TARGET_DEVICE_REMOVAL_NOTIFICATION* n = NotificationStructure;
+    e4_voldev* vd = Context;
+    NTSTATUS Status;
+
+    if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_QUERY_REMOVE)) {
+        if (vd->teardown_started)
+            return STATUS_SUCCESS;
+        LOG("volume %lu: underlying device query-remove\n", vd->number);
+        Status = teardown(vd, false, false, true);
+        if (!NT_SUCCESS(Status)) {
+            LOG("volume %lu: vetoing removal (%08lx)\n", vd->number, Status);
+            return STATUS_UNSUCCESSFUL;
+        }
+    } else if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE)) {
+        if (InterlockedCompareExchange(&vd->teardown_started, 0, 0))
+            return STATUS_SUCCESS;
+        LOG("volume %lu: underlying device removed without warning\n", vd->number);
+        InterlockedExchange(&vd->state, VD_DEAD);
+        if (!queue_vd_work(vd, true, false, NULL))
+            ERR("volume %lu: couldn't queue teardown\n", vd->number);
+    }
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------------
+ * Teardown
+ * ------------------------------------------------------------------------ */
+
+/* dismounts whatever is mounted on the volume device; *h keeps it locked until deletion */
+static NTSTATUS dismount_fs(e4_voldev* vd, bool force, HANDLE* h) {
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status, lock_status;
+    PVPB vpb;
+    KIRQL irql;
+    bool mounted;
+
+    *h = NULL;
+    IoAcquireVpbSpinLock(&irql);
+    vpb = vd->devobj->Vpb;
+    mounted = vpb && (vpb->Flags & VPB_MOUNTED);
+    if (!mounted && vpb)
+        vpb->Flags |= VPB_LOCKED;      /* nothing may mount from now on */
+    IoReleaseVpbSpinLock(irql);
+    if (!mounted)
+        return STATUS_SUCCESS;
+
+    InitializeObjectAttributes(&oa, &vd->devname, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = ZwCreateFile(h, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                          FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!NT_SUCCESS(Status)) {
+        LOG("volume %lu: opening for dismount failed: %08lx\n", vd->number, Status);
+        *h = NULL;
+        return force ? STATUS_SUCCESS : Status;
+    }
+
+    lock_status = ZwFsControlFile(*h, NULL, NULL, NULL, &iosb, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
+    if (!NT_SUCCESS(lock_status)) {
+        LOG("volume %lu: FSCTL_LOCK_VOLUME returned %08lx%s\n", vd->number, lock_status, force ? ", forcing" : "");
+        if (!force) {
+            ZwClose(*h);
+            *h = NULL;
+            return STATUS_DEVICE_BUSY;
+        }
+    }
+    Status = ZwFsControlFile(*h, NULL, NULL, NULL, &iosb, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0);
+    if (!NT_SUCCESS(Status)) {
+        LOG("volume %lu: FSCTL_DISMOUNT_VOLUME returned %08lx\n", vd->number, Status);
+        if (!force) {
+            if (NT_SUCCESS(lock_status))
+                ZwFsControlFile(*h, NULL, NULL, NULL, &iosb, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0);
+            ZwClose(*h);
+            *h = NULL;
+            return Status;
+        }
+    }
+    IoAcquireVpbSpinLock(&irql);
+    vpb = vd->devobj->Vpb;
+    if (vpb && !(vpb->Flags & VPB_MOUNTED))
+        vpb->Flags |= VPB_LOCKED;
+    IoReleaseVpbSpinLock(irql);
+    return STATUS_SUCCESS;
+}
+
+static void free_resources(e4_voldev* vd) {
+    e4_work* w = InterlockedExchangePointer((PVOID*)&vd->work, NULL);
+
+    if (w)
+        free_work(w);
+    if (vd->lock_handle) {
+        ZwClose(vd->lock_handle);
+        vd->lock_handle = NULL;
+    }
+    if (vd->lower_fo) {
+        ObDereferenceObject(vd->lower_fo);
+        vd->lower_fo = NULL;
+        vd->lower_dev = NULL;
+        vd->lower_base = NULL;
+    }
+    e4_free(vd->lower_path.Buffer);
+    vd->lower_path.Buffer = NULL;
+}
+
+/* force: dismount even with open files. device_gone: the device underneath is gone.
+ * in_pnp_callback: called from our own notification callback, which can't unregister
+ * itself. */
+static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pnp_callback) {
+    WCHAR letter = 0;
+    PDEVICE_OBJECT devobj = vd->devobj;
+    HANDLE dh = NULL;
+    PVOID notify;
+    NTSTATUS Status;
+
+    if (InterlockedCompareExchange(&vd->teardown_started, 1, 0) != 0)
+        return STATUS_DEVICE_BUSY;
+    ObReferenceObject(devobj);
+    LOG("volume %lu: closing (force %u, device gone %u)\n", vd->number, force, device_gone);
+
+    if (in_pnp_callback || device_gone)
+        InterlockedExchange(&vd->no_target_relation, 1);
+    if (device_gone) {
+        devobj->Flags |= DO_VERIFY_VOLUME;
+        InterlockedExchange(&vd->state, VD_DEAD);
+    } else
+        InterlockedCompareExchange(&vd->state, VD_CLOSING, VD_ACTIVE);
+
+    Status = dismount_fs(vd, force, &dh);
+    if (!NT_SUCCESS(Status)) {
+        if (!device_gone)
+            InterlockedExchange(&vd->no_target_relation, 0);
+        InterlockedCompareExchange(&vd->state, VD_ACTIVE, VD_CLOSING);
+        InterlockedExchange(&vd->teardown_started, 0);
+        ObDereferenceObject(devobj);
+        return Status;
+    }
+
+    InterlockedExchange(&vd->state, VD_DEAD);
+    for (int tries = 0;; tries++) {
+        Status = mountmgr_points(vd, IOCTL_MOUNTMGR_DELETE_POINTS, &letter);
+        if (NT_SUCCESS(Status) || Status != STATUS_INSUFFICIENT_RESOURCES || tries == 39)
+            break;
+        e4_sleep_ms(50);
+    }
+    if (!NT_SUCCESS(Status))
+        LOG("volume %lu: IOCTL_MOUNTMGR_DELETE_POINTS returned %08lx\n", vd->number, Status);
+    else if (vd->lettered)
+        remember_letter(vd, letter);    /* what it had: a letter changed or removed meanwhile sticks */
+
+    ExWaitForRundownProtectionRelease(&vd->rundown);
+    IoDeleteDevice(devobj);
+    if (dh)
+        ZwClose(dh);
+
+    notify = vd->pnp_notify;
+    vd->pnp_notify = NULL;
+
+    e4_lock_global_excl();
+    RemoveEntryList(&vd->list);
+    InitializeListHead(&vd->list);
+    e4_unlock_global();
+    InterlockedDecrement(&g_e4.volume_devices);
+
+    if (notify) {
+        if (in_pnp_callback) {
+            if (!queue_vd_work(vd, false, true, notify))
+                ERR("volume %lu: couldn't queue unregistration\n", vd->number);
+        } else
+            IoUnregisterPlugPlayNotificationEx(notify);
+    }
+    free_resources(vd);
+    LOG("volume %lu: closed\n", vd->number);
+    ObDereferenceObject(devobj);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------------
+ * Arrival: probe, then a volume device
+ * ------------------------------------------------------------------------ */
+
+/* makes the device underneath ours alone (see WinLUKS' lock_lower: an exclusive open,
+ * not FSCTL_LOCK_VOLUME, which deadlocks during a safe removal) */
+static NTSTATUS lock_lower(e4_voldev* vd) {
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    HANDLE h = NULL;
+    ACCESS_MASK access = vd->readonly ? (GENERIC_READ | SYNCHRONIZE) : (GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE);
+    PFILE_OBJECT lfo;
+
+    InitializeObjectAttributes(&oa, &vd->lower_path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    for (int i = 0; i < LOCK_RETRIES; i++) {
+        Status = ZwCreateFile(&h, access, &oa, &iosb, NULL, 0, 0, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+        if ((Status == STATUS_MEDIA_WRITE_PROTECTED || Status == STATUS_ACCESS_DENIED) && (access & GENERIC_WRITE)) {
+            access = GENERIC_READ | SYNCHRONIZE;
+            i--;
+            continue;
+        }
+        if (Status != STATUS_SHARING_VIOLATION)
+            break;
+        e4_sleep_ms(LOCK_RETRY_MS);
+    }
+    if (!NT_SUCCESS(Status)) {
+        LOG("volume %lu: opening the device underneath exclusively returned %08lx\n", vd->number, Status);
+        return Status == STATUS_SHARING_VIOLATION ? STATUS_DEVICE_BUSY : Status;
+    }
+    Status = ObReferenceObjectByHandle(h, 0, E4_FILE_TYPE, KernelMode, (void**)&lfo, NULL);
+    if (NT_SUCCESS(Status)) {
+        if (lfo->DeviceObject != vd->lower_base)
+            Status = STATUS_MEDIA_CHANGED;
+        ObDereferenceObject(lfo);
+    }
+    if (!NT_SUCCESS(Status)) {
+        ZwClose(h);
+        return Status;
+    }
+    if (!(access & GENERIC_WRITE))
+        vd->readonly = true;
+    vd->lock_handle = h;
+    return STATUS_SUCCESS;
+}
+
+static void format_devname(ULONG number, WCHAR* buf, PUNICODE_STRING us) {
+    static const WCHAR prefix[] = L"\\Device\\WinExt4Volume";
+    ULONG len = sizeof(prefix) / sizeof(WCHAR) - 1, i = 0;
+    WCHAR digits[12];
+
+    RtlCopyMemory(buf, prefix, sizeof(prefix) - sizeof(WCHAR));
+    do {
+        digits[i++] = (WCHAR)(L'0' + number % 10);
+        number /= 10;
+    } while (number);
+    while (i > 0)
+        buf[len++] = digits[--i];
+    buf[len] = 0;
+    us->Buffer = buf;
+    us->Length = (USHORT)(len * sizeof(WCHAR));
+    us->MaximumLength = E4_MAX_DEVNAME * sizeof(WCHAR);
+}
+
+/* reads the start of the device for the probe */
+static NTSTATUS read_start(PDEVICE_OBJECT dev, PFILE_OBJECT fo, ULONG sector, uint8_t** out) {
+    e4_kdev kd;
+    ULONG len = sector > 4096 ? sector : 4096;
+    uint8_t* buf = e4_alloc(NonPagedPoolNx, len);
+    int err;
+
+    if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(&kd, sizeof(kd));
+    kd.target = dev;
+    kd.fo = fo;
+    kd.sector = sector;
+    kd.override_verify = TRUE;
+    err = e4_os_read(&kd, 0, buf, len);
+    if (err) {
+        e4_free(buf);
+        return STATUS_UNSUCCESSFUL;
+    }
+    *out = buf;
+    return STATUS_SUCCESS;
+}
+
+static void probe_device(PUNICODE_STRING path, bool is_disk) {
+    PFILE_OBJECT fo = NULL;
+    PDEVICE_OBJECT dev = NULL, devobj = NULL;
+    GET_LENGTH_INFORMATION gli;
+    DISK_GEOMETRY geom;
+    struct e4_probe probe;
+    e4_voldev* vd = NULL;
+    uint8_t* sb = NULL;
+    ULONG_PTR ret;
+    ULONG sector = 512, number;
+    UNICODE_STRING devname;
+    WCHAR devname_buf[E4_MAX_DEVNAME];
+    NTSTATUS Status;
+    bool inserted = false;
+    LIST_ENTRY* le;
+
+    if (g_e4.shutting_down)
+        return;
+    /* a direct device open: nothing gets mounted for it */
+    Status = IoGetDeviceObjectPointer(path, FILE_READ_ATTRIBUTES, &fo, &dev);
+    if (!NT_SUCCESS(Status))
+        return;
+    if (fo->DeviceObject->DriverObject == g_e4.drvobj || e4_is_lower_of_voldev(fo->DeviceObject))
+        goto out;
+
+    if (is_disk) {
+        /* only fixed disks without a partition table (removable media without one get a
+         * volume from Windows) */
+        DRIVE_LAYOUT_INFORMATION_EX* dl;
+        ULONG dllen = 4096;
+
+        if (fo->DeviceObject->Characteristics & FILE_REMOVABLE_MEDIA)
+            goto out;
+        dl = e4_alloc(PagedPool, dllen);
+        if (!dl)
+            goto out;
+        Status = e4_dev_ioctl(dev, fo, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, dl, dllen, &ret);
+        if (NT_SUCCESS(Status) && dl->PartitionStyle != PARTITION_STYLE_RAW) {
+            bool any = false;
+
+            /* an MBR without partitions is as good as none */
+            if (dl->PartitionStyle == PARTITION_STYLE_MBR)
+                for (ULONG i = 0; i < dl->PartitionCount; i++)
+                    if (dl->PartitionEntry[i].Mbr.PartitionType != PARTITION_ENTRY_UNUSED)
+                        any = true;
+            if (dl->PartitionStyle != PARTITION_STYLE_MBR || any) {
+                e4_free(dl);
+                goto out;
+            }
+        }
+        e4_free(dl);
+    }
+
+    Status = e4_dev_ioctl(dev, fo, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &geom, sizeof(geom), &ret);
+    if (NT_SUCCESS(Status) && ret >= sizeof(geom) && geom.BytesPerSector >= 512 && geom.BytesPerSector <= 65536 &&
+        !(geom.BytesPerSector & (geom.BytesPerSector - 1)))
+        sector = geom.BytesPerSector;
+    Status = e4_dev_ioctl(dev, fo, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli), &ret);
+    if (!NT_SUCCESS(Status) || ret < sizeof(gli) || gli.Length.QuadPart < 65536)
+        goto out;
+
+    if (!NT_SUCCESS(read_start(dev, fo, sector, &sb)))
+        goto out;
+    e4_probe_super(sb + 1024, (uint64_t)gli.Length.QuadPart, &probe);
+    e4_free(sb);
+    if (probe.verdict == E4_NOT_EXT4)
+        goto out;
+    if (probe.verdict == E4_REFUSE) {
+        WARN("%wZ: ext4 that can't be mounted: %s\n", path, probe.why);
+        goto out;
+    }
+
+    number = (ULONG)InterlockedIncrement(&g_e4.next_voldev);
+    format_devname(number, devname_buf, &devname);
+    Status = IoCreateDevice(g_e4.drvobj, sizeof(e4_voldev), &devname, FILE_DEVICE_DISK, 0, FALSE, &devobj);
+    if (!NT_SUCCESS(Status)) {
+        ERR("IoCreateDevice(%wZ) returned %08lx\n", &devname, Status);
+        goto out;
+    }
+    vd = devobj->DeviceExtension;
+    RtlZeroMemory(vd, sizeof(*vd));
+    vd->type = E4_NODE_VOLDEV;
+    vd->devobj = devobj;
+    vd->number = number;
+    format_devname(number, vd->devname_buf, &vd->devname);
+    ExInitializeRundownProtection(&vd->rundown);
+    InitializeListHead(&vd->list);
+    vd->lower_path.Buffer = e4_alloc(PagedPool, path->Length);
+    if (!vd->lower_path.Buffer)
+        goto fail;
+    RtlCopyMemory(vd->lower_path.Buffer, path->Buffer, path->Length);
+    vd->lower_path.Length = vd->lower_path.MaximumLength = path->Length;
+    vd->lower_fo = fo;
+    fo = NULL;
+    vd->lower_dev = dev;
+    vd->lower_base = vd->lower_fo->DeviceObject;
+    vd->length = (uint64_t)gli.Length.QuadPart;
+    vd->sector_size = sector;
+    vd->removable = (vd->lower_base->Characteristics & FILE_REMOVABLE_MEDIA) != 0;
+    vd->readonly = e4_dev_ioctl(dev, vd->lower_fo, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0, NULL) == STATUS_MEDIA_WRITE_PROTECTED;
+    RtlCopyMemory(vd->uuid, probe.uuid, 16);
+    RtlCopyMemory(vd->unique_id, "WINEXT4:", 8);
+    RtlCopyMemory(vd->unique_id + 8, probe.uuid, 16);
+    vd->unique_id_len = 24;
+    vd->work = (PIO_WORKITEM)alloc_work();
+    if (!vd->work)
+        goto fail;
+
+    /* on the list before the exclusive open: that open mounts, and the file system must
+     * see this device as taken */
+    e4_lock_global_excl();
+    Status = STATUS_SUCCESS;
+    for (le = g_e4.voldevs.Flink; le != &g_e4.voldevs; le = le->Flink) {
+        e4_voldev* v = CONTAINING_RECORD(le, e4_voldev, list);
+        if (v->lower_base == vd->lower_base)
+            Status = STATUS_DEVICE_BUSY;
+        else if (RtlCompareMemory(v->uuid, vd->uuid, 16) == 16)
+            Status = STATUS_OBJECT_NAME_COLLISION;
+    }
+    if (NT_SUCCESS(Status)) {
+        InsertTailList(&g_e4.voldevs, &vd->list);
+        inserted = true;
+    }
+    e4_unlock_global();
+    if (!NT_SUCCESS(Status)) {
+        if (Status == STATUS_OBJECT_NAME_COLLISION)
+            WARN("%wZ: another ext4 volume with the same UUID is already open\n", path);
+        goto fail;
+    }
+
+    Status = lock_lower(vd);
+    if (!NT_SUCCESS(Status))
+        goto fail;
+
+    devobj->Flags |= DO_DIRECT_IO;
+    devobj->AlignmentRequirement = vd->lower_dev->AlignmentRequirement;
+    devobj->StackSize = (CCHAR)(vd->lower_dev->StackSize + 1);
+    devobj->SectorSize = (USHORT)sector;
+    if (vd->readonly)
+        devobj->Characteristics |= FILE_READ_ONLY_DEVICE;
+    if (vd->removable)
+        devobj->Characteristics |= FILE_REMOVABLE_MEDIA;
+    e4_set_device_dacl(devobj, true);
+    devobj->Flags &= ~DO_DEVICE_INITIALIZING;
+    InterlockedIncrement(&g_e4.volume_devices);
+
+    Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, vd->lower_fo, g_e4.drvobj, target_callback, vd,
+                                            &vd->pnp_notify);
+    if (!NT_SUCCESS(Status)) {
+        ERR("volume %lu: IoRegisterPlugPlayNotification returned %08lx\n", number, Status);
+        vd->pnp_notify = NULL;
+    } else {
+        for (int tries = 0;; tries++) {
+            Status = mountmgr_arrival(vd);
+            if (NT_SUCCESS(Status) || Status != STATUS_INSUFFICIENT_RESOURCES || tries == 9)
+                break;
+            e4_sleep_ms(50);
+        }
+        if (!NT_SUCCESS(Status))
+            ERR("volume %lu: IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION returned %08lx\n", number, Status);
+    }
+    if (!NT_SUCCESS(Status)) {
+        teardown(vd, true, false, false);
+        goto out;
+    }
+
+    LOG("volume %lu: ext4 \"%s\" on %wZ (%llu bytes, %lu-byte sectors%s)\n", number, probe.label, &vd->lower_path,
+        (unsigned long long)vd->length, sector, vd->readonly ? ", read-only" : "");
+    mountmgr_letter(vd);
+    goto out;
+
+fail:
+    if (inserted) {
+        e4_lock_global_excl();
+        RemoveEntryList(&vd->list);
+        e4_unlock_global();
+    }
+    free_resources(vd);
+    IoDeleteDevice(devobj);
+
+out:
+    if (fo)
+        ObDereferenceObject(fo);
+}
+
+/* ------------------------------------------------------------------------
+ * Device interface notifications
+ * ------------------------------------------------------------------------ */
+
+static NTSTATUS __stdcall iface_callback(PVOID NotificationStructure, PVOID Context) {
+    DEVICE_INTERFACE_CHANGE_NOTIFICATION* n = NotificationStructure;
+    e4_work* w;
+
+    if (!IsEqualGUID(&n->Event, &GUID_DEVICE_INTERFACE_ARRIVAL) || g_e4.shutting_down)
+        return STATUS_SUCCESS;
+    w = alloc_work();
+    if (!w)
+        return STATUS_SUCCESS;
+    w->path.Buffer = e4_alloc(PagedPool, n->SymbolicLinkName->Length);
+    if (!w->path.Buffer) {
+        free_work(w);
+        return STATUS_SUCCESS;
+    }
+    RtlCopyMemory(w->path.Buffer, n->SymbolicLinkName->Buffer, n->SymbolicLinkName->Length);
+    w->path.Length = w->path.MaximumLength = n->SymbolicLinkName->Length;
+    w->is_disk = Context == (PVOID)2;
+    IoQueueWorkItem(w->item, work_routine, DelayedWorkQueue, w);
+    return STATUS_SUCCESS;
+}
+
+void e4_provider_start(void) {
+    NTSTATUS Status;
+
+    Status = IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange, PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+                                            (PVOID)&E4_GUID_DEVINTERFACE_HIDDEN_VOLUME, g_e4.drvobj, iface_callback, (PVOID)1,
+                                            &g_e4.notify_hidden);
+    if (!NT_SUCCESS(Status))
+        ERR("hidden volume notifications: %08lx\n", Status);
+    Status = IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange, PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+                                            (PVOID)&E4_GUID_DEVINTERFACE_DISK, g_e4.drvobj, iface_callback, (PVOID)2,
+                                            &g_e4.notify_disk);
+    if (!NT_SUCCESS(Status))
+        ERR("disk notifications: %08lx\n", Status);
+}
+
+void e4_provider_stop(void) {
+    if (g_e4.notify_hidden)
+        IoUnregisterPlugPlayNotificationEx(g_e4.notify_hidden);
+    if (g_e4.notify_disk)
+        IoUnregisterPlugPlayNotificationEx(g_e4.notify_disk);
+    g_e4.notify_hidden = g_e4.notify_disk = NULL;
+}
+
+/* ------------------------------------------------------------------------
+ * I/O on the volume devices
+ * ------------------------------------------------------------------------ */
+
+static NTSTATUS fwd_complete(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
+    e4_voldev* vd = ctx;
+
+    UNREFERENCED_PARAMETER(dev);
+    if (irp->PendingReturned)
+        IoMarkIrpPending(irp);
+    ExReleaseRundownProtection(&vd->rundown);
+    return STATUS_CONTINUE_COMPLETION;
+}
+
+/* passes the IRP to the device underneath */
+static NTSTATUS forward(e4_voldev* vd, PIRP Irp) {
+    if (!ExAcquireRundownProtection(&vd->rundown))
+        return e4_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoGetNextIrpStackLocation(Irp)->FileObject = vd->lower_fo;
+    IoSetCompletionRoutine(Irp, fwd_complete, vd, TRUE, TRUE, TRUE);
+    return IoCallDriver(vd->lower_dev, Irp);
+}
+
+static NTSTATUS rw(e4_voldev* vd, PIRP Irp, bool write) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    uint64_t off = (uint64_t)(write ? sl->Parameters.Write.ByteOffset.QuadPart : sl->Parameters.Read.ByteOffset.QuadPart);
+    ULONG len = write ? sl->Parameters.Write.Length : sl->Parameters.Read.Length;
+
+    if (write && vd->readonly)
+        return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
+    if ((LONGLONG)off < 0 || off > vd->length || len > vd->length - off || ((off | len) & (vd->sector_size - 1)))
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if (len == 0)
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    return forward(vd, Irp);
+}
+
+static NTSTATUS out_check(PIO_STACK_LOCATION sl, ULONG need) {
+    return sl->Parameters.DeviceIoControl.OutputBufferLength < need ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+}
+
+static NTSTATUS vd_ioctl(e4_voldev* vd, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    ULONG code = sl->Parameters.DeviceIoControl.IoControlCode;
+    ULONG outlen = sl->Parameters.DeviceIoControl.OutputBufferLength;
+    void* buf = Irp->AssociatedIrp.SystemBuffer;
+    NTSTATUS Status;
+
+    switch (code) {
+    case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME: {
+        MOUNTDEV_NAME* name = buf;
+        ULONG need = FIELD_OFFSET(MOUNTDEV_NAME, Name) + vd->devname.Length;
+
+        if (outlen < sizeof(MOUNTDEV_NAME))
+            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+        name->NameLength = vd->devname.Length;
+        if (outlen < need)
+            return e4_complete(Irp, STATUS_BUFFER_OVERFLOW, sizeof(MOUNTDEV_NAME));
+        RtlCopyMemory(name->Name, vd->devname.Buffer, vd->devname.Length);
+        return e4_complete(Irp, STATUS_SUCCESS, need);
+    }
+    case IOCTL_MOUNTDEV_QUERY_UNIQUE_ID: {
+        MOUNTDEV_UNIQUE_ID* id = buf;
+        ULONG need = FIELD_OFFSET(MOUNTDEV_UNIQUE_ID, UniqueId) + vd->unique_id_len;
+
+        if (outlen < sizeof(MOUNTDEV_UNIQUE_ID))
+            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+        id->UniqueIdLength = (USHORT)vd->unique_id_len;
+        if (outlen < need)
+            return e4_complete(Irp, STATUS_BUFFER_OVERFLOW, sizeof(MOUNTDEV_UNIQUE_ID));
+        RtlCopyMemory(id->UniqueId, vd->unique_id, vd->unique_id_len);
+        return e4_complete(Irp, STATUS_SUCCESS, need);
+    }
+    case IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME:
+    case IOCTL_MOUNTDEV_QUERY_STABLE_GUID:
+        return e4_complete(Irp, STATUS_NOT_FOUND, 0);
+    case IOCTL_MOUNTDEV_LINK_CREATED:
+    case IOCTL_MOUNTDEV_LINK_DELETED:
+    case CTL_CODE(MOUNTDEVCONTROLTYPE, 4, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS):
+    case CTL_CODE(MOUNTDEVCONTROLTYPE, 5, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS):
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    }
+
+    if (vd->state == VD_DEAD)
+        return e4_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+
+    switch (code) {
+    case IOCTL_DISK_GET_LENGTH_INFO:
+        if (!NT_SUCCESS(Status = out_check(sl, sizeof(GET_LENGTH_INFORMATION))))
+            return e4_complete(Irp, Status, 0);
+        ((GET_LENGTH_INFORMATION*)buf)->Length.QuadPart = (LONGLONG)vd->length;
+        return e4_complete(Irp, STATUS_SUCCESS, sizeof(GET_LENGTH_INFORMATION));
+    case IOCTL_DISK_GET_PARTITION_INFO: {
+        PARTITION_INFORMATION* p = buf;
+
+        if (!NT_SUCCESS(Status = out_check(sl, sizeof(*p))))
+            return e4_complete(Irp, Status, 0);
+        RtlZeroMemory(p, sizeof(*p));
+        p->PartitionLength.QuadPart = (LONGLONG)vd->length;
+        p->PartitionType = PARTITION_IFS;
+        p->RecognizedPartition = TRUE;
+        return e4_complete(Irp, STATUS_SUCCESS, sizeof(*p));
+    }
+    case IOCTL_DISK_GET_PARTITION_INFO_EX: {
+        PARTITION_INFORMATION_EX* p = buf;
+
+        if (!NT_SUCCESS(Status = out_check(sl, sizeof(*p))))
+            return e4_complete(Irp, Status, 0);
+        RtlZeroMemory(p, sizeof(*p));
+        p->PartitionStyle = PARTITION_STYLE_MBR;
+        p->PartitionLength.QuadPart = (LONGLONG)vd->length;
+        p->Mbr.PartitionType = PARTITION_IFS;
+        p->Mbr.RecognizedPartition = TRUE;
+        return e4_complete(Irp, STATUS_SUCCESS, sizeof(*p));
+    }
+    case IOCTL_DISK_SET_PARTITION_INFO:
+    case IOCTL_DISK_SET_PARTITION_INFO_EX:
+        return e4_complete(Irp, vd->readonly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS, 0);
+    case IOCTL_DISK_IS_WRITABLE:
+        return e4_complete(Irp, vd->readonly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS, 0);
+    case IOCTL_DISK_CHECK_VERIFY:
+    case IOCTL_STORAGE_CHECK_VERIFY:
+    case IOCTL_STORAGE_CHECK_VERIFY2:
+        if (outlen >= sizeof(ULONG)) {
+            *(ULONG*)buf = 0;
+            return e4_complete(Irp, STATUS_SUCCESS, sizeof(ULONG));
+        }
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    case IOCTL_DISK_MEDIA_REMOVAL:
+    case IOCTL_STORAGE_MEDIA_REMOVAL:
+    case IOCTL_DISK_UPDATE_PROPERTIES:
+    case IOCTL_VOLUME_ONLINE:
+    case IOCTL_VOLUME_OFFLINE:
+    case IOCTL_VOLUME_POST_ONLINE:
+    case IOCTL_VOLUME_IS_IO_CAPABLE:
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    case IOCTL_VOLUME_IS_OFFLINE:
+        return e4_complete(Irp, STATUS_UNSUCCESSFUL, 0);
+    case IOCTL_VOLUME_GET_GPT_ATTRIBUTES:
+        if (!NT_SUCCESS(Status = out_check(sl, sizeof(VOLUME_GET_GPT_ATTRIBUTES_INFORMATION))))
+            return e4_complete(Irp, Status, 0);
+        ((VOLUME_GET_GPT_ATTRIBUTES_INFORMATION*)buf)->GptAttributes = 0;
+        return e4_complete(Irp, STATUS_SUCCESS, sizeof(VOLUME_GET_GPT_ATTRIBUTES_INFORMATION));
+    case IOCTL_VOLUME_IS_DYNAMIC:
+        if (!NT_SUCCESS(Status = out_check(sl, sizeof(BOOLEAN))))
+            return e4_complete(Irp, Status, 0);
+        *(BOOLEAN*)buf = FALSE;
+        return e4_complete(Irp, STATUS_SUCCESS, sizeof(BOOLEAN));
+    case IOCTL_STORAGE_GET_HOTPLUG_INFO: {
+        STORAGE_HOTPLUG_INFO* h = buf;
+
+        if (!NT_SUCCESS(Status = out_check(sl, sizeof(*h))))
+            return e4_complete(Irp, Status, 0);
+        RtlZeroMemory(h, sizeof(*h));
+        h->Size = sizeof(*h);
+        h->MediaRemovable = vd->removable;
+        h->DeviceHotplug = TRUE;
+        return e4_complete(Irp, STATUS_SUCCESS, sizeof(*h));
+    }
+    case IOCTL_DISK_GET_DRIVE_LAYOUT:
+    case IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
+    case IOCTL_DISK_SET_DRIVE_LAYOUT:
+    case IOCTL_DISK_SET_DRIVE_LAYOUT_EX:
+    case IOCTL_DISK_CREATE_DISK:
+    case IOCTL_DISK_DELETE_DRIVE_LAYOUT:
+        /* a volume, not a disk with partitions */
+        return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+    }
+    /* the rest (geometry, storage properties, extents, device number, ...) is the
+     * device underneath's business */
+    return forward(vd, Irp);
+}
+
+/* IRP_MN_QUERY_DEVICE_RELATIONS / TargetDeviceRelation: we aren't a PnP device, so we
+ * name the PDO underneath; handle notifications (Explorer) and the file system's volume
+ * events go there (see WinLUKS' io.c) */
+static NTSTATUS query_target_relation(e4_voldev* vd, PIRP Irp) {
+    PDEVICE_OBJECT top;
+    PIRP Irp2;
+    PIO_STACK_LOCATION sp;
+    KEVENT event;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status;
+
+    if (vd->state == VD_DEAD || vd->no_target_relation || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !ExAcquireRundownProtection(&vd->rundown)) {
+        Status = Irp->IoStatus.Status;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return Status;
+    }
+    top = IoGetAttachedDeviceReference(vd->lower_base);
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    Irp2 = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, top, NULL, 0, NULL, &event, &iosb);
+    if (Irp2) {
+        Irp2->IoStatus.Status = STATUS_NOT_SUPPORTED;
+        Irp2->IoStatus.Information = 0;
+        sp = IoGetNextIrpStackLocation(Irp2);
+        sp->MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS;
+        sp->Parameters.QueryDeviceRelations.Type = TargetDeviceRelation;
+        sp->FileObject = vd->lower_fo;
+        Status = IoCallDriver(top, Irp2);
+        if (Status == STATUS_PENDING) {
+            KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+            Status = iosb.Status;
+        }
+    } else
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+    ObDereferenceObject(top);
+    ExReleaseRundownProtection(&vd->rundown);
+
+    if (NT_SUCCESS(Status) && iosb.Information)
+        return e4_complete(Irp, STATUS_SUCCESS, iosb.Information);
+    Status = Irp->IoStatus.Status;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
+}
+
+NTSTATUS e4_voldev_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    e4_voldev* vd = DeviceObject->DeviceExtension;
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+
+    switch (sl->MajorFunction) {
+    case IRP_MJ_CREATE:
+        /* Direct opens only: a name (or an open relative to a direct handle) belongs to a
+         * mounted file system; one that reaches us bypassed it. Allowed in every state:
+         * during teardown the mount manager must still open us to find our points (and
+         * nothing mounts any more: the VPB is locked; reads and writes fail). */
+        if (sl->FileObject && (sl->FileObject->FileName.Length || sl->FileObject->RelatedFileObject))
+            return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
+        return e4_complete(Irp, STATUS_SUCCESS, FILE_OPENED);
+    case IRP_MJ_CLEANUP:
+    case IRP_MJ_CLOSE:
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    case IRP_MJ_READ:
+    case IRP_MJ_WRITE:
+        if (vd->state == VD_DEAD)
+            return e4_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+        return rw(vd, Irp, sl->MajorFunction == IRP_MJ_WRITE);
+    case IRP_MJ_FLUSH_BUFFERS:
+        if (vd->state == VD_DEAD)
+            return e4_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+        return forward(vd, Irp);
+    case IRP_MJ_DEVICE_CONTROL:
+    case IRP_MJ_INTERNAL_DEVICE_CONTROL:
+        return vd_ioctl(vd, Irp);
+    case IRP_MJ_PNP:
+        if (sl->MinorFunction == IRP_MN_QUERY_DEVICE_RELATIONS &&
+            sl->Parameters.QueryDeviceRelations.Type == TargetDeviceRelation)
+            return query_target_relation(vd, Irp);
+        {
+            NTSTATUS Status = Irp->IoStatus.Status;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Status;
+        }
+    case IRP_MJ_POWER:
+        PoStartNextPowerIrp(Irp);
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    case IRP_MJ_SHUTDOWN:
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    }
+    return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+}
