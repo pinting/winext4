@@ -1,5 +1,9 @@
 WinExt4 - an ext4 file system driver for Windows
-Copyright (C) 2026 Dénes Tornyi and the authors listed below
+Copyright (C) 2026 Dénes Tornyi
+Copyright (C) 2020-2026 Bo Branten
+Copyright (C) 2001-2018 Matt Wu
+Copyright (C) 2015 KaHo Ng
+and the other authors listed below
 
 WinExt4 is free software; you can redistribute it and/or modify it under the terms of the
 GNU General Public License version 2 as published by the Free Software Foundation
