@@ -92,9 +92,26 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     }
     if (!fcb->is_dir && !fcb->is_volume) {
         LARGE_INTEGER zero = { 0 };
+        /* quick removal: the data goes now, while the cache map still exists */
+        if (writable && vcb->quick_removal && !fcb->deleted && (fo->Flags & FO_FILE_MODIFIED) &&
+            fcb->sop.DataSectionObject) {
+            IO_STATUS_BLOCK iosb;
+            CcFlushCache(&fcb->sop, NULL, 0, &iosb);
+            if (!NT_SUCCESS(iosb.Status))
+                WARN("writing inode %u at close failed: %08lx\n", fcb->ino, iosb.Status);
+        }
         CcUninitializeCacheMap(fo, fcb->deleted ? &zero : NULL, NULL);
     }
     ExReleaseResourceLite(&fcb->main);
+
+    /* ... and the metadata with it */
+    if (writable && vcb->quick_removal && vcb->fs && e4_commit_pending(vcb->fs)) {
+        int err = e4_commit(vcb->fs);
+        if (!err)
+            err = e4_os_flush(&vcb->kdev);
+        if (err)
+            WARN("commit at close failed: %s\n", e4_strerror(err));
+    }
 
     fo->Flags |= FO_CLEANUP_COMPLETE;
     InterlockedDecrement(&vcb->open_handles);

@@ -634,6 +634,8 @@ static bool orphan_file_used(struct e4_fs *fs) {
  * needed); open-unlinked inodes stay on the orphan list for the next mount */
 static int write_clean(struct e4_fs *fs) {
     int err = e4_commit(fs);
+    if (!err)
+        err = e4_checkpoint(fs);
     if (!err && !fs->write_error) {
         e4_os_lock_excl(fs->sb_lock);
         e4_super_update(fs);

@@ -103,6 +103,16 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
             }
             e4_getattr(in, &a);
             e4_iput(in);
+            if ((a.mode & E4_S_IFMT) == E4_S_IFREG) {
+                uint64_t open_size;
+                if (e4_fcb_open_size(c->vcb, ino, &open_size) && open_size != a.size) {
+                    uint64_t bs = c->vcb->block_size;
+                    uint64_t alloc = (open_size + bs - 1) & ~(bs - 1);
+                    a.size = open_size;
+                    if (alloc > a.alloc_bytes)
+                        a.alloc_bytes = alloc;
+                }
+            }
         }
         attrs = ino == E4_ROOT_INO ? FILE_ATTRIBUTE_DIRECTORY
                                    : e4_file_attributes(&a, &us, (c->vcb->flags & VCB_READONLY) != 0);

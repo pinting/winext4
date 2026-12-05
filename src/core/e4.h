@@ -112,6 +112,16 @@ bool e4_readonly(struct e4_fs *fs);
 int e4_commit(struct e4_fs *fs);
 /* whether the commit interval passed with changes pending */
 bool e4_commit_due(struct e4_fs *fs);
+/* whether changes wait for a commit */
+bool e4_commit_pending(struct e4_fs *fs);
+/* empties the journal (the last transaction's home writes made durable) and releases the
+ * clusters its transaction freed */
+int e4_checkpoint(struct e4_fs *fs);
+bool e4_checkpoint_due(struct e4_fs *fs);
+/* freed clusters wait until their transaction can't be replayed; short of space, commit
+ * and checkpoint (e4_release_frees) and try again */
+bool e4_frees_pending(struct e4_fs *fs);
+int e4_release_frees(struct e4_fs *fs);
 /* periodic work, about once a second: commits when due, MMP updates */
 int e4_tick(struct e4_fs *fs);
 /* space promised to cached data that isn't allocated yet (delayed allocation), in clusters */

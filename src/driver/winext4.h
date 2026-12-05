@@ -169,6 +169,8 @@ typedef struct e4_vcb {
     ERESOURCE ns;                       /* the namespace: shared by changes, exclusive by renames */
     LIST_ENTRY fcbs;
     LIST_ENTRY ccbs;                    /* every open file object's CCB (resource) */
+    bool quick_removal;                 /* a hotplug disk without a write cache policy: the
+                                         * last handle of a changed file writes everything */
     volatile LONG open_files;           /* file objects referencing the volume */
     volatile LONG open_handles;
     volatile LONG freed;
@@ -259,6 +261,7 @@ void e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
 uint64_t e4_fcb_alloc_size(e4_fcb* fcb);
 NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir);
 e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino);
+bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size);
 /* the unique case-insensitive match of a name (found: its spelling, 256 units) */
 int e4_ci_lookup(struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, unsigned* type, WCHAR* found);
 

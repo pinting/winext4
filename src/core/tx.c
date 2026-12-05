@@ -8,17 +8,23 @@
  *
  * Handles hold the transaction lock shared while they change buffers; a commit takes it
  * exclusively only to close the transaction and copy its buffers (frozen copies), so the
- * next transaction can change them at once. The commit writes the copies to the log,
- * flushes, writes the commit block through the device cache, writes the copies home,
- * flushes and marks the journal empty again: the log never holds more than the
- * transaction being committed, so no revoke records are needed (a freed block can't be
- * reused before the transaction that freed it committed: e4_tx_pending_free). Without a
- * journal the copies go home directly. */
+ * next transaction can change them at once. The commit flushes (the previous
+ * transaction's home writes are durable: its log may be overwritten), writes the journal
+ * superblock (pointing at the log's start) and the copies to the log, flushes, writes the
+ * commit block through the device cache and writes the copies home without waiting. The
+ * log holds at most the last committed transaction, which is replayed after a crash
+ * (harmless: it's the newest state of those blocks). So that no revoke records are
+ * needed, a freed cluster isn't reused while the transaction that freed it may still be
+ * replayed: until the next commit replaces it in the log, or a checkpoint (flush, journal
+ * marked empty) when the volume is idle, clean or short of space (e4_tx_pending_free,
+ * three generations). Three device syncs per commit. Without a journal the copies go
+ * home and are flushed directly. */
 
 #include "e4_int.h"
 
 struct e4_txn {
     uint32_t tid;
+    uint8_t pidx;               /* its pending-free maps: fs->pend[pidx] */
     struct e4_buf *head;
     uint32_t nbufs;
     uint32_t *pend_groups;      /* groups with clusters freed by this transaction */
@@ -34,6 +40,9 @@ struct e4_jwriter {
     uint32_t tag_bytes;
     uint32_t seq;               /* the next transaction's id */
     uint8_t *sb;                /* the journal superblock's block */
+    bool live;                  /* the log holds the last transaction (home writes not flushed) */
+    uint32_t tstart, tend;      /* where it is in the log: [tstart, tend) */
+    struct e4_txn *held;        /* that transaction: its frees wait until it can't be replayed */
 };
 
 struct frozen {
@@ -42,10 +51,12 @@ struct frozen {
     struct e4_buf *buf;
 };
 
-static struct e4_txn *txn_new(uint32_t tid) {
+static struct e4_txn *txn_new(uint32_t tid, uint8_t pidx) {
     struct e4_txn *t = e4_os_zalloc(sizeof(*t));
-    if (t)
+    if (t) {
         t->tid = tid ? tid : 1;
+        t->pidx = pidx;
+    }
     return t;
 }
 
@@ -53,12 +64,13 @@ int e4_tx_init(struct e4_fs *fs) {
     fs->tx_lock = e4_os_lock_new();
     fs->commit_lock = e4_os_lock_new();
     fs->txlist_lock = e4_os_lock_new();
-    fs->running = txn_new(1);
+    fs->running = txn_new(1, 0);
     if (!fs->tx_lock || !fs->commit_lock || !fs->txlist_lock || !fs->running)
         return E4_ERR_NOMEM;
     fs->pend[0] = e4_os_zalloc(fs->groups * sizeof(uint8_t *));
     fs->pend[1] = e4_os_zalloc(fs->groups * sizeof(uint8_t *));
-    if (!fs->pend[0] || !fs->pend[1])
+    fs->pend[2] = e4_os_zalloc(fs->groups * sizeof(uint8_t *));
+    if (!fs->pend[0] || !fs->pend[1] || !fs->pend[2])
         return E4_ERR_NOMEM;
     if (!fs->commit_ms)
         fs->commit_ms = 5000;
@@ -70,7 +82,7 @@ int e4_tx_init(struct e4_fs *fs) {
 }
 
 static void release_pending(struct e4_fs *fs, struct e4_txn *t) {
-    uint8_t **p = fs->pend[t->tid & 1];
+    uint8_t **p = fs->pend[t->pidx];
     for (uint32_t i = 0; i < t->npend; i++) {
         uint32_t g = t->pend_groups[i];
         e4_os_free(p[g]);
@@ -96,7 +108,13 @@ void e4_tx_free(struct e4_fs *fs) {
         e4_os_free(fs->running);
         fs->running = NULL;
     }
-    for (int k = 0; k < 2; k++)
+    if (fs->jw && fs->jw->held) {
+        release_pending(fs, fs->jw->held);
+        e4_os_free(fs->jw->held->pend_groups);
+        e4_os_free(fs->jw->held);
+        fs->jw->held = NULL;
+    }
+    for (int k = 0; k < 3; k++)
         if (fs->pend[k]) {
             for (uint32_t g = 0; g < fs->groups; g++)
                 e4_os_free(fs->pend[k][g]);
@@ -180,7 +198,7 @@ int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t
     int err = 0;
     e4_os_lock_excl(fs->txlist_lock);
     struct e4_txn *t = fs->running;
-    uint8_t **p = fs->pend[t->tid & 1];
+    uint8_t **p = fs->pend[t->pidx];
     if (!p[group]) {
         if (t->npend == t->pend_cap) {
             uint32_t nc = t->pend_cap ? t->pend_cap * 2 : 16;
@@ -215,7 +233,7 @@ bool e4_tx_is_pending(struct e4_fs *fs, uint32_t group, uint32_t cluster) {
     if (!fs->pend[0])
         return false;
     e4_os_lock_shared(fs->txlist_lock);
-    for (int k = 0; k < 2 && !r; k++) {
+    for (int k = 0; k < 3 && !r; k++) {
         const uint8_t *m = fs->pend[k][group];
         if (m && (m[cluster >> 3] & (1u << (cluster & 7))))
             r = true;
@@ -236,19 +254,24 @@ static void jsb_csum(struct e4_jwriter *jw) {
     }
 }
 
-static int jsb_write(struct e4_fs *fs, uint32_t start, uint32_t seq) {
+static int jsb_write(struct e4_fs *fs, uint32_t start, uint32_t seq, unsigned flags) {
     struct e4_jwriter *jw = fs->jw;
     struct jbd2_super *s = (struct jbd2_super *)jw->sb;
     s->s_start = be32(start);
     s->s_sequence = be32(seq);
     jsb_csum(jw);
-    return e4_dev_write(fs, jw->map[0], 1, jw->sb, E4_IO_FUA);
+    return e4_dev_write(fs, jw->map[0], 1, jw->sb, flags);
 }
 
 void e4_jw_free(struct e4_fs *fs) {
     struct e4_jwriter *jw = fs->jw;
     if (!jw)
         return;
+    if (jw->held) {
+        /* the pending maps themselves go with the transactions (e4_tx_free) */
+        e4_os_free(jw->held->pend_groups);
+        e4_os_free(jw->held);
+    }
     e4_iput(jw->jinode);
     e4_os_free(jw->map);
     e4_os_free(jw->sb);
@@ -371,7 +394,7 @@ int e4_jw_init(struct e4_fs *fs, char *why, size_t why_len) {
     jw->seq = be32(s->s_sequence);
     if (want != incompat) {
         s->s_feature_incompat = be32(want);
-        err = jsb_write(fs, 0, jw->seq);
+        err = jsb_write(fs, 0, jw->seq, E4_IO_FUA);
         if (err)
             goto fail;
     }
@@ -398,7 +421,8 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
     uint8_t *desc = NULL, *data = NULL;
     int err = 0;
 
-    if (n + ndesc + 1 > jw->last - jw->first)
+    uint32_t need = n + ndesc + 1;
+    if (need > jw->last - jw->first)
         return e4_write_failed(fs, E4_ERR_NOSPC, "a transaction larger than the journal");
     desc = e4_os_alloc(bs);
     data = e4_os_alloc(bs);
@@ -406,7 +430,19 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
         err = E4_ERR_NOMEM;
         goto out;
     }
-    uint32_t pos = jw->first;
+    /* after the last transaction (still the one replayed until the superblock moves past
+     * it, so it must stay intact); at the start when it doesn't fit */
+    uint32_t pos = jw->live ? jw->tend : jw->first;
+    if (pos + need > jw->last)
+        pos = jw->first;
+    if (jw->live && pos < jw->tend && pos + need > jw->tstart) {
+        /* it would overwrite the last transaction (whose home writes are durable): the
+         * journal is marked empty first */
+        err = jsb_write(fs, 0, tid, E4_IO_FUA);
+        if (err)
+            goto out;
+    }
+    uint32_t tstart = pos;
     for (uint32_t i = 0; i < n;) {
         uint32_t cnt = e4_min(per, n - i);
         e4_memset(desc, 0, bs);
@@ -472,7 +508,7 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
     }
     /* the journal superblock points at the transaction; everything before the commit
      * block must be on the medium first */
-    err = jsb_write(fs, jw->first, tid);
+    err = jsb_write(fs, tstart, tid, 0);  /* made durable by the flush below */
     if (!err)
         err = e4_os_flush(fs->dev);
     if (err)
@@ -493,6 +529,10 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
         c->h_chksum[0] = be32(e4_crc32c(jw->csum_seed, desc, bs));
     }
     err = e4_dev_write(fs, jw->map[pos], 1, desc, E4_IO_FUA);
+    if (!err) {
+        jw->tstart = tstart;
+        jw->tend = pos + 1;
+    }
 out:
     e4_os_free(desc);
     e4_os_free(data);
@@ -529,7 +569,7 @@ static void sort_frozen(struct frozen *a, uint32_t n) {
 }
 
 /* writes the copies home, contiguous runs together */
-static int write_home(struct e4_fs *fs, struct frozen *fr, uint32_t n) {
+static int write_home(struct e4_fs *fs, struct frozen *fr, uint32_t n, bool flush) {
     uint32_t bs = fs->block_size, max_run = e4_max(1u, (256u << 10) >> fs->block_bits);
     uint8_t *run = e4_os_alloc((size_t)max_run * bs);
     int err = 0;
@@ -548,7 +588,7 @@ static int write_home(struct e4_fs *fs, struct frozen *fr, uint32_t n) {
         i += k;
     }
     e4_os_free(run);
-    if (!err)
+    if (!err && flush)
         err = e4_os_flush(fs->dev);
     return err;
 }
@@ -599,7 +639,7 @@ int e4_commit(struct e4_fs *fs) {
             return e4_write_failed(fs, err, "quota file update");
     }
     e4_os_lock_excl(fs->commit_lock);
-    next = txn_new(0);
+    next = txn_new(0, (uint8_t)((fs->running->pidx + 1) % 3));
     if (!next) {
         e4_os_unlock(fs->commit_lock);
         return E4_ERR_NOMEM;
@@ -664,21 +704,20 @@ int e4_commit(struct e4_fs *fs) {
     sort_frozen(fr, n);
     uint64_t t0 = e4_os_ticks_ms();
     if (fs->jw) {
-        err = write_log(fs, fr, n, t->tid);
+        /* the last transaction's home writes are durable before its log is overwritten */
+        if (fs->jw->live)
+            err = e4_os_flush(fs->dev);
+        if (!err)
+            err = write_log(fs, fr, n, t->tid);
         if (err)
             e4_write_failed(fs, err, "writing the journal");
-    }
-    if (!err) {
-        err = write_home(fs, fr, n);
-        if (err)
-            e4_write_failed(fs, err, "writing metadata");
-    }
-    if (!err && fs->jw) {
-        err = jsb_write(fs, 0, t->tid + 1);
-        if (err)
-            e4_write_failed(fs, err, "writing the journal superblock");
         else
             fs->jw->seq = t->tid + 1;
+    }
+    if (!err) {
+        err = write_home(fs, fr, n, !fs->jw);
+        if (err)
+            e4_write_failed(fs, err, "writing metadata");
     }
     fs->kbytes_written += ((uint64_t)n << fs->block_bits) >> 10;
     E4_DBG("commit %u: %u blocks in %llu ms", t->tid, n, (unsigned long long)(e4_os_ticks_ms() - t0));
@@ -689,19 +728,99 @@ int e4_commit(struct e4_fs *fs) {
         if (--b->commits == 0 && b->tx_tid == 0 && !err)
             __atomic_and_fetch(&b->flags, ~E4_BUF_DIRTY, __ATOMIC_RELEASE);
     }
-    /* the frees of this transaction are on disk now: those clusters may be reused */
-    release_pending(fs, t);
+    /* the frees of this transaction are on disk now. Without a journal its clusters may be
+     * reused; with one, those of the transaction it replaced in the log may */
+    struct e4_txn *done = t;
+    if (fs->jw && !err) {
+        done = fs->jw->held;
+        fs->jw->held = t;
+        fs->jw->live = true;
+    }
+    if (done)
+        release_pending(fs, done);
     e4_os_unlock(fs->txlist_lock);
     for (uint32_t i = 0; i < n; i++) {
         e4_os_free(fr[i].data);
         e4_brelse(fr[i].buf);
     }
     e4_os_free(fr);
-    e4_os_free(t->pend_groups);
-    e4_os_free(t);
+    if (done) {
+        e4_os_free(done->pend_groups);
+        e4_os_free(done);
+    }
     fs->last_commit_ms = e4_os_ticks_ms();
     e4_os_unlock(fs->commit_lock);
     return err;
+}
+
+/* Empties the log: the last transaction's home writes made durable, the journal marked
+ * empty, its frees released. For an idle volume, a clean one, and allocations short of
+ * space. */
+int e4_checkpoint(struct e4_fs *fs) {
+    struct e4_jwriter *jw = fs->jw;
+    struct e4_txn *t;
+    int err;
+
+    if (!jw || fs->readonly)
+        return 0;
+    e4_os_lock_excl(fs->commit_lock);
+    if (!jw->live || fs->write_error) {
+        e4_os_unlock(fs->commit_lock);
+        return fs->write_error ? E4_ERR_IO : 0;
+    }
+    err = e4_os_flush(fs->dev);
+    if (!err)
+        err = jsb_write(fs, 0, jw->seq, E4_IO_FUA);
+    if (err) {
+        e4_write_failed(fs, err, "emptying the journal");
+        e4_os_unlock(fs->commit_lock);
+        return err;
+    }
+    jw->live = false;
+    e4_os_lock_excl(fs->txlist_lock);
+    t = jw->held;
+    jw->held = NULL;
+    if (t)
+        release_pending(fs, t);
+    e4_os_unlock(fs->txlist_lock);
+    if (t) {
+        e4_os_free(t->pend_groups);
+        e4_os_free(t);
+    }
+    e4_os_unlock(fs->commit_lock);
+    return 0;
+}
+
+/* the log holds a transaction and the volume has been quiet for a commit interval */
+bool e4_checkpoint_due(struct e4_fs *fs) {
+    if (!fs->jw || !fs->jw->live || fs->readonly || fs->write_error)
+        return false;
+    return e4_os_ticks_ms() - fs->last_commit_ms >= fs->commit_ms;
+}
+
+/* clusters freed but not reusable yet (an allocation short of space retries after
+ * e4_release_frees) */
+bool e4_frees_pending(struct e4_fs *fs) {
+    bool r;
+    if (!fs->pend[0] || !fs->running)
+        return false;
+    e4_os_lock_shared(fs->txlist_lock);
+    r = fs->running->npend || (fs->jw && fs->jw->held && fs->jw->held->npend);
+    e4_os_unlock(fs->txlist_lock);
+    return r;
+}
+
+int e4_release_frees(struct e4_fs *fs) {
+    int err = e4_commit(fs);
+    if (!err)
+        err = e4_checkpoint(fs);
+    return err;
+}
+
+bool e4_commit_pending(struct e4_fs *fs) {
+    if (fs->readonly || fs->write_error || !fs->running)
+        return false;
+    return __atomic_load_n(&fs->running->nbufs, __ATOMIC_RELAXED) || fs->sb_dirty || e4_quota_has_pending(fs);
 }
 
 bool e4_commit_due(struct e4_fs *fs) {

@@ -68,6 +68,46 @@ static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
     return Status;
 }
 
+/* The file grows from old to (at least) upto: its cached page at old may hold bytes past
+ * the old end (an earlier, larger size; mapped writes past the end), which must read as
+ * zeros now. Pages wholly past the old end were never kept (or the cache purged them). */
+static void zero_cached_tail(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t old, uint64_t upto) {
+    LARGE_INTEGER s, e;
+    uint64_t page_end = (old + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+
+    if (!(old & (PAGE_SIZE - 1)) || !fcb->sop.SharedCacheMap || upto <= old)
+        return;
+    s.QuadPart = (LONGLONG)old;
+    e.QuadPart = (LONGLONG)min(upto, page_end);
+    __try {
+        CcZeroData(fo, &s, &e, TRUE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        WARN("zeroing past the end of inode %u failed: %08lx\n", fcb->ino, GetExceptionCode());
+    }
+}
+
+/* Before the size moves past eof (either way): the page holding eof goes to disk (paging
+ * writes stop at the size, so nothing past it) and leaves memory, so that it's read anew
+ * with the core's zeros past the end. Works with the data section alone (no cache map:
+ * the file was mapped, or its cache map went with its handles). from_page_on: everything
+ * from that page on goes (shrinking). False if a user's view keeps the page. */
+static bool drop_eof_page(e4_fcb* fcb, uint64_t eof, bool from_page_on) {
+    IO_STATUS_BLOCK iosb;
+    LARGE_INTEGER s;
+
+    if (!fcb->sop.DataSectionObject)
+        return true;
+    if (!(eof & (PAGE_SIZE - 1)) && !from_page_on)
+        return true;
+    s.QuadPart = (LONGLONG)(eof & ~(uint64_t)(PAGE_SIZE - 1));
+    if (eof & (PAGE_SIZE - 1)) {
+        CcFlushCache(&fcb->sop, &s, PAGE_SIZE, &iosb);
+        if (!NT_SUCCESS(iosb.Status))
+            return false;
+    }
+    return CcPurgeCacheSection(&fcb->sop, &s, from_page_on ? 0 : PAGE_SIZE, FALSE) != FALSE;
+}
+
 static void init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
     CC_FILE_SIZES sizes;
 
@@ -176,27 +216,39 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
         if (!NT_SUCCESS(Status))
             goto out;
         if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
+            uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
+            bool dropped = drop_eof_page(fcb, old, false);
             ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
             e4_fcb_set_size(fcb, fo, end);
             ExReleaseResourceLite(&fcb->paging);
             grew = true;
+            init_cache(fcb, fo);
+            if (!dropped)
+                zero_cached_tail(fcb, fo, old, (uint64_t)off.QuadPart);
         }
         init_cache(fcb, fo);
-        if (sl->MinorFunction & IRP_MN_MDL) {
-            CcPrepareMdlWrite(fo, &off, len, &Irp->MdlAddress, &Irp->IoStatus);
-            Status = Irp->IoStatus.Status;
-            info = Irp->IoStatus.Information;
-        } else {
-            buf = e4_user_buffer(Irp);
-            if (!buf) {
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-                goto out;
+        /* the cache manager raises (a bad buffer, a page it couldn't read): the locks
+         * held here must still go */
+        __try {
+            if (sl->MinorFunction & IRP_MN_MDL) {
+                CcPrepareMdlWrite(fo, &off, len, &Irp->MdlAddress, &Irp->IoStatus);
+                Status = Irp->IoStatus.Status;
+                info = Irp->IoStatus.Information;
+            } else {
+                buf = e4_user_buffer(Irp);
+                if (!buf)
+                    Status = STATUS_INSUFFICIENT_RESOURCES;
+                else if (!CcCopyWrite(fo, &off, len, TRUE, buf))
+                    Status = STATUS_UNSUCCESSFUL;
+                else
+                    info = len;
             }
-            if (!CcCopyWrite(fo, &off, len, TRUE, buf))
-                Status = STATUS_UNSUCCESSFUL;
-            else
-                info = len;
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            Status = GetExceptionCode();
+            info = 0;
         }
+        if (!NT_SUCCESS(Status))
+            goto out;
         /* write-through: the data went to disk with the copy, the metadata goes now */
         if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH)) {
             int err = e4_commit(vcb->fs);
@@ -213,6 +265,9 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INVALID_PARAMETER;
             goto out;
         }
+        if ((uint64_t)off.QuadPart > (uint64_t)fcb->header.FileSize.QuadPart &&
+            !drop_eof_page(fcb, (uint64_t)fcb->header.FileSize.QuadPart, false))
+            zero_cached_tail(fcb, fo, (uint64_t)fcb->header.FileSize.QuadPart, (uint64_t)off.QuadPart);
         /* cached copies of the range go to disk first, then away */
         if (fcb->sop.DataSectionObject) {
             CcFlushCache(&fcb->sop, &off, len, &iosb);
@@ -273,6 +328,7 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
     LARGE_INTEGER ls;
     NTSTATUS Status = STATUS_SUCCESS;
+    bool dropped = true;
     int err;
 
     if (size > max_size(fcb->vcb))
@@ -280,6 +336,9 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     ls.QuadPart = (LONGLONG)size;
     if (size < old && !MmCanFileBeTruncated(&fcb->sop, &ls))
         return STATUS_USER_MAPPED_FILE;
+    /* growing: the old end's page leaves memory first (its bytes past the end) */
+    if (size > old)
+        dropped = drop_eof_page(fcb, old, false);
     ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
     /* the cache lets go of the pages past a smaller size first */
     if (size < old)
@@ -294,6 +353,12 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     } else if (size >= old)
         e4_fcb_set_size(fcb, fo, size);
     ExReleaseResourceLite(&fcb->paging);
+    if (NT_SUCCESS(Status) && size > old && !dropped)
+        zero_cached_tail(fcb, fo, old, size);
+    /* shrinking: nothing past the new end stays in memory (the cache map's purge doesn't
+     * reach a data section without one), and its page is read anew with zeros past it */
+    if (NT_SUCCESS(Status) && size < old)
+        drop_eof_page(fcb, size, true);
     e4_fcb_refresh(fcb);
     return Status;
 }

@@ -389,6 +389,11 @@ static NTSTATUS __stdcall target_callback(PVOID NotificationStructure, PVOID Con
         InterlockedExchange(&vd->state, VD_DEAD);
         if (!queue_vd_work(vd, true, false, NULL))
             ERR("volume %lu: couldn't queue teardown\n", vd->number);
+    } else {
+        const GUID* g = &n->Event;
+        LOG("volume %lu: notification {%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\n", vd->number, g->Data1,
+            g->Data2, g->Data3, g->Data4[0], g->Data4[1], g->Data4[2], g->Data4[3], g->Data4[4], g->Data4[5],
+            g->Data4[6], g->Data4[7]);
     }
     return STATUS_SUCCESS;
 }

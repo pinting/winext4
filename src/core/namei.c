@@ -482,6 +482,8 @@ int e4_tick(struct e4_fs *fs) {
         err = e4_mmp_tick(fs);
     if (!err && e4_commit_due(fs))
         err = e4_commit(fs);
+    else if (!err && e4_checkpoint_due(fs))
+        err = e4_checkpoint(fs);
     return err;
 }
 

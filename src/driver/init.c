@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Driver entry and unload, the control device, pool accounting. */
+ * Driver entry and unload, the control device, pool accounting.
+ * Synchronous IOCTL and device DACL helpers (e4_dev_ioctl, e4_set_device_dacl)
+ * adapted from WinLUKS' driver/volume.c (same author, LGPL-2.1-or-later). */
 
 #include "winext4.h"
 #include "e4_crc.h"

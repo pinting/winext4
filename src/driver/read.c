@@ -79,6 +79,16 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         return STATUS_INSUFFICIENT_RESOURCES;
 
     n = (ULONG)min((uint64_t)len, size - off);
+    /* a non-cached reader sees what cached writers wrote: that goes to disk first */
+    if (!paging && fcb->sop.DataSectionObject) {
+        IO_STATUS_BLOCK iosb;
+        LARGE_INTEGER lo;
+
+        lo.QuadPart = (LONGLONG)off;
+        CcFlushCache(&fcb->sop, &lo, n, &iosb);
+        if (!NT_SUCCESS(iosb.Status))
+            return iosb.Status;
+    }
     e4_ilock_shared(fcb->inode);
     err = e4_read(fcb->inode, off, buf, n, &done);
     e4_iunlock(fcb->inode);
@@ -86,8 +96,9 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         return e4_status(err);
     if (done < len)
         RtlZeroMemory(buf + done, len - done);
-    /* the memory manager wants whole pages; a non-cached reader the bytes up to the end */
-    *info = paging ? len : done;
+    /* the memory manager wants whole pages; a non-cached reader the bytes up to the end
+     * (past the size on disk, up to the one Windows sees, is cached data's room: zeros) */
+    *info = paging ? len : n;
     return STATUS_SUCCESS;
 }
 
@@ -149,23 +160,27 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
             CcInitializeCacheMap(fo, &sizes, FALSE, &g_e4.cc_callbacks, fcb);
             CcSetReadAheadGranularity(fo, 64 * 1024);
         }
-        if (sl->MinorFunction & IRP_MN_MDL) {
-            CcMdlRead(fo, &off, len, &Irp->MdlAddress, &Irp->IoStatus);
-            Status = Irp->IoStatus.Status;
-            info = Irp->IoStatus.Information;
-        } else {
-            void* buf = e4_user_buffer(Irp);
-
-            if (!buf) {
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-                goto out;
-            }
-            /* always waiting: an asynchronous request blocks its caller a little */
-            if (!CcCopyRead(fo, &off, len, TRUE, buf, &Irp->IoStatus))
-                Status = STATUS_UNSUCCESSFUL;
-            else
+        /* the cache manager raises (a bad buffer, an in-page error): the lock must go */
+        __try {
+            if (sl->MinorFunction & IRP_MN_MDL) {
+                CcMdlRead(fo, &off, len, &Irp->MdlAddress, &Irp->IoStatus);
                 Status = Irp->IoStatus.Status;
-            info = Irp->IoStatus.Information;
+                info = Irp->IoStatus.Information;
+            } else {
+                void* buf = e4_user_buffer(Irp);
+
+                if (!buf)
+                    Status = STATUS_INSUFFICIENT_RESOURCES;
+                /* always waiting: an asynchronous request blocks its caller a little */
+                else if (!CcCopyRead(fo, &off, len, TRUE, buf, &Irp->IoStatus))
+                    Status = STATUS_UNSUCCESSFUL;
+                else
+                    Status = Irp->IoStatus.Status;
+                info = Irp->IoStatus.Information;
+            }
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            Status = GetExceptionCode();
+            info = 0;
         }
     } else
         Status = read_direct(vcb, fcb, Irp, (uint64_t)off.QuadPart, len, paging, &info);

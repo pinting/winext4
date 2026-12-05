@@ -49,8 +49,9 @@ Code from other projects
 * lwext4 (https://github.com/gkostka/lwext4): Grzegorz Kostka, Copyright (c) 2013-2015,
   BSD-3-Clause; extended attribute handling in Ext4Fsd derives from it.
 * WinLUKS (https://github.com/pinting/winluks): Dénes Tornyi, LGPL-2.1-or-later, used here
-  under the GPL as the LGPL allows: the design of the non-PnP volume devices and their
-  mount manager and PnP removal handling.
+  under the GPL as the LGPL allows: the design and code of the non-PnP volume devices,
+  mount manager and PnP removal handling, synchronous IOCTL/DACL helpers, and DDK compat
+  workarounds (driver/provider.c, driver/init.c, driver/compat.h).
 
 
 References (no code copied)

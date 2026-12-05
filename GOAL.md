@@ -186,8 +186,8 @@ on the volume device, so the core controls write order:
 | `create.c` | IRP_MJ_CREATE: path walk through the core, FCB/CCB, share access, oplocks, dispositions, delete on close, symlink reparse, case-insensitive fallback, open by file ID |
 | `reparse.c` | reparse data for symlinks (`SYMLINK`, `LX_SYMLINK`) and special files |
 | `cleanup.c` | handle and object teardown (cleanup and close); deletion of unlinked files on last close |
-| `read.c`, `write.c` | cached, non-cached and paging I/O; delayed allocation; write-through/FUA |
-| `fileinfo.c` | query/set information, incl. `FileDispositionInformationEx`, `FileRenameInformationEx` (POSIX semantics), links, `FileId*`, `FileStat*`, `FileStatLx*`, case sensitivity |
+| `read.c`, `write.c` | cached, non-cached and paging I/O; cached writes allocate their holes as unwritten extents up front (a full volume or quota fails the write, never the lazy writer), paging writes fill and convert them; write-through; size changes; flush; the commit thread |
+| `fileinfo.c`, `setinfo.c` | query and set information, incl. `FileDispositionInformationEx`, `FileRenameInformationEx` (POSIX semantics), links, `FileId*`, `FileStat*`, `FileStatLx*`, case sensitivity |
 | `dirctl.c` | directory enumeration (all classes) and change notification |
 | `volinfo.c` | volume information (label set writes the superblock) |
 | `fsctl.c` | user FSCTLs: reparse points, sparse/zero data/allocated ranges, retrieval pointers, volume bitmap, statistics, oplocks, `FSCTL_IS_VOLUME_DIRTY`, … |
@@ -246,8 +246,10 @@ on the volume device, so the core controls write order:
   (1901–2446); ChangeTime ↔ ctime.
 * **Attributes**: directory, read-only (no write bit for anyone), hidden (name starts
   with `.`), reparse point (symlinks), sparse (file has holes), archive otherwise.
-* **Symlinks**: `IO_REPARSE_TAG_SYMLINK` (relative targets with `/`→`\`; absolute targets
-  as `IO_REPARSE_TAG_LX_SYMLINK`); `mklink` creates ext4 symlinks. FIFOs, sockets and
+* **Symlinks**: `IO_REPARSE_TAG_SYMLINK` (relative targets with `/`→`\`; `/mnt/<letter>/…`
+  as an absolute symlink to `<LETTER>:\…`, WSL's convention, both ways; other absolute
+  targets as `IO_REPARSE_TAG_LX_SYMLINK`); `mklink` creates ext4 file symlinks
+  (directory symlinks are refused: a directory can't become a symlink in place). FIFOs, sockets and
   device nodes appear as WSL reparse points (`LX_FIFO`, `AF_UNIX`, `LX_CHR`, `LX_BLK`)
   and can't be opened for data.
 * **Hard links** are supported (create, delete, rename keeps links).
@@ -257,6 +259,19 @@ on the volume device, so the core controls write order:
   unencrypted parents and refuse every other access (`STATUS_ACCESS_DENIED`); there's no
   key management on Windows.
 * **Verity** files are read-only. **Immutable/append-only** flags are honoured.
+* **Durability**: metadata commits every 5 s (Linux' default) and on flush; cached data
+  follows the lazy writer. On disks under Windows' *quick removal* policy (the default
+  for USB and other hotplug disks), the last handle of a changed file writes its data
+  and commits, so pulling the disk after a copy finishes loses nothing (FAT and NTFS
+  behave the same there). Shutdown, dismount, safe removal and lock leave the volume
+  clean.
+* **Windows' own files**: `System Volume Information` isn't made on ext4 volumes (the
+  indexer and restore points create it on every writable volume); the
+  `SystemVolumeInformation` parameter allows it. `$RECYCLE.BIN` is allowed (Explorer's
+  undo of deletes needs it).
+* **Parameters** (`HKLM\SYSTEM\CurrentControlSet\Services\winext4\Parameters`):
+  `AutoMount`, `DefaultUid`, `DefaultGid`, `DefaultUmask`, `ReadOnly` (every volume
+  read-only), `SystemVolumeInformation`.
 
 ## 4. Feature policy
 

@@ -171,6 +171,26 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out) {
     return STATUS_SUCCESS;
 }
 
+/* the size Windows sees of an open file (its cached data may not be on disk yet);
+ * false if the inode has no FCB */
+bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size) {
+    LIST_ENTRY* le;
+    bool found = false;
+
+    /* FCBs are freed under the resource held exclusively: shared is enough to look */
+    ExAcquireResourceSharedLite(&vcb->resource, TRUE);
+    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink) {
+        e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
+        if (!fcb->is_volume && fcb->ino == ino) {
+            *size = (uint64_t)fcb->header.FileSize.QuadPart;
+            found = !fcb->is_dir;
+            break;
+        }
+    }
+    ExReleaseResourceLite(&vcb->resource);
+    return found;
+}
+
 /* the FCB of an inode if one exists (referenced), else NULL */
 e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino) {
     LIST_ENTRY* le;

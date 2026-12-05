@@ -157,7 +157,8 @@ struct e4_fs {
     uint64_t free_inodes;
     uint64_t dirs;
     uint64_t reserved_clusters; /* promised to files that grew in the cache (delayed allocation) */
-    uint8_t **pend[2];          /* per group: clusters freed by a transaction not yet committed (by tid parity) */
+    uint8_t **pend[3];          /* per group: clusters freed by a transaction that may still be replayed
+                                 * (running, committing, the one left in the log) */
     uint32_t last_group;        /* where the last new file went */
     uint32_t next_generation;
 

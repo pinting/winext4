@@ -45,6 +45,21 @@ static NTSTATUS query_device(PDEVICE_OBJECT dev, uint64_t* length, ULONG* sector
     return STATUS_SUCCESS;
 }
 
+/* Windows' "quick removal" policy (the default for USB disks): the disk may be pulled
+ * at any time, so nothing waits in a cache after the last handle goes. "Better
+ * performance" sets WriteCacheEnableOverride. */
+static bool quick_removal(PDEVICE_OBJECT dev, bool removable) {
+    STORAGE_HOTPLUG_INFO hp;
+    ULONG_PTR ret;
+    NTSTATUS Status;
+
+    RtlZeroMemory(&hp, sizeof(hp));
+    Status = e4_dev_ioctl(dev, NULL, IOCTL_STORAGE_GET_HOTPLUG_INFO, NULL, 0, &hp, sizeof(hp), &ret);
+    if (!NT_SUCCESS(Status) || ret < sizeof(hp))
+        return removable;
+    return (hp.MediaRemovable || hp.DeviceHotplug || removable) && !hp.WriteCacheEnableOverride;
+}
+
 /* reads the superblock area (bytes 0..4095, at least one sector) */
 static NTSTATUS read_super(e4_kdev* kd, ULONG sector, uint8_t** out, ULONG* outlen) {
     ULONG len = sector > 4096 ? sector : 4096;
@@ -167,6 +182,7 @@ static NTSTATUS mount_volume(PIRP Irp) {
     FsRtlNotifyInitializeSync(&vcb->notify_sync);
     if (removable)
         vcb->flags |= VCB_REMOVABLE;
+    vcb->quick_removal = quick_removal(target, removable);
 
     RtlZeroMemory(&opts, sizeof(opts));
     opts.readonly = !writable || (real->Characteristics & FILE_READ_ONLY_DEVICE) != 0 || g_e4.force_readonly;
@@ -218,9 +234,10 @@ static NTSTATUS mount_volume(PIRP Irp) {
     vdo->Flags &= ~DO_DEVICE_INITIALIZING;
     real->Flags &= ~DO_VERIFY_VOLUME;
 
-    LOG("mounted ext4 \"%s\" %02x%02x%02x%02x-...: %llu blocks of %lu%s%s%s\n", st.label, st.uuid[0], st.uuid[1], st.uuid[2],
-        st.uuid[3], (unsigned long long)st.blocks, st.block_size, (vcb->flags & VCB_READONLY) ? ", read-only" : "",
-        why[0] ? ": " : "", why);
+    LOG("mounted ext4 \"%s\" %02x%02x%02x%02x-...: %llu blocks of %lu%s%s%s%s\n", st.label, st.uuid[0], st.uuid[1],
+        st.uuid[2], st.uuid[3], (unsigned long long)st.blocks, st.block_size,
+        (vcb->flags & VCB_READONLY) ? ", read-only" : "", vcb->quick_removal ? ", quick removal" : "", why[0] ? ": " : "",
+        why);
     return STATUS_SUCCESS;
 
 fail:
