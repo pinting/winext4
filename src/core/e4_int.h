@@ -175,6 +175,7 @@ struct e4_fs {
 
     /* quota (quota.c) */
     struct e4_quota *quota[3];
+    bool quota_on;
 };
 
 static inline uint32_t e4_le32(const void *p) { uint32_t v; e4_memcpy(&v, p, 4); return v; }
@@ -476,13 +477,22 @@ void e4_quota_free(struct e4_fs *fs);
 /* usage changes of an inode's owners: bytes and inodes */
 void e4_quota_charge(struct e4_inode *in, int64_t bytes, int64_t inodes);
 /* moves an inode's usage between owners (chown / project change) */
-void e4_quota_transfer(struct e4_inode *in, uint32_t uid, uint32_t gid, uint32_t projid);
+/* E4_ERR_DQUOT if the change would pass a limit of one of in's ids */
+int e4_quota_check(struct e4_inode *in, int64_t bytes, int64_t inodes);
+/* gives the ids slots in the quota files (in the handle that first gives them usage) */
+int e4_quota_prepare(struct e4_tx *h, uint32_t uid, uint32_t gid, uint32_t projid);
+int e4_quota_prepare_pending(struct e4_tx *h);
+bool e4_quota_has_pending(struct e4_fs *fs);
+/* moves in's usage to new ids (prepared); E4_ERR_DQUOT if that passes their limits */
+int e4_quota_transfer(struct e4_inode *in, uint32_t uid, uint32_t gid, uint32_t projid);
 int e4_quota_sync(struct e4_tx *h);
 
 /* xattr writing (xattr.c) */
 int e4_xattr_set_int(struct e4_tx *h, struct e4_inode *in, int index, const char *name, unsigned len,
                      const void *value, size_t vlen, unsigned flags);
 /* drops the xattr block and EA inodes of a deleted inode */
+/* how many EA inodes in's attributes use (in its body and its block) */
+int64_t e4_xattr_ea_inode_refs(struct e4_inode *in);
 int e4_xattr_delete_inode(struct e4_tx *h, struct e4_inode *in);
 
 /* directory writing (dirw.c) */

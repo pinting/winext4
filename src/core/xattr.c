@@ -473,6 +473,7 @@ static int ea_inode_new(struct e4_tx *h, struct e4_inode *parent, const uint8_t 
     int err = e4_inode_new(h, NULL, E4_S_IFREG | 0600, e4_inode_uid(parent), e4_inode_gid(parent), &ea);
     if (err)
         return err;
+    e4_quota_charge(ea, 0, -1); /* EA inodes are charged to their users instead */
     ea->flags = (ea->flags & E4_EXTENTS_FL) | E4_EA_INODE_FL;
     e4_raw(ea)->i_links_count = 1;
     uint32_t bs = fs->block_size;
@@ -690,13 +691,27 @@ out:
 /* what an inode pays for the values of its entries that live in EA inodes, in 512-byte
  * sectors: like Linux (ext4_xattr_inode_alloc_quota) and e2fsck, the value's size in
  * clusters goes into the parent's i_blocks too */
-static int64_t ea_charge(struct e4_fs *fs, const struct xlist *l) {
+static int64_t ea_charge(struct e4_fs *fs, const struct xlist *l, int64_t *refs) {
     int64_t sect = 0;
     uint64_t csize = (uint64_t)fs->block_size << fs->cluster_bits;
+    *refs = 0;
     for (unsigned i = 0; i < l->n; i++)
-        if (l->a[i].inum)
+        if (l->a[i].inum) {
             sect += (int64_t)(((l->a[i].vsize + csize - 1) / csize) * (csize >> 9));
+            ++*refs;
+        }
     return sect;
+}
+
+int64_t e4_xattr_ea_inode_refs(struct e4_inode *in) {
+    if (!(in->fs->incompat & E4_INCOMPAT_EA_INODE))
+        return 0;
+    struct xlist l = {0};
+    int64_t refs = 0;
+    if (walk(in, collect_one, &l) >= 0)
+        ea_charge(in->fs, &l, &refs);
+    xlist_free(&l);
+    return refs;
 }
 
 int e4_xattr_set_int(struct e4_tx *h, struct e4_inode *in, int index, const char *name, unsigned len,
@@ -714,7 +729,7 @@ int e4_xattr_set_int(struct e4_tx *h, struct e4_inode *in, int index, const char
         xlist_free(&l);
         return err;
     }
-    int64_t old_charge = ea_charge(fs, &l);
+    int64_t old_refs, old_charge = ea_charge(fs, &l, &old_refs);
     uint64_t old_block = in->file_acl;
     bool shared = false;
     if (old_block) {
@@ -779,11 +794,11 @@ int e4_xattr_set_int(struct e4_tx *h, struct e4_inode *in, int index, const char
      * its own reference) */
     if (!err && drop_inum && !shared)
         err = ea_inode_put(h, in, drop_inum);
-    int64_t diff = ea_charge(fs, &l) - old_charge;
-    if (!err && diff) {
+    int64_t new_refs, diff = ea_charge(fs, &l, &new_refs) - old_charge;
+    if (!err && (diff || new_refs != old_refs)) {
         int64_t cur = (int64_t)e4_inode_iblocks(in);
         e4_inode_set_iblocks(in, (uint64_t)(cur + diff < 0 ? 0 : cur + diff));
-        e4_quota_charge(in, diff * 512, 0);
+        e4_quota_charge(in, diff * 512, new_refs - old_refs);
         err = e4_inode_write(h, in);
     }
     xlist_free(&l);
@@ -817,6 +832,16 @@ int e4_xattr_set(struct e4_inode *in, int index, const char *name, unsigned len,
 int e4_xattr_delete_inode(struct e4_tx *h, struct e4_inode *in) {
     struct xregion r;
     int err = 0;
+    /* the quota in pays for its EA inodes' values (its own blocks go back as they are
+     * freed) */
+    if (in->fs->quota_on && (in->fs->incompat & E4_INCOMPAT_EA_INODE)) {
+        struct xlist l = {0};
+        int64_t refs = 0, sect = 0;
+        if (walk(in, collect_one, &l) >= 0)
+            sect = ea_charge(in->fs, &l, &refs);
+        xlist_free(&l);
+        e4_quota_charge(in, -sect * 512, -refs);
+    }
     if (ibody(in, &r) && check_region(in, &r) == 0) {
         for (const uint8_t *p = r.first; !err && e4_le32(p) != 0;) {
             const struct e4_xattr_entry *e = (const void *)p;

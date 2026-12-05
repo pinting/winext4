@@ -435,7 +435,13 @@ int e4_setattr(struct e4_inode *in, const struct e4_setattr *sa) {
         uint32_t uid = sa->mask & E4_SET_UID ? sa->uid : e4_inode_uid(in);
         uint32_t gid = sa->mask & E4_SET_GID ? sa->gid : e4_inode_gid(in);
         uint32_t pid = sa->mask & E4_SET_PROJID ? sa->projid : e4_inode_projid(in);
-        e4_quota_transfer(in, uid, gid, pid);
+        err = e4_quota_prepare(&h, uid, gid, pid);
+        if (!err)
+            err = e4_quota_transfer(in, uid, gid, pid);
+        if (err) {
+            e4_tx_end(&h);
+            return err;
+        }
         r->i_uid = (uint16_t)uid;
         r->i_uid_high = (uint16_t)(uid >> 16);
         r->i_gid = (uint16_t)gid;

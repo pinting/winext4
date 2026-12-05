@@ -588,6 +588,16 @@ int e4_commit(struct e4_fs *fs) {
         return 0;
     if (fs->write_error)
         return E4_ERR_IO;
+    if (e4_quota_has_pending(fs)) {
+        /* quota slots for ids that had none, in the transaction about to close (a
+         * handle that ignores the size limit: this may run from e4_tx_begin) */
+        e4_os_lock_shared(fs->tx_lock);
+        struct e4_tx ph = {fs, 64, fs->running->tid};
+        err = e4_quota_prepare_pending(&ph);
+        e4_os_unlock(fs->tx_lock);
+        if (err)
+            return e4_write_failed(fs, err, "quota file update");
+    }
     e4_os_lock_excl(fs->commit_lock);
     next = txn_new(0);
     if (!next) {

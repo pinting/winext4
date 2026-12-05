@@ -346,6 +346,17 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
     uint32_t in_cluster = (uint32_t)((goal - fs->first_data_block) & cmask);
     uint32_t want_c = (in_cluster + want + cmask) >> cbits;
 
+    /* quota: the whole request, or else one cluster at a time up to the limit */
+    if (in && fs->quota_on) {
+        int64_t csize = (int64_t)1 << (cbits + fs->block_bits);
+        if (e4_quota_check(in, want_c * csize, 0)) {
+            err = e4_quota_check(in, csize, 0);
+            if (err)
+                return err;
+            want_c = 1;
+            want = e4_min(want, (1u << cbits) - in_cluster);
+        }
+    }
     e4_os_lock_excl(fs->alloc_lock);
     if (usable_clusters(fs, meta) == 0) {
         e4_os_unlock(fs->alloc_lock);

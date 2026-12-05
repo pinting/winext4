@@ -221,8 +221,13 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     fs->icount++;
     e4_os_unlock(fs->icache_lock);
 
+    /* (e4_inode_discard takes the charge back) */
+    err = e4_quota_check(in, 0, 1);
     e4_quota_charge(in, 0, 1);
-    err = e4_inode_write(h, in);
+    if (!err)
+        err = e4_quota_prepare(h, e4_inode_uid(in), e4_inode_gid(in), e4_inode_projid(in));
+    if (!err)
+        err = e4_inode_write(h, in);
     if (err) {
         e4_inode_discard(h, in);
         return err;

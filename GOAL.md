@@ -111,7 +111,9 @@ host tests with POSIX file I/O.
 | `csum.c` | every checksum: superblock, group descriptor (crc16 and crc32c), inode, bitmaps, extent tail, dirent tail, dx tail, xattr block, MMP, orphan block, jbd2 v2/v3 |
 | `super.c` | superblock parse/validate, feature policy (§4), group descriptor table incl. meta_bg, mount/unmount state, s_wtime/s_mtime/s_kbytes_written, error recording (s_state, s_error_*), backup superblock updates on label change |
 | `bcache.c` | metadata block cache: 64-bit block numbers, refcounts, hash + LRU, dirty tracking, transaction membership, read-ahead |
-| `journal.c` | jbd2: recovery (scan/revoke/replay, csum v2/v3, 64-bit tags, revoke tables) and writing (transactions, descriptor/revoke/commit blocks, checkpoint, journal superblock) |
+| `journal.c` | jbd2 recovery (scan/revoke/replay, csum v2/v3, 64-bit tags, revoke tables) |
+| `tx.c` | transactions and the jbd2 writer (descriptor/commit blocks, synchronous checkpoint, journal superblock) |
+| `inodew.c`, `namei.c`, `dirw.c` | inode writing and lifecycle; create/link/unlink/rename/setattr; directory entry insertion/removal and htree splits |
 | `alloc.c` | block allocator (goal based, contiguous search, flex_bg, bigalloc clusters, uninit_bg initialization), inode allocator (Orlov-like spread for directories), free counts |
 | `inode.c` | inode cache, read/write (extra isize, checksums, nanosecond and post-2038 timestamps, i_blocks incl. huge_file), create, delete, truncate |
 | `extents.c` | extent tree: lookup, insert, split/merge, remove range, unwritten extents, depth growth/shrink, checksummed tails |
@@ -147,21 +149,23 @@ on the volume device, so the core controls write order:
 1. A modifying operation opens a **handle** on the running transaction
    (`e4_tx_begin(fs, credits)`), marks the buffers it changes (`e4_tx_dirty`), and
    closes it (`e4_tx_end`). Handles hold the transaction lock shared.
-2. The **commit** (commit thread: every 5 s, when the transaction or the journal fills,
-   on flush/fsync, before unmount) takes the lock exclusively to close the transaction,
-   copies the dirty buffers' contents (a frozen snapshot: the next transaction can modify
-   them immediately), releases the lock, writes descriptor + data + revoke blocks to the
-   journal, issues a flush, writes the commit block (FUA, or flush after), and only then
-   lets the checkpoint write the buffers to their home locations; after a flush the
-   journal superblock's tail moves past the checkpointed transactions.
+2. The **commit** (`e4_tick` every 5 s, when the transaction fills a quarter of the
+   journal, on flush/fsync, before unmount) takes the lock exclusively only to close the
+   transaction, put the quota entries and the superblock into it and copy the dirty
+   buffers' contents (a frozen snapshot: the next transaction can modify them
+   immediately). It then writes descriptor + data blocks to the journal, points the
+   journal superblock at them (FUA), flushes, writes the commit block (FUA), writes the
+   copies home (sorted, in runs), flushes, and marks the journal empty. The checkpoint
+   is synchronous: the log holds one transaction at a time.
 3. **Ordered data by construction**: data blocks are allocated in the paging write path
    (delayed allocation: the FSD reserves space when a file grows, the core allocates
    when the cache manager writes the data), and the data is written while the handle
    that records the allocation is still open. A commit can't close a transaction with
    open handles, so no committed extent ever points at blocks whose data isn't on disk:
    after a crash a file holds old or new data, never stale blocks of another file.
-4. Freed metadata blocks get revoke records while earlier uncheckpointed transactions may
-   still contain them.
+4. No revoke records are needed (one transaction in the log at a time). Clusters freed
+   by a transaction are not reused before it commits (per-group pending bitmaps), so
+   a crash can't leave a committed structure pointing at overwritten blocks.
 5. Without a journal (ext2-style volumes) the commit writes the buffers in place.
 6. Mount replays the journal (recovery), then processes orphans; a volume that needs
    recovery is replayed even for a read-only mount (into the cache only, the disk is not
@@ -330,7 +334,7 @@ Each stage ends with its tests passing and a commit (here and, for the tests, in
 | S1 | New tree: CMake/clang build of a driver skeleton (load, register, unload), Makefile, INF, LICENSE, README; Ext4Fsd's tree, Ext2Mgr, Ext2Srv and the VS solution removed; volume-drivers: build and the ext4 host side (`internal/fs/ext4.go`) | done |
 | S2 | Core, read-only: superblock, groups, inodes, extents, indirect, directories, htree, xattrs, inline data, symlinks, checksums, casefold lookup; host tests over the image matrix; fuzzing | done |
 | S3 | FSD, read-only, and the volume provider: mount, create, read, directory enumeration, information classes, volume information, reparse points, automount and drive letters, removal; E1, E2 (read part), F1 (read part) | done |
-| S4 | Core, writing: bcache, transactions, jbd2 writing/recovery, allocators, inode lifecycle, extents/indirect writes, directories incl. htree splits, xattrs, inline conversion, orphans, MMP, quota, bigalloc, casefold insert; host model tests, crash simulation | |
+| S4 | Core, writing: bcache, transactions, jbd2 writing/recovery, allocators, inode lifecycle, extents/indirect writes, directories incl. htree splits, xattrs, inline conversion, orphans, MMP, quota, bigalloc, casefold insert; host model tests, crash simulation | done |
 | S5 | FSD, writing: write paths, delayed allocation, create/delete/rename/links, set information, EAs, symlink creation, sparse/zero data, flush, shutdown; all F tests and E tests | |
 | S6 | Hardening: Driver Verifier, IfsTest, winfsp-tests, fsx, power cuts, low resources, large volumes, corrupted images; fix everything found | |
 | S7 | README, LICENSE, final review | |
@@ -374,3 +378,18 @@ Each stage ends with its tests passing and a commit (here and, for the tests, in
   letters across replug), E2 (the 30-image matrix read from Windows identical to the
   host core, disks unchanged), E3 names, E6 links, E11 corrupted images in the guest,
   E14 read-only refusals, E15 safe/surprise removal pass.
+* S4: the core writes. Transactions with a synchronous checkpoint (§3.2), allocators
+  (uninit groups, flex_bg goals, bigalloc clusters, Orlov-lite), inode lifecycle with
+  eviction on last reference, extent/indirect writes, write/truncate/fallocate (keep
+  size, punch, zero), htree inserts and splits, xattrs incl. shared-block COW and EA
+  inodes, inline-data conversion, orphan list and orphan file, MMP, quota (vfsv1 trees:
+  usage per user/group/project, slots made in the handle that introduces an id, limits
+  enforced except for id 0). volume-drivers `tests/unit/ext4`: `TestWrites` (random scripts
+  against an in-memory model over 31 profiles, e2fsck -fn after each batch, debugfs
+  reads back), `TestCrash` (power cuts with a simulated volatile write cache; the
+  core's replay, its read-only replay and e2fsck's must agree, e2fsck clean, metadata
+  equal to a model state between the last commit and the interrupted operation; a
+  dropped flush is caught), `TestQuotaLimits`. Found by them: the orphan file
+  checksum covers the physical block number; bigalloc runs reaching into the next
+  extent's cluster; zero-range shrinking files; the parent's i_blocks charge for EA
+  inode values; v2r1 block limits are in KiB.
