@@ -621,33 +621,57 @@ fail:
     return err;
 }
 
+static bool orphan_file_used(struct e4_fs *fs) {
+    if (!fs->orphan_used)
+        return false;
+    for (uint32_t i = 0; i < (fs->orphan_slots + 7) / 8; i++)
+        if (fs->orphan_used[i])
+            return true;
+    return false;
+}
+
+/* commits and leaves the volume clean (the state from before the mount, no recovery
+ * needed); open-unlinked inodes stay on the orphan list for the next mount */
+static int write_clean(struct e4_fs *fs) {
+    int err = e4_commit(fs);
+    if (!err && !fs->write_error) {
+        e4_os_lock_excl(fs->sb_lock);
+        e4_super_update(fs);
+        fs->sb.s_state = fs->mount_state | (fs->sb.s_state & E4_ERROR_FS);
+        if (fs->jw)
+            fs->sb.s_state |= E4_VALID_FS & fs->mount_state;
+        else if (!(fs->sb.s_state & E4_ERROR_FS))
+            fs->sb.s_state |= fs->mount_state & E4_VALID_FS;
+        fs->sb.s_feature_incompat &= ~E4_INCOMPAT_RECOVER;
+        fs->incompat &= ~E4_INCOMPAT_RECOVER;
+        if (!fs->sb.s_last_orphan && !fs->orphans && !orphan_file_used(fs)) {
+            fs->sb.s_feature_ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
+            fs->ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
+        }
+        err = e4_super_write(fs);
+        e4_os_unlock(fs->sb_lock);
+        if (!err)
+            err = e4_os_flush(fs->dev);
+    }
+    e4_mmp_stop(fs);
+    return err;
+}
+
+int e4_shutdown(struct e4_fs *fs) {
+    if (fs->readonly || !fs->tx_lock)
+        return 0;
+    int err = write_clean(fs);
+    /* nothing is written after this: every later change fails as on a read-only volume */
+    fs->readonly = true;
+    e4_snprintf(fs->ro_reason, sizeof(fs->ro_reason), "the system is shutting down");
+    return err;
+}
+
 int e4_unmount(struct e4_fs *fs) {
     int err = 0;
+    if (!fs->readonly && fs->tx_lock)
+        err = write_clean(fs);
     e4_orphan_free(fs);
-    if (!fs->readonly && fs->tx_lock) {
-        err = e4_commit(fs);
-        if (!err && !fs->write_error) {
-            /* clean: the state from before the mount, no recovery needed */
-            e4_os_lock_excl(fs->sb_lock);
-            e4_super_update(fs);
-            fs->sb.s_state = fs->mount_state | (fs->sb.s_state & E4_ERROR_FS);
-            if (fs->jw)
-                fs->sb.s_state |= E4_VALID_FS & fs->mount_state;
-            else if (!(fs->sb.s_state & E4_ERROR_FS))
-                fs->sb.s_state |= fs->mount_state & E4_VALID_FS;
-            fs->sb.s_feature_incompat &= ~E4_INCOMPAT_RECOVER;
-            fs->incompat &= ~E4_INCOMPAT_RECOVER;
-            if (!fs->sb.s_last_orphan && !fs->orphans) {
-                fs->sb.s_feature_ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
-                fs->ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
-            }
-            err = e4_super_write(fs);
-            e4_os_unlock(fs->sb_lock);
-            if (!err)
-                err = e4_os_flush(fs->dev);
-        }
-        e4_mmp_stop(fs);
-    }
     e4_jw_free(fs);
     e4_quota_free(fs);
     if (fs->icount)
@@ -709,7 +733,7 @@ int e4_set_label(struct e4_fs *fs, const char *label, unsigned len) {
     return err;
 }
 
-bool e4_readonly(struct e4_fs *fs) { return fs->readonly; }
+bool e4_readonly(struct e4_fs *fs) { return fs->readonly || fs->write_error; }
 
 void e4_statfs(struct e4_fs *fs, struct e4_statfs *st) {
     uint64_t free_clusters = 0, free_inodes = 0;

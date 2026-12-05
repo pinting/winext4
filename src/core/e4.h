@@ -78,6 +78,9 @@ struct e4_mount_opts {
 /* dev is passed to e4_os_read/write. why gets a reason on failure or read-only mounts. */
 int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4_mount_opts *opts,
              struct e4_fs **out, char *why, size_t why_len);
+/* System shutdown: commits, leaves the volume clean and refuses writes from then on
+ * (files may still be open; e4_unmount still frees the fs). */
+int e4_shutdown(struct e4_fs *fs);
 /* Writes everything back and frees the fs; every inode must have been put. */
 int e4_unmount(struct e4_fs *fs);
 
@@ -199,6 +202,9 @@ int e4_unlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_in
 #define E4_RENAME_NOREPLACE 1
 int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4_inode *src, struct e4_inode *ndir,
               const char *nname, unsigned nlen, struct e4_inode *victim, unsigned flags);
+/* turns the empty regular file in (named name in dir) into a symlink */
+int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in, const char *target,
+                    unsigned tlen);
 /* writes data, allocating and growing the file; *done bytes written */
 int e4_write(struct e4_inode *inode, uint64_t off, const void *buf, size_t len, size_t *done);
 int e4_truncate(struct e4_inode *inode, uint64_t size);

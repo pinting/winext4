@@ -63,6 +63,21 @@ static NTSTATUS read_super(e4_kdev* kd, ULONG sector, uint8_t** out, ULONG* outl
     return STATUS_SUCCESS;
 }
 
+static USHORT label_utf16(const char* label, WCHAR* out, USHORT max_chars);
+
+/* after the label changed on disk: the VCB's and the VPB's copies */
+void e4_vcb_label_changed(e4_vcb* vcb) {
+    struct e4_statfs st;
+    KIRQL irql;
+
+    e4_statfs(vcb->fs, &st);
+    vcb->label_len = label_utf16(st.label, vcb->label, 32);
+    IoAcquireVpbSpinLock(&irql);
+    vcb->vpb->VolumeLabelLength = vcb->label_len > MAXIMUM_VOLUME_LABEL_LENGTH ? MAXIMUM_VOLUME_LABEL_LENGTH : vcb->label_len;
+    RtlCopyMemory(vcb->vpb->VolumeLabel, vcb->label, vcb->vpb->VolumeLabelLength);
+    IoReleaseVpbSpinLock(irql);
+}
+
 /* the label (UTF-8, up to 16 bytes) as UTF-16 for the VPB */
 static USHORT label_utf16(const char* label, WCHAR* out, USHORT max_chars) {
     unsigned n = 0;
@@ -145,17 +160,16 @@ static NTSTATUS mount_volume(PIRP Irp) {
     vcb->kdev.sector = sector;
     vcb->kdev.override_verify = TRUE;
     ExInitializeResourceLite(&vcb->resource);
+    ExInitializeResourceLite(&vcb->ns);
     InitializeListHead(&vcb->fcbs);
+    InitializeListHead(&vcb->ccbs);
     InitializeListHead(&vcb->notify_list);
     FsRtlNotifyInitializeSync(&vcb->notify_sync);
     if (removable)
         vcb->flags |= VCB_REMOVABLE;
 
     RtlZeroMemory(&opts, sizeof(opts));
-    opts.readonly = !writable || (real->Characteristics & FILE_READ_ONLY_DEVICE) != 0;
-#if !E4_FSD_WRITES
-    opts.readonly = true; /* the core writes; the FSD's write paths come next (GOAL.md S5) */
-#endif
+    opts.readonly = !writable || (real->Characteristics & FILE_READ_ONLY_DEVICE) != 0 || g_e4.force_readonly;
     why[0] = 0;
     err = e4_mount(&vcb->kdev, length, sector, &opts, &vcb->fs, why, sizeof(why));
     if (err) {
@@ -218,6 +232,7 @@ fail:
         e4_unmount(vcb->fs);
     FsRtlNotifyUninitializeSync(&vcb->notify_sync);
     ExDeleteResourceLite(&vcb->resource);
+    ExDeleteResourceLite(&vcb->ns);
     IoDeleteDevice(vdo);
     return Status;
 }
@@ -304,6 +319,9 @@ static NTSTATUS lock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
     if (fo)
         FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_LOCK);
     purge_all(vcb, false);
+    /* a locked volume is consistent on disk (raw readers and writers come next) */
+    if (!(vcb->flags & VCB_READONLY))
+        e4_flush_volume(vcb, true);
 
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     if (vcb->flags & VCB_LOCKED)
@@ -394,6 +412,7 @@ bool e4_vcb_check_free(e4_vcb* vcb) {
 
     FsRtlNotifyUninitializeSync(&vcb->notify_sync);
     ExDeleteResourceLite(&vcb->resource);
+    ExDeleteResourceLite(&vcb->ns);
     InterlockedDecrement(&g_e4.mounted);
     LOG("volume freed\n");
     IoDeleteDevice(vcb->vdo);
@@ -411,6 +430,16 @@ NTSTATUS e4_dismount(e4_vcb* vcb, bool force) {
 
     FsRtlNotifyCleanupAll(vcb->notify_sync, &vcb->notify_list);
     purge_all(vcb, true);
+    /* the volume is left clean now, while the device is surely there (the VCB itself may
+     * live on for a long time with files open; they can't change anything any more) */
+    if (!(vcb->flags & VCB_READONLY) && vcb->fs) {
+        int err;
+        e4_flush_volume(vcb, false);
+        err = e4_shutdown(vcb->fs);
+        if (err)
+            ERR("dismount: leaving the volume clean failed: %s\n", e4_strerror(err));
+        vcb->flags |= VCB_READONLY;
+    }
 
     newvpb = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(VPB), E4_TAG);
 
@@ -579,7 +608,29 @@ void e4_vcb_unref_internal(e4_vcb* vcb) {
         e4_vcb_check_free(vcb);
 }
 
-/* IRP_MJ_SHUTDOWN: everything to disk (nothing to do while every mount is read-only) */
+/* IRP_MJ_SHUTDOWN: every volume's cached data and metadata to disk, the volumes left
+ * clean; nothing is written after this */
 void e4_shutdown_all(void) {
+    LIST_ENTRY* le;
+
+    if (g_e4.shutting_down)
+        return;
     g_e4.shutting_down = true;
+    e4_tick_stop();
+    e4_lock_global_shared();
+    for (le = g_e4.vcbs.Flink; le != &g_e4.vcbs; le = le->Flink) {
+        e4_vcb* vcb = CONTAINING_RECORD(le, e4_vcb, list);
+        int err;
+
+        if (vcb->flags & (VCB_DISMOUNTED | VCB_READONLY))
+            continue;
+        e4_flush_volume(vcb, false);
+        err = e4_shutdown(vcb->fs);
+        vcb->flags |= VCB_SHUTDOWN | VCB_READONLY;
+        if (err)
+            ERR("shutdown: %s\n", e4_strerror(err));
+        else
+            LOG("shutdown: the volume is clean\n");
+    }
+    e4_unlock_global();
 }

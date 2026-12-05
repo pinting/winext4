@@ -60,7 +60,7 @@ static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* 
     if (!out)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    size = fcb->attr.size;
+    size = (uint64_t)fcb->header.FileSize.QuadPart;
     start = (uint64_t)q.FileOffset.QuadPart;
     end = min(size, start + (uint64_t)q.Length.QuadPart);
     Status = STATUS_SUCCESS;
@@ -136,7 +136,7 @@ static NTSTATUS retrieval_pointers(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR
         return Status;
     if (fcb->is_dir || fcb->is_volume || in.StartingVcn.QuadPart < 0)
         return STATUS_INVALID_PARAMETER;
-    blocks = (fcb->attr.size + bs - 1) / bs;
+    blocks = ((uint64_t)fcb->header.FileSize.QuadPart + bs - 1) / bs;
     vcn = (uint64_t)in.StartingVcn.QuadPart;
     if (vcn >= blocks)
         return STATUS_END_OF_FILE;
@@ -190,6 +190,62 @@ static NTSTATUS retrieval_pointers(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR
     return Status;
 }
 
+/* FSCTL_SET_ZERO_DATA: the range is freed (whole blocks) and zeroed (the rest) */
+static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    FILE_ZERO_DATA_INFORMATION* z = Irp->AssociatedIrp.SystemBuffer;
+    uint64_t start, end, size;
+    IO_STATUS_BLOCK iosb;
+    LARGE_INTEGER off;
+    NTSTATUS Status = STATUS_SUCCESS;
+    int err;
+
+    if (sl->Parameters.FileSystemControl.InputBufferLength < sizeof(*z) || !z)
+        return STATUS_INVALID_PARAMETER;
+    if (z->FileOffset.QuadPart < 0 || z->BeyondFinalZero.QuadPart < z->FileOffset.QuadPart)
+        return STATUS_INVALID_PARAMETER;
+    if (fcb->is_dir || (fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
+        return STATUS_INVALID_PARAMETER;
+    if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
+        return STATUS_ACCESS_DENIED;
+
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    size = (uint64_t)fcb->header.FileSize.QuadPart;
+    start = (uint64_t)z->FileOffset.QuadPart;
+    end = min((uint64_t)z->BeyondFinalZero.QuadPart, size);
+    if (start < end) {
+        /* the cache's copy of the range goes to disk and away first */
+        if (fcb->sop.DataSectionObject) {
+            CcFlushCache(&fcb->sop, NULL, 0, &iosb);
+            Status = iosb.Status;
+            if (NT_SUCCESS(Status)) {
+                off.QuadPart = (LONGLONG)start;
+                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+                CcPurgeCacheSection(&fcb->sop, &off, (ULONG)min(end - start, (uint64_t)0xFFFFF000), FALSE);
+                ExReleaseResourceLite(&fcb->paging);
+            }
+        }
+        if (NT_SUCCESS(Status)) {
+            e4_ilock_excl(fcb->inode);
+            err = e4_fallocate(fcb->inode, start, end - start, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
+            e4_iunlock(fcb->inode);
+            if (err)
+                Status = err == E4_ERR_NOSPC ? STATUS_DISK_FULL : e4_status(err);
+            /* a purge of more than 4 GiB is done in pieces */
+            if (NT_SUCCESS(Status) && end - start > 0xFFFFF000 && fcb->sop.DataSectionObject) {
+                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+                CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE);
+                ExReleaseResourceLite(&fcb->paging);
+            }
+        }
+        e4_fcb_refresh(fcb);
+    }
+    ExReleaseResourceLite(&fcb->main);
+    if (NT_SUCCESS(Status))
+        sl->FileObject->Flags |= FO_FILE_MODIFIED;
+    return Status;
+}
+
 NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     ULONG code = sl->Parameters.FileSystemControl.FsControlCode;
@@ -232,11 +288,36 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
         Status = STATUS_SUCCESS;
         break;
     case FSCTL_SET_REPARSE_POINT:
+        if (vcb->flags & VCB_READONLY)
+            Status = STATUS_MEDIA_WRITE_PROTECTED;
+        else if (!fcb->inode || !sl->FileObject->FsContext2)
+            Status = STATUS_INVALID_PARAMETER;
+        else {
+            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+            Status = e4_set_symlink(fcb, sl->FileObject->FsContext2, Irp->AssociatedIrp.SystemBuffer,
+                                    sl->Parameters.FileSystemControl.InputBufferLength);
+            ExReleaseResourceLite(&fcb->main);
+        }
+        break;
     case FSCTL_DELETE_REPARSE_POINT:
+        /* a symlink can't become a plain file again (delete it instead) */
+        Status = (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED
+                 : (fcb->inode && e4_reparse_tag(fcb->attr.mode)) ? STATUS_NOT_SUPPORTED
+                                                                  : STATUS_NOT_A_REPARSE_POINT;
+        break;
     case FSCTL_SET_SPARSE:
+        /* every ext4 file can have holes */
+        Status = (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED
+                 : (fcb->is_dir || !fcb->inode) ? STATUS_INVALID_PARAMETER
+                                                : STATUS_SUCCESS;
+        break;
     case FSCTL_SET_ZERO_DATA:
+        Status = (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED
+                 : !fcb->inode                   ? STATUS_INVALID_PARAMETER
+                                                 : zero_data(fcb, Irp);
+        break;
     case FSCTL_MARK_HANDLE:
-        Status = (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_NOT_IMPLEMENTED;
+        Status = STATUS_SUCCESS;
         break;
     default:
         /* oplocks are not granted (until writing works), object IDs and the rest don't exist */

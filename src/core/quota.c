@@ -395,7 +395,7 @@ static int insert(struct e4_tx *h, struct e4_quota *q, uint32_t id, uint32_t *of
                 err = e4_corrupt(h->fs, "quota entry is in the tree but not in its block", id);
                 break;
             }
-            uint32_t dblk;
+            uint32_t dblk = 0;
             err = find_free_entry(h, q, id, &dblk, off);
             if (err)
                 break;

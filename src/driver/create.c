@@ -54,7 +54,7 @@ static int ci_fill(void* ctx, const char* name, unsigned len, uint32_t ino, unsi
 }
 
 /* dir locked shared */
-static int ci_lookup(struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, unsigned* type, WCHAR* found) {
+int e4_ci_lookup(struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, unsigned* type, WCHAR* found) {
     struct ci_ctx c;
     int err;
 
@@ -117,7 +117,9 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
     NTSTATUS Status = STATUS_SUCCESS;
 
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-    if (fcb->handles > 0)
+    if (fcb->delete_pending && !fcb->is_volume)
+        Status = STATUS_DELETE_PENDING;
+    else if (fcb->handles > 0)
         Status = IoCheckShareAccess(granted, r->share, r->fo, &fcb->share, TRUE);
     else
         IoSetShareAccess(granted, r->share, r->fo, &fcb->share);
@@ -133,11 +135,25 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
     r->fo->Vpb = r->vcb->vpb;
     if (!(r->options & FILE_NO_INTERMEDIATE_BUFFERING) && !fcb->is_volume && !fcb->is_dir)
         r->fo->Flags |= FO_CACHE_SUPPORTED;
+    if (r->options & FILE_WRITE_THROUGH)
+        r->fo->Flags |= FO_WRITE_THROUGH;
     as->PreviouslyGrantedAccess |= granted;
     as->RemainingDesiredAccess &= ~(granted | MAXIMUM_ALLOWED);
+    e4_ccb_attach(ccb, fcb);
     InterlockedIncrement(&r->vcb->open_files);
     InterlockedIncrement(&r->vcb->open_handles);
     return STATUS_SUCCESS;
+}
+
+/* undoes attach (an overwrite failed after the share check) */
+static void detach(struct open_req* r, e4_fcb* fcb) {
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    IoRemoveShareAccess(r->fo, &fcb->share);
+    fcb->handles--;
+    ExReleaseResourceLite(&fcb->main);
+    r->fo->FsContext = r->fo->FsContext2 = NULL;
+    InterlockedDecrement(&r->vcb->open_files);
+    InterlockedDecrement(&r->vcb->open_handles);
 }
 
 static NTSTATUS open_volume(struct open_req* r) {
@@ -219,6 +235,50 @@ static NTSTATUS path_append(struct pathbuf* p, const WCHAR* comp, USHORT bytes) 
     return STATUS_SUCCESS;
 }
 
+
+static bool is_create_disposition(ULONG d) {
+    return d == FILE_CREATE || d == FILE_OPEN_IF || d == FILE_OVERWRITE_IF || d == FILE_SUPERSEDE;
+}
+
+static NTSTATUS create_status(int err) {
+    switch (err) {
+    case E4_ERR_EXIST: return STATUS_OBJECT_NAME_COLLISION;
+    case E4_ERR_NOSPC: return STATUS_DISK_FULL;
+    case E4_ERR_DQUOT: return STATUS_QUOTA_EXCEEDED;
+    case E4_ERR_NAMETOOLONG: return STATUS_OBJECT_NAME_INVALID;
+    case E4_ERR_INVAL: return STATUS_OBJECT_NAME_INVALID;
+    case E4_ERR_MLINK: return STATUS_TOO_MANY_LINKS;
+    }
+    return e4_status(err);
+}
+
+/* the mode of a new file or directory: the volume's umask, the read-only attribute and
+ * the parent's setgid bit (as Linux does) */
+static void new_owner(const struct e4_attr* parent, bool dir, ULONG attrs, struct e4_create_args* a) {
+    a->mode = (uint16_t)((dir ? (E4_S_IFDIR | 0777) : (E4_S_IFREG | 0666)) & ~g_e4.default_umask);
+    if (attrs & FILE_ATTRIBUTE_READONLY)
+        a->mode &= (uint16_t)~0222;
+    a->uid = g_e4.default_uid;
+    a->gid = g_e4.default_gid;
+    if (parent->mode & 02000) {
+        a->gid = parent->gid;
+        if (dir)
+            a->mode |= 02000;
+    }
+}
+
+static NTSTATUS check_delete_on_close(e4_fcb* fcb) {
+    if (fcb->ino == E4_ROOT_INO)
+        return STATUS_CANNOT_DELETE;
+    if (!(fcb->attr.mode & 0222) && (fcb->attr.mode & E4_S_IFMT) != E4_S_IFLNK)
+        return STATUS_CANNOT_DELETE;
+    if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
+        return STATUS_CANNOT_DELETE;
+    if (fcb->is_dir)
+        return e4_fsd_dir_empty(fcb->inode);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
@@ -226,7 +286,7 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     e4_fcb* rel_fcb = related ? related->FsContext : NULL;
     e4_ccb* rel_ccb = related ? related->FsContext2 : NULL;
     struct open_req r;
-    UNICODE_STRING name;
+    UNICODE_STRING name, comp = { 0 };
     struct pathbuf path = { 0 };
     struct e4_inode* cur = NULL;
     struct e4_attr a;
@@ -234,12 +294,17 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     e4_ccb* ccb = NULL;
     WCHAR* found = NULL;
     char* u8 = NULL;
+    char* name8 = NULL;
+    int name8_len = 0;
+    uint32_t parent = 0;
     ACCESS_MASK granted;
     NTSTATUS Status;
-    bool trailing = false;
+    bool trailing = false, target_dir = (sl->Flags & SL_OPEN_TARGET_DIRECTORY) != 0, exists = false;
+    void* eas = Irp->AssociatedIrp.SystemBuffer;
+    ULONG ea_len = sl->Parameters.Create.EaLength;
     USHORT pos, n;
     uint32_t ino;
-    int err;
+    int err, len = 0;
 
     RtlZeroMemory(&r, sizeof(r));
     r.vcb = vcb;
@@ -265,19 +330,34 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, open_volume(&r), Irp->IoStatus.Information);
 
     if (r.readonly && (r.disposition == FILE_SUPERSEDE || r.disposition == FILE_OVERWRITE ||
-                       r.disposition == FILE_OVERWRITE_IF || (r.options & FILE_DELETE_ON_CLOSE)))
+                       r.disposition == FILE_OVERWRITE_IF || (r.options & FILE_DELETE_ON_CLOSE) || target_dir))
         return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
-    if (sl->Flags & SL_OPEN_TARGET_DIRECTORY)
-        return e4_complete(Irp, r.readonly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_NOT_IMPLEMENTED, 0);
-    if (sl->Parameters.Create.EaLength && r.readonly)
+    if (ea_len && r.readonly)
         return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
     if ((r.options & FILE_DIRECTORY_FILE) && (r.options & FILE_NON_DIRECTORY_FILE))
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if (r.disposition > FILE_MAXIMUM_DISPOSITION)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if ((r.options & FILE_DIRECTORY_FILE) && r.disposition != FILE_CREATE && r.disposition != FILE_OPEN &&
+        r.disposition != FILE_OPEN_IF)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if (ea_len) {
+        ULONG bad = 0;
+        if (!eas)
+            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+        Status = IoCheckEaBufferValidity(eas, ea_len, &bad);
+        if (!NT_SUCCESS(Status)) {
+            Irp->IoStatus.Information = bad;
+            return e4_complete(Irp, Status, bad);
+        }
+    }
 
     /* by file ID: the ID is the inode number */
     if (r.options & FILE_OPEN_BY_FILE_ID) {
         ULONGLONG id;
 
+        if (target_dir)
+            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
         if (name.Length != 8 && name.Length != 16)
             return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
         RtlCopyMemory(&id, name.Buffer, 8);
@@ -320,12 +400,16 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
         if (name.Buffer[name.Length / sizeof(WCHAR) - 1] == L'\\')
             return e4_complete(Irp, STATUS_OBJECT_NAME_INVALID, 0);
     }
+    /* the root has no parent to open */
+    if (target_dir && !related && name.Length <= sizeof(WCHAR))
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
 
     path.max = (USHORT)min(0xFFF0, (related ? rel_ccb->name.Length : 0) + name.Length + 2 * sizeof(WCHAR));
     path.buf = e4_alloc(PagedPool, path.max);
     found = e4_alloc(PagedPool, MAX_NAME_UNITS * sizeof(WCHAR));
     u8 = e4_alloc(PagedPool, 256);
-    if (!path.buf || !found || !u8) {
+    name8 = e4_alloc(PagedPool, 256);
+    if (!path.buf || !found || !u8 || !name8) {
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
@@ -342,6 +426,9 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
         }
         cur = rel_fcb->inode;
         e4_iref(cur);
+        parent = rel_ccb->parent;
+        name8_len = rel_ccb->name8_len;
+        RtlCopyMemory(name8, rel_ccb->name8, name8_len);
     } else {
         path.buf[0] = L'\\';
         path.len = sizeof(WCHAR);
@@ -356,12 +443,10 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     n = name.Length / sizeof(WCHAR);
     pos = (!related) ? 1 : 0;
     while (pos < n) {
-        UNICODE_STRING comp;
         USHORT end = pos;
         bool last;
         struct e4_inode* next;
         unsigned type;
-        int len;
 
         while (end < n && name.Buffer[end] != L'\\')
             end++;
@@ -395,18 +480,27 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
         if (err == 0)
             RtlCopyMemory(found, comp.Buffer, comp.Length);
         else if (err == E4_ERR_NOENT && r.ci)
-            err = ci_lookup(cur, &comp, &ino, &type, found);
+            err = e4_ci_lookup(cur, &comp, &ino, &type, found);
         e4_iunlock(cur);
 
+        if (last && target_dir) {
+            /* rename and link targets: the parent, and whether the name exists */
+            if (err && err != E4_ERR_NOENT) {
+                Status = e4_status(err);
+                goto out;
+            }
+            exists = err == 0;
+            goto open_target;
+        }
         if (err == E4_ERR_NOENT) {
             if (!last)
                 Status = STATUS_OBJECT_PATH_NOT_FOUND;
-            else if (r.readonly && (r.disposition == FILE_CREATE || r.disposition == FILE_OPEN_IF))
-                Status = STATUS_MEDIA_WRITE_PROTECTED;
-            else if (r.disposition == FILE_CREATE || r.disposition == FILE_OPEN_IF)
-                Status = STATUS_NOT_IMPLEMENTED;
-            else
+            else if (!is_create_disposition(r.disposition))
                 Status = STATUS_OBJECT_NAME_NOT_FOUND;
+            else if (r.readonly)
+                Status = STATUS_MEDIA_WRITE_PROTECTED;
+            else
+                goto create_new;
             goto out;
         }
         if (err) {
@@ -419,6 +513,11 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
             Status = err == E4_ERR_NOENT ? STATUS_FILE_CORRUPT_ERROR : e4_status(err);
             goto out;
         }
+        /* the name as stored (a case-insensitive match has the on-disk spelling) */
+        parent = e4_ino(cur);
+        name8_len = e4_name_from_utf16((const uint16_t*)found, comp.Length / sizeof(WCHAR), name8, 256);
+        if (name8_len < 0)
+            name8_len = 0;
         e4_iput(cur);
         cur = next;
         Status = path_append(&path, found, comp.Length);
@@ -448,12 +547,18 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
         }
         pos = end + 1;
     }
+    if (target_dir) {
+        /* "\" or a related open without a name: no parent */
+        Status = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
 
 opened:
     e4_getattr(cur, &a);
     {
         bool is_dir = (a.mode & E4_S_IFMT) == E4_S_IFDIR;
         ULONG tag = e4_reparse_tag(a.mode);
+        ULONG_PTR result = FILE_OPENED;
 
         if (tag && !(r.options & FILE_OPEN_REPARSE_POINT)) {
             void* rp;
@@ -484,6 +589,22 @@ opened:
             Status = STATUS_OBJECT_NAME_COLLISION;
             goto out;
         }
+        if (r.disposition == FILE_OVERWRITE || r.disposition == FILE_OVERWRITE_IF || r.disposition == FILE_SUPERSEDE) {
+            if (is_dir) {
+                Status = STATUS_OBJECT_NAME_COLLISION;
+                goto out;
+            }
+            if ((a.mode & E4_S_IFMT) != E4_S_IFREG || !(a.mode & 0222) || (a.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))) {
+                Status = STATUS_ACCESS_DENIED;
+                goto out;
+            }
+            r.want |= FILE_WRITE_DATA;
+            result = r.disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
+        }
+        if ((r.options & FILE_DELETE_ON_CLOSE) && !(r.want & (DELETE | MAXIMUM_ALLOWED))) {
+            Status = STATUS_ACCESS_DENIED;
+            goto out;
+        }
         Status = grant_access(&r, &a, is_dir, &granted);
         if (!NT_SUCCESS(Status))
             goto out;
@@ -491,6 +612,11 @@ opened:
         Status = e4_fcb_get(vcb, e4_ino(cur), &fcb);
         if (!NT_SUCCESS(Status))
             goto out;
+        if (r.options & FILE_DELETE_ON_CLOSE) {
+            Status = check_delete_on_close(fcb);
+            if (!NT_SUCCESS(Status))
+                goto out;
+        }
         ccb = e4_ccb_new();
         if (!ccb) {
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -500,14 +626,171 @@ opened:
         ccb->name.Length = path.len;
         ccb->name.MaximumLength = path.max;
         ccb->case_sensitive = !r.ci;
+        ccb->parent = parent;
+        ccb->name8_len = (UCHAR)name8_len;
+        if (name8_len)
+            RtlCopyMemory(ccb->name8, name8, name8_len);
+        ccb->delete_on_close = (r.options & FILE_DELETE_ON_CLOSE) != 0;
         path.buf = NULL;
         Status = attach(&r, fcb, ccb, granted);
         if (!NT_SUCCESS(Status))
             goto out;
+        if (result != FILE_OPENED) {
+            /* overwrite: the data goes, the EAs given replace the old ones */
+            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+            Status = e4_truncate_file(fcb, fo, 0);
+            ExReleaseResourceLite(&fcb->main);
+            if (NT_SUCCESS(Status) && ea_len)
+                Status = e4_apply_eas(fcb, eas, ea_len);
+            if (!NT_SUCCESS(Status)) {
+                detach(&r, fcb);
+                goto out;
+            }
+            fo->Flags |= FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED;
+            e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED);
+        }
         fcb = NULL;
         ccb = NULL;
-        Irp->IoStatus.Information = FILE_OPENED;
+        Irp->IoStatus.Information = result;
     }
+    goto out;
+
+create_new:
+    /* cur is the parent, u8/len the new name, comp its UTF-16 spelling */
+    {
+        struct e4_create_args ca;
+        struct e4_inode* in = NULL;
+        bool mkdir = (r.options & FILE_DIRECTORY_FILE) != 0;
+
+        if (trailing && !mkdir) {
+            Status = STATUS_OBJECT_NAME_INVALID;
+            goto out;
+        }
+        e4_getattr(cur, &a);
+        if (a.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)) {
+            Status = STATUS_ACCESS_DENIED;
+            goto out;
+        }
+        /* Windows' services (the indexer, restore points) leave this on every volume they
+         * may write: not on Linux' file systems, unless asked for */
+        if (!g_e4.allow_svi && e4_ino(cur) == E4_ROOT_INO) {
+            UNICODE_STRING svi = RTL_CONSTANT_STRING(L"System Volume Information");
+            if (RtlEqualUnicodeString(&comp, &svi, TRUE)) {
+                Status = STATUS_ACCESS_DENIED;
+                goto out;
+            }
+        }
+        if ((r.options & FILE_DELETE_ON_CLOSE) && !(r.want & (DELETE | MAXIMUM_ALLOWED))) {
+            Status = STATUS_ACCESS_DENIED;
+            goto out;
+        }
+        RtlZeroMemory(&ca, sizeof(ca));
+        new_owner(&a, mkdir, sl->Parameters.Create.FileAttributes, &ca);
+        Status = grant_access(&r, NULL, mkdir, &granted);
+        if (!NT_SUCCESS(Status))
+            goto out;
+
+        ExAcquireResourceSharedLite(&vcb->ns, TRUE);
+        e4_ilock_excl(cur);
+        err = e4_create(cur, u8, (unsigned)len, &ca, &in);
+        e4_iunlock(cur);
+        ExReleaseResourceLite(&vcb->ns);
+        if (err) {
+            Status = create_status(err);
+            goto out;
+        }
+        parent = e4_ino(cur);
+        ino = e4_ino(in);
+        e4_iput(in);
+        Status = path_append(&path, comp.Buffer, comp.Length);
+        if (NT_SUCCESS(Status))
+            Status = e4_fcb_get(vcb, ino, &fcb);
+        if (!NT_SUCCESS(Status))
+            goto undo_create;
+        if (ea_len) {
+            Status = e4_apply_eas(fcb, eas, ea_len);
+            if (!NT_SUCCESS(Status))
+                goto undo_create;
+        }
+        ccb = e4_ccb_new();
+        if (!ccb) {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto undo_create;
+        }
+        ccb->name.Buffer = path.buf;
+        ccb->name.Length = path.len;
+        ccb->name.MaximumLength = path.max;
+        ccb->case_sensitive = !r.ci;
+        ccb->parent = parent;
+        ccb->name8_len = (UCHAR)len;
+        RtlCopyMemory(ccb->name8, u8, len);
+        ccb->delete_on_close = (r.options & FILE_DELETE_ON_CLOSE) != 0;
+        path.buf = NULL;
+        Status = attach(&r, fcb, ccb, granted);
+        if (!NT_SUCCESS(Status)) {
+            path.buf = ccb->name.Buffer;
+            ccb->name.Buffer = NULL;
+            goto undo_create;
+        }
+        e4_notify(vcb, &ccb->name, mkdir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
+                  FILE_ACTION_ADDED);
+        fcb = NULL;
+        ccb = NULL;
+        Irp->IoStatus.Information = FILE_CREATED;
+        goto out;
+
+    undo_create:
+        /* the new file goes again */
+        if (fcb) {
+            e4_unlink_name(vcb, fcb, parent, u8, (unsigned)len);
+        } else {
+            struct e4_inode* gone;
+            if (!e4_iget(vcb->fs, ino, &gone)) {
+                ExAcquireResourceSharedLite(&vcb->ns, TRUE);
+                e4_ilock_excl(cur);
+                e4_ilock_excl(gone);
+                e4_unlink(cur, u8, (unsigned)len, gone);
+                e4_iunlock(gone);
+                e4_iunlock(cur);
+                ExReleaseResourceLite(&vcb->ns);
+                e4_iput(gone);
+            }
+        }
+        goto out;
+    }
+
+open_target:
+    /* cur is the target's parent directory; the I/O manager wants the last component in
+     * the file object's name */
+    e4_getattr(cur, &a);
+    Status = grant_access(&r, &a, true, &granted);
+    if (!NT_SUCCESS(Status))
+        goto out;
+    Status = e4_fcb_get(vcb, e4_ino(cur), &fcb);
+    if (!NT_SUCCESS(Status))
+        goto out;
+    ccb = e4_ccb_new();
+    if (!ccb) {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto out;
+    }
+    ccb->name.Buffer = path.buf;
+    ccb->name.Length = path.len;
+    ccb->name.MaximumLength = path.max;
+    ccb->case_sensitive = !r.ci;
+    ccb->parent = parent;
+    ccb->name8_len = (UCHAR)name8_len;
+    if (name8_len)
+        RtlCopyMemory(ccb->name8, name8, name8_len);
+    path.buf = NULL;
+    Status = attach(&r, fcb, ccb, granted);
+    if (!NT_SUCCESS(Status))
+        goto out;
+    RtlMoveMemory(fo->FileName.Buffer, comp.Buffer, comp.Length);
+    fo->FileName.Length = comp.Length;
+    fcb = NULL;
+    ccb = NULL;
+    Irp->IoStatus.Information = exists ? FILE_EXISTS : FILE_DOES_NOT_EXIST;
 
 out:
     if (ccb)
@@ -519,5 +802,6 @@ out:
     e4_free(path.buf);
     e4_free(found);
     e4_free(u8);
-    return e4_complete(Irp, Status, Irp->IoStatus.Information);
+    e4_free(name8);
+    return e4_complete(Irp, Status, NT_SUCCESS(Status) ? Irp->IoStatus.Information : (Status == STATUS_REPARSE ? Irp->IoStatus.Information : 0));
 }

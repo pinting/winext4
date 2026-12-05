@@ -186,7 +186,7 @@ static NTSTATUS control_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     case IRP_MJ_FILE_SYSTEM_CONTROL:
         return e4_fs_control(DeviceObject, Irp);
     case IRP_MJ_SHUTDOWN:
-        g_e4.shutting_down = true;
+        e4_shutdown_all();
         return complete(Irp, STATUS_SUCCESS, 0);
     }
     return complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
@@ -327,6 +327,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_e4.default_uid = reg_dword(L"DefaultUid", 0);
     g_e4.default_gid = reg_dword(L"DefaultGid", 0);
     g_e4.default_umask = reg_dword(L"DefaultUmask", 022) & 0777;
+    g_e4.force_readonly = reg_dword(L"ReadOnly", 0) != 0;
+    g_e4.allow_svi = reg_dword(L"SystemVolumeInformation", 0) != 0;
 
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         DriverObject->MajorFunction[i] = dispatch;
@@ -342,6 +344,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
 
     IoRegisterFileSystem(g_e4.ctldev);
     IoRegisterShutdownNotification(g_e4.ctldev);
+    e4_tick_start();
     if (g_e4.automount)
         e4_provider_start();
     LOG("WinExt4 %s loaded%s\n", WINEXT4_VERSION, g_e4.automount ? "" : " (AutoMount off)");

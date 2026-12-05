@@ -61,8 +61,8 @@ static BOOLEAN __stdcall fast_query_standard(PFILE_OBJECT fo, BOOLEAN wait, PFIL
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
     RtlZeroMemory(s, sizeof(*s));
     if (!fcb->is_dir) {
-        s->EndOfFile.QuadPart = (LONGLONG)fcb->attr.size;
-        s->AllocationSize.QuadPart = (LONGLONG)fcb->attr.alloc_bytes;
+        s->EndOfFile.QuadPart = fcb->header.FileSize.QuadPart;
+        s->AllocationSize.QuadPart = (LONGLONG)e4_fcb_alloc_size(fcb);
     }
     s->NumberOfLinks = e4_fcb_links(fcb);
     s->Directory = fcb->is_dir;
@@ -189,7 +189,7 @@ void e4_fastio_init(void) {
 }
 
 /* ------------------------------------------------------------------------
- * IRP_MJ_LOCK_CONTROL, IRP_MJ_FLUSH_BUFFERS
+ * IRP_MJ_LOCK_CONTROL
  * ------------------------------------------------------------------------ */
 
 NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp) {
@@ -205,9 +205,4 @@ NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp) {
     update_fast_io(fcb);
     ExReleaseResourceLite(&fcb->main);
     return Status;
-}
-
-NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
-    /* read-only: nothing is ever dirty */
-    return e4_complete(Irp, (vcb->flags & VCB_READONLY) ? STATUS_SUCCESS : STATUS_SUCCESS, 0);
 }

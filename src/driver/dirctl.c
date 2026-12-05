@@ -335,3 +335,17 @@ NTSTATUS e4_dir_control(e4_vcb* vcb, PIRP Irp) {
     }
     return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
+
+/* reports a change of path to the directory watchers */
+void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action) {
+    USHORT n, off;
+
+    if (!path || !path->Length || !path->Buffer)
+        return;
+    n = path->Length / sizeof(WCHAR);
+    off = n;
+    while (off > 0 && path->Buffer[off - 1] != L'\\')
+        off--;
+    FsRtlNotifyFullReportChange(vcb->notify_sync, &vcb->notify_list, (PSTRING)path, (USHORT)(off * sizeof(WCHAR)),
+                                NULL, NULL, filter, action, NULL);
+}

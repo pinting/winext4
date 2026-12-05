@@ -17,6 +17,24 @@ LONGLONG e4_nt_time(const struct e4_time* t) {
     return s * 10000000 + t->nsec / 100;
 }
 
+void e4_from_nt_time(LONGLONG nt, struct e4_time* t) {
+    /* floor division: times before 1970 have a negative second and a positive nsec */
+    LONGLONG rel = nt - 116444736000000000LL;
+    LONGLONG sec = rel / 10000000, rem = rel % 10000000;
+    if (rem < 0) {
+        rem += 10000000;
+        sec--;
+    }
+    t->sec = sec;
+    t->nsec = (uint32_t)rem * 100;
+}
+
+void e4_now(struct e4_time* t) {
+    LARGE_INTEGER now;
+    KeQuerySystemTime(&now);
+    e4_from_nt_time(now.QuadPart, t);
+}
+
 ULONG e4_reparse_tag(uint16_t mode) {
     switch (mode & E4_S_IFMT) {
     case E4_S_IFLNK: return IO_REPARSE_TAG_SYMLINK;
@@ -85,17 +103,34 @@ static void fcb_free(e4_fcb* fcb) {
     e4_free(fcb);
 }
 
+/* the attributes from the inode (the sizes Windows sees are the header's) */
 void e4_fcb_refresh(e4_fcb* fcb) {
     if (!fcb->inode)
         return;
     e4_getattr(fcb->inode, &fcb->attr);
     fcb->is_dir = (fcb->attr.mode & E4_S_IFMT) == E4_S_IFDIR;
-    if (!fcb->is_dir) {
-        uint64_t alloc = (fcb->attr.size + fcb->vcb->block_size - 1) & ~(uint64_t)(fcb->vcb->block_size - 1);
-        fcb->header.AllocationSize.QuadPart = (LONGLONG)alloc;
-        fcb->header.FileSize.QuadPart = (LONGLONG)fcb->attr.size;
-        fcb->header.ValidDataLength.QuadPart = (LONGLONG)fcb->attr.size;
+}
+
+void e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
+    uint64_t bs = fcb->vcb->block_size;
+    CC_FILE_SIZES sizes;
+
+    if (fcb->is_dir)
+        return;
+    fcb->header.AllocationSize.QuadPart = (LONGLONG)((size + bs - 1) & ~(bs - 1));
+    fcb->header.FileSize.QuadPart = (LONGLONG)size;
+    fcb->header.ValidDataLength.QuadPart = (LONGLONG)size;
+    if (fo && fcb->sop.SharedCacheMap) {
+        sizes.AllocationSize = fcb->header.AllocationSize;
+        sizes.FileSize = fcb->header.FileSize;
+        sizes.ValidDataLength = fcb->header.ValidDataLength;
+        CcSetFileSizes(fo, &sizes);
     }
+}
+
+uint64_t e4_fcb_alloc_size(e4_fcb* fcb) {
+    uint64_t a = fcb->attr.alloc_bytes, h = (uint64_t)fcb->header.AllocationSize.QuadPart;
+    return a > h ? a : h;
 }
 
 /* the FCB of inode ino, referenced; vcb->resource must not be held */
@@ -129,10 +164,29 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out) {
     fcb->inode = inode;
     fcb->ino = ino;
     e4_fcb_refresh(fcb);
+    e4_fcb_set_size(fcb, NULL, fcb->attr.size);
     InsertTailList(&vcb->fcbs, &fcb->list);
     ExReleaseResourceLite(&vcb->resource);
     *out = fcb;
     return STATUS_SUCCESS;
+}
+
+/* the FCB of an inode if one exists (referenced), else NULL */
+e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino) {
+    LIST_ENTRY* le;
+    e4_fcb* found = NULL;
+
+    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
+    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink) {
+        e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
+        if (!fcb->is_volume && fcb->ino == ino) {
+            fcb->refs++;
+            found = fcb;
+            break;
+        }
+    }
+    ExReleaseResourceLite(&vcb->resource);
+    return found;
 }
 
 NTSTATUS e4_fcb_volume(e4_vcb* vcb, e4_fcb** out) {
@@ -168,16 +222,55 @@ void e4_fcb_put(e4_fcb* fcb) {
         fcb_free(fcb);
 }
 
+static int any_entry(void* ctx, const char* name, unsigned len, uint32_t ino, unsigned type, uint64_t next) {
+    UNREFERENCED_PARAMETER(ino);
+    UNREFERENCED_PARAMETER(type);
+    UNREFERENCED_PARAMETER(next);
+    if ((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.'))
+        return 0;
+    *(bool*)ctx = true;
+    return 1;
+}
+
+/* whether a directory has no names but . and .. (an error counts as not empty) */
+NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir) {
+    bool found = false;
+    int err;
+
+    e4_ilock_shared(dir);
+    err = e4_readdir(dir, 0, any_entry, &found);
+    e4_iunlock(dir);
+    if (err < 0)
+        return e4_status(err);
+    return found ? STATUS_DIRECTORY_NOT_EMPTY : STATUS_SUCCESS;
+}
+
 e4_ccb* e4_ccb_new(void) {
     e4_ccb* ccb = e4_zalloc(PagedPool, sizeof(e4_ccb));
-    if (ccb)
+    if (ccb) {
         ccb->type = E4_NODE_CCB;
+        InitializeListHead(&ccb->list);
+    }
     return ccb;
+}
+
+void e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb) {
+    e4_vcb* vcb = fcb->vcb;
+    ccb->vcb = vcb;
+    ccb->fcb = fcb;
+    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
+    InsertTailList(&vcb->ccbs, &ccb->list);
+    ExReleaseResourceLite(&vcb->resource);
 }
 
 void e4_ccb_free(e4_ccb* ccb) {
     if (!ccb)
         return;
+    if (ccb->vcb) {
+        ExAcquireResourceExclusiveLite(&ccb->vcb->resource, TRUE);
+        RemoveEntryList(&ccb->list);
+        ExReleaseResourceLite(&ccb->vcb->resource);
+    }
     e4_free(ccb->name.Buffer);
     e4_free(ccb->pattern.Buffer);
     e4_free(ccb);

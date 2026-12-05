@@ -6,11 +6,56 @@
 
 #include "winext4.h"
 
+/* the last write's time on a handle that wrote (unless it set the times itself) */
+static void touch_modified(e4_fcb* fcb, e4_ccb* ccb) {
+    struct e4_setattr sa;
+
+    RtlZeroMemory(&sa, sizeof(sa));
+    e4_now(&sa.ctime);
+    sa.mask = E4_SET_CTIME;
+    if (!ccb || !ccb->user_mtime) {
+        sa.mtime = sa.ctime;
+        sa.mask |= E4_SET_MTIME;
+    }
+    e4_ilock_excl(fcb->inode);
+    e4_setattr(fcb->inode, &sa);
+    e4_iunlock(fcb->inode);
+    e4_fcb_refresh(fcb);
+}
+
+/* the name goes: the cache first (nothing of a deleted file is written back) */
+static void delete_now(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, uint32_t parent,
+                       const char* name, unsigned len) {
+    NTSTATUS Status;
+    bool last_link = fcb->attr.links <= 1 || fcb->is_dir;
+
+    if (!fcb->is_dir && last_link && fcb->sop.DataSectionObject) {
+        LARGE_INTEGER zero = { 0 };
+        ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+        if (MmCanFileBeTruncated(&fcb->sop, &zero)) {
+            e4_fcb_set_size(fcb, fo, 0);
+            CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE);
+        }
+        ExReleaseResourceLite(&fcb->paging);
+    }
+    Status = e4_unlink_name(vcb, fcb, parent, name, len);
+    if (!NT_SUCCESS(Status)) {
+        WARN("deleting inode %u at close failed: %08lx\n", fcb->ino, Status);
+        return;
+    }
+    if (last_link)
+        fcb->deleted = true;
+    if (ccb)
+        e4_notify(vcb, &ccb->name, fcb->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
+                  FILE_ACTION_REMOVED);
+}
+
 NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
     e4_fcb* fcb = fo ? fo->FsContext : NULL;
     e4_ccb* ccb = fo ? fo->FsContext2 : NULL;
+    bool writable = !(vcb->flags & VCB_READONLY);
 
     if (!fcb || fcb->type != E4_NODE_FCB)
         return e4_complete(Irp, STATUS_SUCCESS, 0);
@@ -23,10 +68,32 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         FsRtlFastUnlockAll(&fcb->lock, fo, IoGetRequestorProcess(Irp), NULL);
 
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    if (writable && fcb->inode && !fcb->is_volume) {
+        if ((fo->Flags & FO_FILE_MODIFIED) && !fcb->deleted)
+            touch_modified(fcb, ccb);
+        /* delete-on-close becomes the file's delete-pending with this handle's name */
+        if (ccb && ccb->delete_on_close && !fcb->delete_pending && ccb->parent) {
+            fcb->delete_pending = true;
+            fcb->del_parent = ccb->parent;
+            fcb->del_len = ccb->name8_len;
+            RtlCopyMemory(fcb->del_name, ccb->name8, ccb->name8_len);
+        }
+        if (ccb && ccb->posix_delete) {
+            ccb->posix_delete = false;
+            delete_now(vcb, fcb, fo, ccb, ccb->parent, ccb->name8, ccb->name8_len);
+        }
+    }
     IoRemoveShareAccess(fo, &fcb->share);
     fcb->handles--;
-    if (!fcb->is_dir && !fcb->is_volume)
-        CcUninitializeCacheMap(fo, NULL, NULL);
+    if (fcb->handles == 0 && fcb->delete_pending) {
+        fcb->delete_pending = false;
+        if (writable && !fcb->deleted)
+            delete_now(vcb, fcb, fo, ccb, fcb->del_parent, fcb->del_name, fcb->del_len);
+    }
+    if (!fcb->is_dir && !fcb->is_volume) {
+        LARGE_INTEGER zero = { 0 };
+        CcUninitializeCacheMap(fo, fcb->deleted ? &zero : NULL, NULL);
+    }
     ExReleaseResourceLite(&fcb->main);
 
     fo->Flags |= FO_CLEANUP_COMPLETE;

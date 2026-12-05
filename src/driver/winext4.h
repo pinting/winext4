@@ -41,6 +41,8 @@ typedef struct {
     PVOID notify_hidden, notify_disk;
     bool automount;                 /* Parameters\AutoMount */
     uint32_t default_uid, default_gid, default_umask;
+    bool force_readonly;            /* Parameters\ReadOnly: every volume read-only */
+    bool allow_svi;                 /* Parameters\SystemVolumeInformation: Windows may make it */
     CACHE_MANAGER_CALLBACKS cc_callbacks;
     FAST_IO_DISPATCH fast_io;
     bool shutting_down;
@@ -144,10 +146,6 @@ bool e4_is_lower_of_voldev(PDEVICE_OBJECT dev);
  * ------------------------------------------------------------------------ */
 
 /* volume device states */
-/* the FSD's write paths (GOAL.md S5); until then volumes mount read-only */
-#ifndef E4_FSD_WRITES
-#define E4_FSD_WRITES 0
-#endif
 
 enum { VD_ACTIVE = 0, VD_CLOSING = 1, VD_DEAD = 2 };
 
@@ -167,8 +165,10 @@ typedef struct e4_vcb {
     PVPB vpb;
     e4_kdev kdev;
     struct e4_fs* fs;
-    ERESOURCE resource;                 /* FCB table, state */
+    ERESOURCE resource;                 /* FCB table, CCB list, state */
+    ERESOURCE ns;                       /* the namespace: shared by changes, exclusive by renames */
     LIST_ENTRY fcbs;
+    LIST_ENTRY ccbs;                    /* every open file object's CCB (resource) */
     volatile LONG open_files;           /* file objects referencing the volume */
     volatile LONG open_handles;
     volatile LONG freed;
@@ -199,15 +199,30 @@ typedef struct e4_fcb {
     SHARE_ACCESS share;
     FILE_LOCK lock;
     OPLOCK oplock;
-    struct e4_attr attr;
+    struct e4_attr attr;                /* on disk (attr.size lags header.FileSize while
+                                         * cached data isn't written yet) */
     ULONG attributes;                   /* FILE_ATTRIBUTE_* */
     bool is_dir, is_volume;
+    bool delete_pending;                /* the name below goes with the last handle */
+    bool deleted;                       /* the name is gone */
+    uint32_t del_parent;
+    UCHAR del_len;
+    char del_name[256];
     LIST_ENTRY list;                    /* vcb->fcbs */
 } e4_fcb;
 
 typedef struct e4_ccb {
     ULONG type;                         /* E4_NODE_CCB */
+    LIST_ENTRY list;                    /* vcb->ccbs */
+    e4_vcb* vcb;
+    e4_fcb* fcb;
     UNICODE_STRING name;                /* path from the root, \-separated, leading \ */
+    uint32_t parent;                    /* the directory of the name opened (0: unknown) */
+    UCHAR name8_len;
+    char name8[256];                    /* the name in it, as stored */
+    bool delete_on_close;               /* FILE_DELETE_ON_CLOSE */
+    bool posix_delete;                  /* unlink at this handle's cleanup */
+    bool user_mtime, user_atime;        /* times set explicitly: not touched at cleanup */
     uint64_t cookie;                    /* directory enumeration */
     bool enum_started, enum_done;
     UNICODE_STRING pattern;
@@ -219,6 +234,8 @@ typedef struct e4_ccb {
 
 /* time conversion */
 LONGLONG e4_nt_time(const struct e4_time* t);
+void e4_from_nt_time(LONGLONG nt, struct e4_time* t);
+void e4_now(struct e4_time* t);
 ULONG e4_file_attributes(const struct e4_attr* a, PCUNICODE_STRING name, bool readonly_vol);
 ULONG e4_reparse_tag(uint16_t mode);
 
@@ -234,8 +251,29 @@ static inline ULONG e4_fcb_links(const e4_fcb* fcb) {
     return fcb->is_dir || !fcb->attr.links ? 1 : fcb->attr.links;
 }
 e4_ccb* e4_ccb_new(void);
+void e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb);   /* onto the VCB's list */
 void e4_ccb_free(e4_ccb* ccb);
 void e4_fcb_refresh(e4_fcb* fcb);
+/* the sizes Windows sees (header) after the file's size changed */
+void e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
+uint64_t e4_fcb_alloc_size(e4_fcb* fcb);
+NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir);
+e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino);
+/* the unique case-insensitive match of a name (found: its spelling, 256 units) */
+int e4_ci_lookup(struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, unsigned* type, WCHAR* found);
+
+/* changes (write.c, fileinfo.c) */
+NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
+NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* name, unsigned len);
+NTSTATUS e4_flush_file(e4_fcb* fcb);
+NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit);
+NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write);
+void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action);
+NTSTATUS e4_apply_eas(e4_fcb* fcb, const FILE_FULL_EA_INFORMATION* eas, ULONG len);
+NTSTATUS e4_set_symlink(e4_fcb* fcb, e4_ccb* ccb, const void* rp, ULONG len);
+void e4_vcb_label_changed(e4_vcb* vcb);
+void e4_tick_start(void);
+void e4_tick_stop(void);
 
 /* dispatch routines */
 NTSTATUS e4_fsd_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp);

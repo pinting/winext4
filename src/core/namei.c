@@ -63,6 +63,33 @@ static void dir_link_dec(struct e4_inode *dir) {
         e4_inode_set_links(dir, l - 1);
 }
 
+/* a symlink's target: in i_block when it fits (a fast symlink), else in a block */
+static int write_target(struct e4_tx *h, struct e4_inode *in, const char *target, unsigned tlen) {
+    struct e4_fs *fs = in->fs;
+    struct e4_inode_raw *r = e4_raw(in);
+    if (tlen < sizeof(r->i_block)) {
+        in->flags &= ~E4_EXTENTS_FL;
+        e4_memset(r->i_block, 0, sizeof(r->i_block));
+        e4_memcpy(r->i_block, target, tlen);
+        e4_inode_set_size(in, tlen);
+        return 0;
+    }
+    struct e4_map m;
+    e4_inode_set_size(in, tlen); /* a slow symlink from now on */
+    int err = e4_map_alloc(h, in, 0, 1, false, &m);
+    if (!err) {
+        uint8_t *blk = e4_os_zalloc(fs->block_size);
+        if (!blk)
+            err = E4_ERR_NOMEM;
+        else {
+            e4_memcpy(blk, target, tlen);
+            err = e4_dev_write(fs, m.pblk, 1, blk, 0);
+            e4_os_free(blk);
+        }
+    }
+    return err;
+}
+
 int e4_create(struct e4_inode *dir, const char *name, unsigned len, const struct e4_create_args *a,
               struct e4_inode **out) {
     struct e4_fs *fs = dir->fs;
@@ -101,28 +128,7 @@ int e4_create(struct e4_inode *dir, const char *name, unsigned len, const struct
         break;
     case E4_S_IFLNK:
         e4_inode_set_links(in, 1);
-        if (a->target_len < sizeof(r->i_block)) {
-            /* a fast symlink: the target in i_block */
-            in->flags &= ~E4_EXTENTS_FL;
-            e4_memset(r->i_block, 0, sizeof(r->i_block));
-            e4_memcpy(r->i_block, a->target, a->target_len);
-            e4_inode_set_size(in, a->target_len);
-        } else {
-            struct e4_map m;
-            e4_inode_set_size(in, a->target_len); /* a slow symlink from now on */
-            err = e4_map_alloc(&h, in, 0, 1, false, &m);
-            if (!err) {
-                uint8_t *blk = e4_os_zalloc(fs->block_size);
-                if (!blk)
-                    err = E4_ERR_NOMEM;
-                else {
-                    e4_memcpy(blk, a->target, a->target_len);
-                    err = e4_dev_write(fs, m.pblk, 1, blk, 0);
-                    e4_os_free(blk);
-                }
-            }
-            e4_inode_set_size(in, a->target_len);
-        }
+        err = write_target(&h, in, a->target, a->target_len);
         break;
     case E4_S_IFCHR:
     case E4_S_IFBLK:
@@ -477,4 +483,45 @@ int e4_tick(struct e4_fs *fs) {
     if (!err && e4_commit_due(fs))
         err = e4_commit(fs);
     return err;
+}
+
+/* Turns an empty regular file named name in dir into a symlink to target (Windows makes
+ * symlinks as files first, then sets their reparse point). */
+int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in, const char *target,
+                    unsigned tlen) {
+    struct e4_fs *fs = in->fs;
+    uint32_t found;
+    int err = e4_writable(fs);
+    if (err)
+        return err;
+    if (!e4_is_reg(in) || in->size)
+        return E4_ERR_INVAL;
+    if (in->flags & (E4_INLINE_DATA_FL | E4_IMMUTABLE_FL | E4_APPEND_FL | E4_VERITY_FL | E4_ENCRYPT_FL))
+        return E4_ERR_UNSUPP;
+    if (!tlen || tlen >= fs->block_size || tlen >= 4096)
+        return tlen ? E4_ERR_NAMETOOLONG : E4_ERR_INVAL;
+    err = e4_lookup(dir, name, len, &found, NULL);
+    if (!err && found != in->ino)
+        err = E4_ERR_NOENT;
+    if (err)
+        return err;
+    /* blocks fallocate left behind */
+    err = e4_free_range(in, 0, UINT32_MAX);
+    if (err)
+        return err;
+    struct e4_tx h;
+    err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
+    if (err)
+        return err;
+    in->mode = (uint16_t)(E4_S_IFLNK | 0777);
+    e4_raw(in)->i_mode = in->mode;
+    err = write_target(&h, in, target, tlen);
+    if (!err) {
+        e4_inode_touch(in, E4_T_CTIME);
+        err = e4_inode_write(&h, in);
+    }
+    if (!err)
+        err = e4_dir_set(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
+    int e2 = e4_tx_end(&h);
+    return err ? err : e2;
 }

@@ -1,0 +1,456 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 Dénes Tornyi
+ *
+ * IRP_MJ_WRITE, IRP_MJ_FLUSH_BUFFERS, size changes and the commit thread.
+ *
+ * A cached write allocates the holes it covers at once, as unwritten extents (a full
+ * volume or a quota fails the write itself, never the lazy writer), grows the size Windows
+ * sees and copies into the cache. The paging writes of the cache manager and the memory
+ * manager put the data into those blocks through the core, which converts the extents and
+ * moves the size on disk in the same transaction: until then the blocks read as zeros, so
+ * a crash never shows stale data. Files with block maps (ext2/ext3 style) have no unwritten
+ * extents: their blocks are allocated by the paging writes. Non-cached writes go straight
+ * to the core. */
+
+#include "winext4.h"
+#include "ondisk.h"
+
+static NTSTATUS core_status(int err) {
+    switch (err) {
+    case E4_ERR_NOSPC: return STATUS_DISK_FULL;
+    case E4_ERR_DQUOT: return STATUS_QUOTA_EXCEEDED;
+    case E4_ERR_FBIG: return STATUS_FILE_TOO_LARGE;
+    }
+    return e4_status(err);
+}
+
+/* the largest file size the volume allows (2^32 blocks; 2^32-1 for block maps is close
+ * enough for a quick refusal, the core refuses the rest) */
+static uint64_t max_size(e4_vcb* vcb) {
+    return ((uint64_t)1 << 32) * vcb->block_size - vcb->block_size;
+}
+
+/* whether [off, off+len) has holes (blocks the cache would have to allocate) */
+static bool has_holes(struct e4_inode* in, uint32_t bbits, uint64_t off, uint64_t len) {
+    uint64_t lb = off >> bbits, end = (off + len - 1) >> bbits;
+    while (lb <= end) {
+        struct e4_map m;
+        if (e4_bmap(in, (uint32_t)lb, (uint32_t)min(end - lb + 1, (uint64_t)0x7FFFFFFF), &m) || m.len == 0)
+            return true;
+        if (m.kind == E4_MAP_HOLE)
+            return true;
+        lb += m.len;
+    }
+    return false;
+}
+
+static uint32_t block_bits(e4_vcb* vcb) {
+    uint32_t b = 9;
+    while ((1u << b) < vcb->block_size)
+        b++;
+    return b;
+}
+
+/* allocates the holes of a cached write as unwritten extents */
+static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
+    struct e4_inode* in = fcb->inode;
+    NTSTATUS Status = STATUS_SUCCESS;
+    int err;
+
+    e4_ilock_excl(in);
+    if (has_holes(in, block_bits(fcb->vcb), off, len)) {
+        err = e4_fallocate(in, off, len, E4_FALLOC_KEEP_SIZE);
+        /* block maps can't hold unwritten blocks: the paging write allocates */
+        if (err && err != E4_ERR_UNSUPP)
+            Status = core_status(err);
+    }
+    e4_iunlock(in);
+    return Status;
+}
+
+static void init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
+    CC_FILE_SIZES sizes;
+
+    if (fo->PrivateCacheMap)
+        return;
+    sizes.AllocationSize = fcb->header.AllocationSize;
+    sizes.FileSize = fcb->header.FileSize;
+    sizes.ValidDataLength = fcb->header.ValidDataLength;
+    CcInitializeCacheMap(fo, &sizes, FALSE, &g_e4.cc_callbacks, fcb);
+    CcSetReadAheadGranularity(fo, 64 * 1024);
+}
+
+/* paging writes: the cache manager's and the memory manager's (whole pages, the last
+ * one past the end of the file) */
+static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULONG_PTR* info) {
+    uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
+    size_t done = 0;
+    uint8_t* buf;
+    int err;
+
+    *info = len;
+    if (off >= size)
+        return STATUS_SUCCESS;  /* the tail of the last page */
+    if (!Irp->MdlAddress)
+        return STATUS_INVALID_PARAMETER;
+    buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+    if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    e4_ilock_excl(fcb->inode);
+    err = e4_write(fcb->inode, off, buf, (size_t)min((uint64_t)len, size - off), &done);
+    e4_iunlock(fcb->inode);
+    if (err) {
+        ERR("writing inode %u at %llu failed: %s\n", fcb->ino, (unsigned long long)off, e4_strerror(err));
+        *info = 0;
+        return core_status(err);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fo = sl->FileObject;
+    e4_fcb* fcb = fo ? fo->FsContext : NULL;
+    LARGE_INTEGER off = sl->Parameters.Write.ByteOffset;
+    ULONG len = sl->Parameters.Write.Length;
+    bool paging = (Irp->Flags & IRP_PAGING_IO) != 0;
+    bool nocache = (Irp->Flags & IRP_NOCACHE) != 0;
+    bool to_eof = off.LowPart == FILE_WRITE_TO_END_OF_FILE && off.HighPart == -1;
+    bool grew = false;
+    ULONG_PTR info = 0;
+    NTSTATUS Status = STATUS_SUCCESS;
+    uint64_t end;
+
+    if (sl->MinorFunction & IRP_MN_COMPLETE) {
+        CcMdlWriteComplete(fo, &sl->Parameters.Write.ByteOffset, Irp->MdlAddress);
+        Irp->MdlAddress = NULL;
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    }
+    if (!fcb || fcb->type != E4_NODE_FCB)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if (fcb->is_volume)
+        return e4_volume_io(vcb, Irp, true);
+    if (vcb->flags & VCB_READONLY)
+        return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
+    if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
+        return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+    if (fcb->attr.encrypted || (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL)))
+        return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
+    if (len == 0)
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+
+    if (paging) {
+        if (off.QuadPart < 0)
+            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+        Status = paging_write(fcb, Irp, (uint64_t)off.QuadPart, len, &info);
+        return e4_complete(Irp, Status, info);
+    }
+
+    if (!FsRtlCheckLockForWriteAccess(&fcb->lock, Irp))
+        return e4_complete(Irp, STATUS_FILE_LOCK_CONFLICT, 0);
+
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    if (to_eof)
+        off = fcb->header.FileSize;
+    else if (off.LowPart == FILE_USE_FILE_POINTER_POSITION && off.HighPart == -1)
+        off = fo->CurrentByteOffset;
+    if (off.QuadPart < 0) {
+        Status = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+    /* append-only files take writes at their end only */
+    if ((fcb->attr.flags & E4_APPEND_FL) && off.QuadPart != fcb->header.FileSize.QuadPart) {
+        Status = STATUS_ACCESS_DENIED;
+        goto out;
+    }
+    end = (uint64_t)off.QuadPart + len;
+    if (end > max_size(vcb)) {
+        Status = STATUS_DISK_FULL;
+        goto out;
+    }
+
+    if (!nocache) {
+        void* buf;
+
+        Status = prealloc(fcb, (uint64_t)off.QuadPart, len);
+        if (!NT_SUCCESS(Status))
+            goto out;
+        if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
+            ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+            e4_fcb_set_size(fcb, fo, end);
+            ExReleaseResourceLite(&fcb->paging);
+            grew = true;
+        }
+        init_cache(fcb, fo);
+        if (sl->MinorFunction & IRP_MN_MDL) {
+            CcPrepareMdlWrite(fo, &off, len, &Irp->MdlAddress, &Irp->IoStatus);
+            Status = Irp->IoStatus.Status;
+            info = Irp->IoStatus.Information;
+        } else {
+            buf = e4_user_buffer(Irp);
+            if (!buf) {
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                goto out;
+            }
+            if (!CcCopyWrite(fo, &off, len, TRUE, buf))
+                Status = STATUS_UNSUCCESSFUL;
+            else
+                info = len;
+        }
+        /* write-through: the data went to disk with the copy, the metadata goes now */
+        if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH)) {
+            int err = e4_commit(vcb->fs);
+            if (err)
+                Status = core_status(err);
+        }
+    } else {
+        uint8_t* buf;
+        size_t done = 0;
+        IO_STATUS_BLOCK iosb;
+        int err;
+
+        if (((uint64_t)off.QuadPart | len) & (vcb->kdev.sector - 1)) {
+            Status = STATUS_INVALID_PARAMETER;
+            goto out;
+        }
+        /* cached copies of the range go to disk first, then away */
+        if (fcb->sop.DataSectionObject) {
+            CcFlushCache(&fcb->sop, &off, len, &iosb);
+            if (!NT_SUCCESS(iosb.Status)) {
+                Status = iosb.Status;
+                goto out;
+            }
+            ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+            CcPurgeCacheSection(&fcb->sop, &off, len, FALSE);
+            ExReleaseResourceLite(&fcb->paging);
+        }
+        buf = Irp->MdlAddress ? MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute)
+                              : NULL;
+        if (!buf) {
+            Status = Irp->MdlAddress ? STATUS_INSUFFICIENT_RESOURCES : STATUS_INVALID_PARAMETER;
+            goto out;
+        }
+        e4_ilock_excl(fcb->inode);
+        err = e4_write(fcb->inode, (uint64_t)off.QuadPart, buf, len, &done);
+        e4_iunlock(fcb->inode);
+        if (err) {
+            Status = core_status(err);
+            goto out;
+        }
+        info = done;
+        if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
+            ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+            e4_fcb_set_size(fcb, fo, end);
+            ExReleaseResourceLite(&fcb->paging);
+            grew = true;
+        }
+        if (fo->Flags & FO_WRITE_THROUGH) {
+            err = e4_commit(vcb->fs);
+            if (err)
+                Status = core_status(err);
+        }
+    }
+
+    if (NT_SUCCESS(Status)) {
+        if (fo->Flags & FO_SYNCHRONOUS_IO)
+            fo->CurrentByteOffset.QuadPart = off.QuadPart + (LONGLONG)info;
+        fo->Flags |= FO_FILE_MODIFIED;
+        if (grew)
+            fo->Flags |= FO_FILE_SIZE_CHANGED;
+    }
+out:
+    e4_fcb_refresh(fcb);
+    ExReleaseResourceLite(&fcb->main);
+    return e4_complete(Irp, Status, NT_SUCCESS(Status) ? info : 0);
+}
+
+/* ------------------------------------------------------------------------
+ * Size changes, unlinking
+ * ------------------------------------------------------------------------ */
+
+/* SetEndOfFile and overwrites; main held exclusively */
+NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
+    uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
+    LARGE_INTEGER ls;
+    NTSTATUS Status = STATUS_SUCCESS;
+    int err;
+
+    if (size > max_size(fcb->vcb))
+        return STATUS_DISK_FULL;
+    ls.QuadPart = (LONGLONG)size;
+    if (size < old && !MmCanFileBeTruncated(&fcb->sop, &ls))
+        return STATUS_USER_MAPPED_FILE;
+    ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+    /* the cache lets go of the pages past a smaller size first */
+    if (size < old)
+        e4_fcb_set_size(fcb, fo, size);
+    e4_ilock_excl(fcb->inode);
+    err = e4_truncate(fcb->inode, size);
+    e4_iunlock(fcb->inode);
+    if (err) {
+        Status = core_status(err);
+        if (size < old)
+            e4_fcb_set_size(fcb, fo, old);
+    } else if (size >= old)
+        e4_fcb_set_size(fcb, fo, size);
+    ExReleaseResourceLite(&fcb->paging);
+    e4_fcb_refresh(fcb);
+    return Status;
+}
+
+/* removes the name (parent, name) of fcb's inode */
+NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* name, unsigned len) {
+    struct e4_inode* dir;
+    int err;
+
+    if (!parent)
+        return STATUS_INVALID_PARAMETER;
+    ExAcquireResourceSharedLite(&vcb->ns, TRUE);
+    err = e4_iget(vcb->fs, parent, &dir);
+    if (!err) {
+        e4_ilock_excl(dir);
+        e4_ilock_excl(fcb->inode);
+        err = e4_unlink(dir, name, len, fcb->inode);
+        e4_iunlock(fcb->inode);
+        e4_iunlock(dir);
+        e4_iput(dir);
+    }
+    ExReleaseResourceLite(&vcb->ns);
+    e4_fcb_refresh(fcb);
+    if (err)
+        return err == E4_ERR_NOTEMPTY ? STATUS_DIRECTORY_NOT_EMPTY : core_status(err);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------------
+ * Flushing
+ * ------------------------------------------------------------------------ */
+
+NTSTATUS e4_flush_file(e4_fcb* fcb) {
+    IO_STATUS_BLOCK iosb;
+
+    iosb.Status = STATUS_SUCCESS;
+    if (fcb->sop.DataSectionObject) {
+        ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+        CcFlushCache(&fcb->sop, NULL, 0, &iosb);
+        ExReleaseResourceLite(&fcb->main);
+    }
+    return iosb.Status;
+}
+
+/* every file's cached data, then (commit) the metadata and the device's cache */
+NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit) {
+    LIST_ENTRY* le;
+    e4_fcb** list = NULL;
+    ULONG n = 0, max = 0, i;
+    NTSTATUS Status = STATUS_SUCCESS, s;
+
+    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
+    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink)
+        max++;
+    if (max)
+        list = e4_alloc(PagedPool, max * sizeof(*list));
+    for (le = vcb->fcbs.Flink; list && le != &vcb->fcbs; le = le->Flink) {
+        e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
+        if (!fcb->is_volume && fcb->sop.DataSectionObject) {
+            fcb->refs++;
+            list[n++] = fcb;
+        }
+    }
+    ExReleaseResourceLite(&vcb->resource);
+    for (i = 0; i < n; i++) {
+        s = e4_flush_file(list[i]);
+        if (!NT_SUCCESS(s) && NT_SUCCESS(Status))
+            Status = s;
+        e4_fcb_put(list[i]);
+    }
+    e4_free(list);
+    if (commit && !(vcb->flags & VCB_READONLY)) {
+        int err = e4_commit(vcb->fs);
+        if (!err)
+            err = e4_os_flush(&vcb->kdev);
+        if (err && NT_SUCCESS(Status))
+            Status = core_status(err);
+    }
+    return Status;
+}
+
+NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    e4_fcb* fcb = sl->FileObject ? sl->FileObject->FsContext : NULL;
+    NTSTATUS Status;
+    int err;
+
+    if (vcb->flags & VCB_READONLY)
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    if (!fcb || fcb->type != E4_NODE_FCB)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if (fcb->is_volume)
+        return e4_complete(Irp, e4_flush_volume(vcb, true), 0);
+    Status = e4_flush_file(fcb);
+    if (NT_SUCCESS(Status)) {
+        /* the metadata, and the device's cache (overwrites in place need no transaction) */
+        err = e4_commit(vcb->fs);
+        if (!err)
+            err = e4_os_flush(&vcb->kdev);
+        if (err)
+            Status = core_status(err);
+    }
+    return e4_complete(Irp, Status, 0);
+}
+
+/* ------------------------------------------------------------------------
+ * The commit thread: e4_tick about once a second on every writable volume
+ * ------------------------------------------------------------------------ */
+
+static KEVENT tick_stop;
+static PVOID tick_thread;
+
+static void __stdcall tick_main(PVOID ctx) {
+    LARGE_INTEGER timeout;
+
+    UNREFERENCED_PARAMETER(ctx);
+    timeout.QuadPart = -10000000LL; /* 1 s */
+    while (KeWaitForSingleObject(&tick_stop, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT) {
+        LIST_ENTRY* le;
+
+        e4_lock_global_shared();
+        for (le = g_e4.vcbs.Flink; le != &g_e4.vcbs; le = le->Flink) {
+            e4_vcb* vcb = CONTAINING_RECORD(le, e4_vcb, list);
+            int err;
+
+            if (vcb->flags & (VCB_DISMOUNTED | VCB_READONLY | VCB_LOCKED | VCB_SHUTDOWN))
+                continue;
+            err = e4_tick(vcb->fs);
+            if (err && e4_readonly(vcb->fs)) {
+                ERR("the volume went read-only: %s\n", e4_strerror(err));
+                vcb->flags |= VCB_READONLY;
+            }
+        }
+        e4_unlock_global();
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+void e4_tick_start(void) {
+    HANDLE h;
+    NTSTATUS Status;
+
+    KeInitializeEvent(&tick_stop, NotificationEvent, FALSE);
+    Status = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, tick_main, NULL);
+    if (!NT_SUCCESS(Status)) {
+        ERR("commit thread: %08lx\n", Status);
+        return;
+    }
+    ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, NULL, KernelMode, &tick_thread, NULL);
+    ZwClose(h);
+}
+
+void e4_tick_stop(void) {
+    if (!tick_thread)
+        return;
+    KeSetEvent(&tick_stop, IO_NO_INCREMENT, FALSE);
+    KeWaitForSingleObject(tick_thread, Executive, KernelMode, FALSE, NULL);
+    ObDereferenceObject(tick_thread);
+    tick_thread = NULL;
+}

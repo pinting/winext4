@@ -281,6 +281,127 @@ out:
     return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? used : 0);
 }
 
+/* applies a FILE_FULL_EA_INFORMATION list (already validated): an empty value removes
+ * the EA, names match case-insensitively (as on Windows); $LXUID, $LXGID and $LXMOD
+ * change the owner and the permissions */
+NTSTATUS e4_apply_eas(e4_fcb* fcb, const FILE_FULL_EA_INFORMATION* eas, ULONG len) {
+    struct collect c = { 0 };
+    struct e4_setattr sa;
+    const uint8_t* p = (const uint8_t*)eas;
+    ULONG off = 0;
+    NTSTATUS Status = STATUS_SUCCESS;
+    int err = 0;
+
+    if (fcb->attr.encrypted)
+        return STATUS_ACCESS_DENIED;
+    c.e = e4_alloc(PagedPool, MAX_EAS * sizeof(struct ea_ent));
+    if (!c.e)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(&sa, sizeof(sa));
+
+    e4_ilock_excl(fcb->inode);
+    err = e4_xattr_list(fcb->inode, collect_one, &c);
+    for (;;) {
+        const FILE_FULL_EA_INFORMATION* e = (const FILE_FULL_EA_INFORMATION*)(p + off);
+        const char* name = e->EaName;
+        unsigned nlen = e->EaNameLength;
+        const uint8_t* val = (const uint8_t*)e->EaName + nlen + 1;
+        ULONG vlen = e->EaValueLength, i;
+
+        if (err)
+            break;
+        if (off + FIELD_OFFSET(FILE_FULL_EA_INFORMATION, EaName) > len) {
+            Status = STATUS_EA_LIST_INCONSISTENT;
+            break;
+        }
+        if (name_eq(name, nlen, "$LXUID", 6) || name_eq(name, nlen, "$LXGID", 6) || name_eq(name, nlen, "$LXMOD", 6)) {
+            ULONG v;
+            if (vlen != 4) {
+                Status = STATUS_INVALID_EA_NAME;
+                break;
+            }
+            RtlCopyMemory(&v, val, 4);
+            if (name[3] == 'U' || name[3] == 'u') {
+                sa.uid = v;
+                sa.mask |= E4_SET_UID;
+            } else if (name[3] == 'G' || name[3] == 'g') {
+                sa.gid = v;
+                sa.mask |= E4_SET_GID;
+            } else {
+                sa.mode = (uint16_t)(v & 07777);
+                sa.mask |= E4_SET_MODE;
+            }
+        } else if (name_eq(name, nlen, "$LXDEV", 6)) {
+            /* device numbers are given at creation, by mknod */
+        } else if (!valid_ea_name(name, nlen)) {
+            Status = STATUS_INVALID_EA_NAME;
+            break;
+        } else {
+            /* the old spelling goes */
+            for (i = 0; i < c.n && !err; i++) {
+                if (!c.e[i].nlen || !name_eq(c.e[i].name, c.e[i].nlen, name, nlen))
+                    continue;
+                if (vlen && c.e[i].nlen == nlen && RtlEqualMemory(c.e[i].name, name, nlen))
+                    continue;   /* replaced in place below */
+                err = e4_xattr_set(fcb->inode, E4_XATTR_INDEX_USER, c.e[i].name, c.e[i].nlen, NULL, 0, 0);
+                if (err == E4_ERR_NODATA)
+                    err = 0;
+                c.e[i].nlen = 0;
+            }
+            if (!err && vlen)
+                err = e4_xattr_set(fcb->inode, E4_XATTR_INDEX_USER, name, nlen, val, vlen, 0);
+            if (!err && vlen && c.n < MAX_EAS) {
+                bool known = false;
+                for (i = 0; i < c.n; i++)
+                    if (c.e[i].nlen == nlen && RtlEqualMemory(c.e[i].name, name, nlen))
+                        known = true;
+                if (!known) {
+                    RtlCopyMemory(c.e[c.n].name, name, nlen);
+                    c.e[c.n].nlen = (UCHAR)nlen;
+                    c.n++;
+                }
+            }
+        }
+        if (!e->NextEntryOffset)
+            break;
+        off += e->NextEntryOffset;
+    }
+    if (!err && NT_SUCCESS(Status) && sa.mask) {
+        e4_now(&sa.ctime);
+        sa.mask |= E4_SET_CTIME;
+        err = e4_setattr(fcb->inode, &sa);
+    }
+    e4_iunlock(fcb->inode);
+    e4_free(c.e);
+    e4_fcb_refresh(fcb);
+    if (err)
+        return err == E4_ERR_NOSPC ? STATUS_DISK_FULL : err == E4_ERR_RANGE ? STATUS_EA_TOO_LARGE : e4_status(err);
+    return Status;
+}
+
 NTSTATUS e4_set_ea(e4_vcb* vcb, PIRP Irp) {
-    return e4_complete(Irp, (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_NOT_IMPLEMENTED, 0);
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fo = sl->FileObject;
+    e4_fcb* fcb = fo ? fo->FsContext : NULL;
+    e4_ccb* ccb = fo ? fo->FsContext2 : NULL;
+    ULONG len = sl->Parameters.SetEa.Length, bad = 0;
+    void* buf;
+    NTSTATUS Status;
+
+    if (vcb->flags & VCB_READONLY)
+        return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
+    if (!fcb || fcb->type != E4_NODE_FCB || !fcb->inode)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    buf = e4_user_buffer(Irp);
+    if (!buf || !len)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    Status = IoCheckEaBufferValidity(buf, len, &bad);
+    if (!NT_SUCCESS(Status))
+        return e4_complete(Irp, Status, bad);
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    Status = e4_apply_eas(fcb, buf, len);
+    ExReleaseResourceLite(&fcb->main);
+    if (NT_SUCCESS(Status) && ccb)
+        e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_EA, FILE_ACTION_MODIFIED);
+    return e4_complete(Irp, Status, 0);
 }

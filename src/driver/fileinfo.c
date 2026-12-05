@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * IRP_MJ_QUERY_INFORMATION and IRP_MJ_SET_INFORMATION. */
+ * IRP_MJ_QUERY_INFORMATION (setting: setinfo.c). */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -54,11 +54,11 @@ static void fill_standard(e4_fcb* fcb, FILE_STANDARD_INFORMATION* s) {
         return;
     }
     if (!fcb->is_dir) {
-        s->EndOfFile.QuadPart = (LONGLONG)fcb->attr.size;
-        s->AllocationSize.QuadPart = (LONGLONG)fcb->attr.alloc_bytes;
+        s->EndOfFile = fcb->header.FileSize;
+        s->AllocationSize.QuadPart = (LONGLONG)e4_fcb_alloc_size(fcb);
     }
     s->NumberOfLinks = e4_fcb_links(fcb);
-    s->DeletePending = FALSE;
+    s->DeletePending = fcb->delete_pending;
     s->Directory = fcb->is_dir;
 }
 
@@ -238,8 +238,8 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
         RtlInitUnicodeString(&data, L"::$DATA");
         s->NextEntryOffset = 0;
         s->StreamNameLength = data.Length;
-        s->StreamSize.QuadPart = (LONGLONG)fcb->attr.size;
-        s->StreamAllocationSize.QuadPart = (LONGLONG)fcb->attr.alloc_bytes;
+        s->StreamSize = fcb->header.FileSize;
+        s->StreamAllocationSize.QuadPart = (LONGLONG)e4_fcb_alloc_size(fcb);
         Status = put_name(s, FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName), len, s->StreamName, &data, &used);
         break;
     }
@@ -332,28 +332,4 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
     }
     ExReleaseResourceLite(&fcb->main);
     return e4_complete(Irp, Status, NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW ? used : 0);
-}
-
-NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
-    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    PFILE_OBJECT fo = sl->FileObject;
-    e4_fcb* fcb = fo ? fo->FsContext : NULL;
-
-    if (!fcb || fcb->type != E4_NODE_FCB)
-        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-
-    if (sl->Parameters.SetFile.FileInformationClass == FilePositionInformation) {
-        FILE_POSITION_INFORMATION* p = Irp->AssociatedIrp.SystemBuffer;
-
-        if (sl->Parameters.SetFile.Length < sizeof(*p))
-            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
-        if (p->CurrentByteOffset.QuadPart < 0 ||
-            ((fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) && (p->CurrentByteOffset.QuadPart & (vcb->kdev.sector - 1))))
-            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-        fo->CurrentByteOffset = p->CurrentByteOffset;
-        return e4_complete(Irp, STATUS_SUCCESS, 0);
-    }
-    if (vcb->flags & VCB_READONLY)
-        return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
-    return e4_complete(Irp, STATUS_NOT_IMPLEMENTED, 0);
 }

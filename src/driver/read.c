@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * IRP_MJ_READ and IRP_MJ_WRITE. Cached reads go through the cache manager; its paging
+ * IRP_MJ_READ (writes: write.c). Cached reads go through the cache manager; its paging
  * reads, and non-cached reads, through the core (e4_read: extents, holes, inline data,
  * blocks replayed from the journal into memory). Reads of the volume itself go to the
  * device under it. */
@@ -17,7 +17,7 @@ static NTSTATUS fwd_done(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
 }
 
 /* I/O on the volume itself (DASD): straight to the device, synchronously */
-static NTSTATUS volume_io(e4_vcb* vcb, PIRP Irp, bool write) {
+NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
     LARGE_INTEGER off = write ? sl->Parameters.Write.ByteOffset : sl->Parameters.Read.ByteOffset;
@@ -111,7 +111,7 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
     if (!fcb || fcb->type != E4_NODE_FCB)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (fcb->is_volume)
-        return volume_io(vcb, Irp, false);
+        return e4_volume_io(vcb, Irp, false);
     if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
         return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);    /* directories, links, devices */
     if (fcb->attr.encrypted)
@@ -181,20 +181,6 @@ out:
     if (locked)
         ExReleaseResourceLite(&fcb->main);
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? info : 0);
-}
-
-NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
-    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    e4_fcb* fcb = sl->FileObject ? sl->FileObject->FsContext : NULL;
-
-    if (sl->MinorFunction & IRP_MN_COMPLETE) {
-        CcMdlWriteComplete(sl->FileObject, &sl->Parameters.Write.ByteOffset, Irp->MdlAddress);
-        Irp->MdlAddress = NULL;
-        return e4_complete(Irp, STATUS_SUCCESS, 0);
-    }
-    if (fcb && fcb->type == E4_NODE_FCB && fcb->is_volume)
-        return volume_io(vcb, Irp, true);
-    return e4_complete(Irp, (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_NOT_IMPLEMENTED, 0);
 }
 
 /* ------------------------------------------------------------------------

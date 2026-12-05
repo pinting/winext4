@@ -130,5 +130,36 @@ NTSTATUS e4_query_volume(e4_vcb* vcb, PIRP Irp) {
 }
 
 NTSTATUS e4_set_volume(e4_vcb* vcb, PIRP Irp) {
-    return e4_complete(Irp, (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_NOT_IMPLEMENTED, 0);
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    FILE_FS_LABEL_INFORMATION* l = Irp->AssociatedIrp.SystemBuffer;
+    ULONG len = sl->Parameters.SetVolume.Length;
+    char label[64];
+    unsigned n = 0;
+    ULONG i, units;
+    int r;
+
+    if (vcb->flags & VCB_READONLY)
+        return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
+    if (sl->Parameters.SetVolume.FsInformationClass != FileFsLabelInformation)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if (!l || len < FIELD_OFFSET(FILE_FS_LABEL_INFORMATION, VolumeLabel) ||
+        l->VolumeLabelLength > len - FIELD_OFFSET(FILE_FS_LABEL_INFORMATION, VolumeLabel) || (l->VolumeLabelLength & 1))
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    /* 16 bytes of UTF-8 at most */
+    units = l->VolumeLabelLength / sizeof(WCHAR);
+    for (i = 0; i < units; i++) {
+        if (l->VolumeLabel[i] < 0x20 || l->VolumeLabel[i] == L'\\' || l->VolumeLabel[i] == L'/')
+            return e4_complete(Irp, STATUS_INVALID_VOLUME_LABEL, 0);
+    }
+    if (units) {
+        r = e4_name_from_utf16((const uint16_t*)l->VolumeLabel, units, label, sizeof(label));
+        if (r < 0 || r > 16)
+            return e4_complete(Irp, STATUS_INVALID_VOLUME_LABEL, 0);
+        n = (unsigned)r;
+    }
+    r = e4_set_label(vcb->fs, label, n);
+    if (r)
+        return e4_complete(Irp, e4_status(r), 0);
+    e4_vcb_label_changed(vcb);
+    return e4_complete(Irp, STATUS_SUCCESS, 0);
 }
