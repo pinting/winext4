@@ -191,6 +191,50 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
     if (!FsRtlCheckLockForWriteAccess(&fcb->lock, Irp))
         return e4_complete(Irp, STATUS_FILE_LOCK_CONFLICT, 0);
 
+    /* Concurrent direct I/O fast path: non-cached, block-aligned, non-extending overwrite
+     * of an uncached file runs under shared locks with FUA writes (no journal commit). */
+    if (nocache && !to_eof && !(fcb->attr.flags & E4_APPEND_FL) && Irp->MdlAddress) {
+        LARGE_INTEGER foff = off;
+        if (foff.LowPart == FILE_USE_FILE_POINTER_POSITION && foff.HighPart == -1)
+            foff = fo->CurrentByteOffset;
+        if (foff.QuadPart >= 0 && (((uint64_t)foff.QuadPart | len) & (vcb->block_size - 1)) == 0) {
+            ExAcquireResourceSharedLite(&fcb->main, TRUE);
+            if (!fcb->sop.DataSectionObject && !(fcb->attr.flags & E4_INLINE_DATA_FL) &&
+                (uint64_t)foff.QuadPart <= (uint64_t)fcb->header.FileSize.QuadPart &&
+                (uint64_t)len <= (uint64_t)fcb->header.FileSize.QuadPart - (uint64_t)foff.QuadPart) {
+                uint8_t* buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+                if (!buf) {
+                    ExReleaseResourceLite(&fcb->main);
+                    return e4_complete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+                }
+                if ((fo->Flags & FO_WRITE_THROUGH) && e4_commit_pending(vcb->fs)) {
+                    int cerr = e4_commit(vcb->fs);
+                    if (cerr) {
+                        ExReleaseResourceLite(&fcb->main);
+                        return e4_complete(Irp, core_status(cerr), 0);
+                    }
+                }
+                size_t done = 0;
+                unsigned io_flags = (fo->Flags & FO_WRITE_THROUGH) ? E4_IO_FUA : 0;
+                e4_ilock_shared(fcb->inode);
+                int err = e4_write_inplace(fcb->inode, (uint64_t)foff.QuadPart, buf, len, io_flags, &done);
+                e4_iunlock(fcb->inode);
+                if (err != E4_ERR_UNSUPP) {
+                    Status = err ? core_status(err) : STATUS_SUCCESS;
+                    info = err ? 0 : done;
+                    if (NT_SUCCESS(Status)) {
+                        if (fo->Flags & FO_SYNCHRONOUS_IO)
+                            fo->CurrentByteOffset.QuadPart = foff.QuadPart + (LONGLONG)info;
+                        fo->Flags |= FO_FILE_MODIFIED;
+                    }
+                    ExReleaseResourceLite(&fcb->main);
+                    return e4_complete(Irp, Status, info);
+                }
+            }
+            ExReleaseResourceLite(&fcb->main);
+        }
+    }
+
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     if (to_eof)
         off = fcb->header.FileSize;

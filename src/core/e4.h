@@ -217,6 +217,11 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
                     unsigned tlen);
 /* writes data, allocating and growing the file; *done bytes written */
 int e4_write(struct e4_inode *inode, uint64_t off, const void *buf, size_t len, size_t *done);
+/* Direct in-place overwrite of already-allocated E4_MAP_DATA blocks (block-aligned, within
+ * i_size, no inline data). Safe with e4_ilock_shared; returns E4_ERR_UNSUPP if any block
+ * needs allocation, extent conversion, or size change. */
+int e4_write_inplace(struct e4_inode *inode, uint64_t off, const void *buf, size_t len, unsigned io_flags,
+                     size_t *done);
 int e4_truncate(struct e4_inode *inode, uint64_t size);
 #define E4_FALLOC_KEEP_SIZE 1   /* allocate without growing the size */
 #define E4_FALLOC_PUNCH     2   /* free the range (keeps the size) */
