@@ -249,9 +249,10 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
         }
         if (!NT_SUCCESS(Status))
             goto out;
-        /* write-through: the data went to disk with the copy, the metadata goes now */
+        /* write-through: the data went to disk with the copy, the metadata and device cache go now */
         if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH)) {
-            int err = e4_commit(vcb->fs);
+            bool dirty = e4_commit_pending(vcb->fs);
+            int err = dirty ? e4_commit(vcb->fs) : e4_os_flush(&vcb->kdev);
             if (err)
                 Status = core_status(err);
         }
@@ -300,7 +301,8 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
             grew = true;
         }
         if (fo->Flags & FO_WRITE_THROUGH) {
-            err = e4_commit(vcb->fs);
+            bool dirty = e4_commit_pending(vcb->fs);
+            err = dirty ? e4_commit(vcb->fs) : e4_os_flush(&vcb->kdev);
             if (err)
                 Status = core_status(err);
         }

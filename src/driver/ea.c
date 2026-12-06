@@ -201,6 +201,8 @@ NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp) {
     }
 
     __try {
+        if (len && !Irp->MdlAddress && Irp->RequestorMode != KernelMode)
+            ProbeForWrite(out, len, 1);
         if (!NT_SUCCESS(Status)) {
         } else if (list) {
             /* by name: each one asked for, empty if missing */
@@ -386,7 +388,8 @@ NTSTATUS e4_set_ea(e4_vcb* vcb, PIRP Irp) {
     e4_ccb* ccb = fo ? fo->FsContext2 : NULL;
     ULONG len = sl->Parameters.SetEa.Length, bad = 0;
     void* buf;
-    NTSTATUS Status;
+    void* kbuf = NULL;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     if (vcb->flags & VCB_READONLY)
         return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
@@ -395,12 +398,31 @@ NTSTATUS e4_set_ea(e4_vcb* vcb, PIRP Irp) {
     buf = e4_user_buffer(Irp);
     if (!buf || !len)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if (!Irp->MdlAddress && Irp->RequestorMode != KernelMode) {
+        kbuf = e4_alloc(PagedPool, len);
+        if (!kbuf)
+            return e4_complete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+        __try {
+            ProbeForRead(buf, len, 1);
+            RtlCopyMemory(kbuf, buf, len);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Status = GetExceptionCode();
+        }
+        if (!NT_SUCCESS(Status)) {
+            e4_free(kbuf);
+            return e4_complete(Irp, Status, 0);
+        }
+        buf = kbuf;
+    }
     Status = IoCheckEaBufferValidity(buf, len, &bad);
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status)) {
+        e4_free(kbuf);
         return e4_complete(Irp, Status, bad);
+    }
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     Status = e4_apply_eas(fcb, buf, len);
     ExReleaseResourceLite(&fcb->main);
+    e4_free(kbuf);
     if (NT_SUCCESS(Status) && ccb)
         e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_EA, FILE_ACTION_MODIFIED);
     return e4_complete(Irp, Status, 0);

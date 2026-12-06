@@ -569,6 +569,13 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
             goto fail;
         }
         geometry(fs);
+        if (!fs->readonly) {
+            fs->sb.s_feature_incompat &= ~E4_INCOMPAT_RECOVER;
+            fs->incompat &= ~E4_INCOMPAT_RECOVER;
+            err = e4_super_write(fs);
+            if (err)
+                goto fail;
+        }
         gdt_release(fs);
         e4_bc_shrink(fs, true);
         err = gdt_load(fs, why, why_len);

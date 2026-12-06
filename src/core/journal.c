@@ -462,11 +462,6 @@ done:
         err = jmap(&j, 0, &p);
         if (!err)
             err = e4_dev_write(fs, p, 1, j.buf, E4_IO_FUA);
-        if (err)
-            goto out;
-        fs->sb.s_feature_incompat &= ~E4_INCOMPAT_RECOVER;
-        fs->incompat &= ~E4_INCOMPAT_RECOVER;
-        err = e4_super_write(fs);
     }
 out:
     e4_os_free(j.rv.blk);

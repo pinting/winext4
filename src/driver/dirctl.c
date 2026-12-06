@@ -294,10 +294,20 @@ static NTSTATUS query_directory(e4_vcb* vcb, PIRP Irp) {
     }
 
     e4_ilock_shared(fcb->inode);
-    err = e4_readdir(fcb->inode, ccb->cookie, fill, &c);
+    Status = STATUS_SUCCESS;
+    err = 0;
+    __try {
+        if (!Irp->MdlAddress && Irp->RequestorMode != KernelMode)
+            ProbeForWrite(c.buf, c.len, 1);
+        err = e4_readdir(fcb->inode, ccb->cookie, fill, &c);
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        Status = GetExceptionCode();
+    }
     e4_iunlock(fcb->inode);
     e4_free(c.name);
 
+    if (!NT_SUCCESS(Status))
+        goto out;
     if (err < 0) {
         Status = e4_status(err);
         goto out;

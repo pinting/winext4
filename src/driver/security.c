@@ -101,7 +101,7 @@ NTSTATUS e4_query_security(e4_vcb* vcb, PIRP Irp) {
     }
 
     if (len < off)
-        return e4_complete(Irp, STATUS_BUFFER_OVERFLOW, off);
+        return e4_complete(Irp, STATUS_BUFFER_TOO_SMALL, off);
     out = e4_user_buffer(Irp);
     if (!out)
         return e4_complete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
