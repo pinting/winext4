@@ -138,6 +138,8 @@ static NTSTATUS mount_volume(PIRP Irp) {
         return STATUS_UNRECOGNIZED_VOLUME;  /* being torn down */
     if (g_e4.shutting_down)
         return STATUS_UNRECOGNIZED_VOLUME;
+    if (vpb->Flags & VPB_LOCKED)
+        return STATUS_ACCESS_DENIED;
 
     Status = query_device(target, &length, &sector, &writable, &removable);
     if (!NT_SUCCESS(Status))
