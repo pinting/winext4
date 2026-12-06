@@ -436,6 +436,42 @@ bool e4_vcb_check_free(e4_vcb* vcb) {
     return true;
 }
 
+/* Evicts any deleted FCBs still waiting for Cc/Mm's IRP_MJ_CLOSE so the orphan list is
+ * empty before leaving the volume clean. */
+static void evict_deleted(e4_vcb* vcb) {
+    LIST_ENTRY* le;
+    e4_fcb** list;
+    ULONG n = 0, i, max = 0;
+
+    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
+    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink)
+        max++;
+    list = max ? e4_alloc(PagedPool, max * sizeof(*list)) : NULL;
+    if (list) {
+        for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink) {
+            e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
+            if (!fcb->is_volume && fcb->deleted && fcb->inode) {
+                fcb->refs++;
+                list[n++] = fcb;
+            }
+        }
+    }
+    ExReleaseResourceLite(&vcb->resource);
+
+    for (i = 0; i < n; i++) {
+        e4_fcb* fcb = list[i];
+        struct e4_inode* in;
+        ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+        in = fcb->inode;
+        fcb->inode = NULL;
+        ExReleaseResourceLite(&fcb->main);
+        if (in)
+            e4_iput(in);
+        e4_fcb_put(fcb);
+    }
+    e4_free(list);
+}
+
 /* Takes the volume off its device: new opens mount anew, open files fail from now on. */
 NTSTATUS e4_dismount(e4_vcb* vcb, bool force) {
     PVPB newvpb = NULL;
@@ -452,6 +488,7 @@ NTSTATUS e4_dismount(e4_vcb* vcb, bool force) {
     if (!(vcb->flags & VCB_READONLY) && vcb->fs) {
         int err;
         e4_flush_volume(vcb, false);
+        evict_deleted(vcb);
         err = e4_shutdown(vcb->fs);
         if (err)
             ERR("dismount: leaving the volume clean failed: %s\n", e4_strerror(err));
@@ -642,6 +679,7 @@ void e4_shutdown_all(void) {
         if (vcb->flags & (VCB_DISMOUNTED | VCB_READONLY))
             continue;
         e4_flush_volume(vcb, false);
+        evict_deleted(vcb);
         err = e4_shutdown(vcb->fs);
         vcb->flags |= VCB_SHUTDOWN | VCB_READONLY;
         if (err)

@@ -108,7 +108,16 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
             if (!NT_SUCCESS(iosb.Status))
                 WARN("writing inode %u at close failed: %08lx\n", fcb->ino, iosb.Status);
         }
+        if (fcb->handles == 0 && fcb->deleted && !fcb->sop.DataSectionObject && !fcb->sop.ImageSectionObject && fcb->inode) {
+            struct e4_inode* in = fcb->inode;
+            fcb->inode = NULL;
+            e4_iput(in);
+        }
         CcUninitializeCacheMap(fo, (fcb->deleted && fcb->handles == 0) ? &zero : NULL, NULL);
+    } else if (fcb->is_dir && fcb->handles == 0 && fcb->deleted && fcb->inode) {
+        struct e4_inode* in = fcb->inode;
+        fcb->inode = NULL;
+        e4_iput(in);
     }
     ExReleaseResourceLite(&fcb->main);
 

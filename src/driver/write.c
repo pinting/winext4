@@ -129,8 +129,8 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
     int err;
 
     *info = len;
-    if (off >= size)
-        return STATUS_SUCCESS;  /* the tail of the last page */
+    if (!fcb->inode || off >= size)
+        return STATUS_SUCCESS;  /* deleted or the tail of the last page */
     if (!Irp->MdlAddress)
         return STATUS_INVALID_PARAMETER;
     buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
@@ -170,6 +170,8 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (fcb->is_volume)
         return e4_volume_io(vcb, Irp, true);
+    if (!fcb->inode)
+        return e4_complete(Irp, STATUS_FILE_DELETED, 0);
     if (vcb->flags & VCB_READONLY)
         return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
     if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)

@@ -745,21 +745,33 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
         goto fail;
 
     /* on the list before the exclusive open: that open mounts, and the file system must
-     * see this device as taken */
-    e4_lock_global_excl();
-    Status = STATUS_SUCCESS;
-    for (le = g_e4.voldevs.Flink; le != &g_e4.voldevs; le = le->Flink) {
-        e4_voldev* v = CONTAINING_RECORD(le, e4_voldev, list);
-        if (v->lower_base == vd->lower_base)
-            Status = STATUS_DEVICE_BUSY;
-        else if (RtlCompareMemory(v->uuid, vd->uuid, 16) == 16)
-            Status = STATUS_OBJECT_NAME_COLLISION;
+     * see this device as taken. If a dying volume with the same UUID is still tearing
+     * down (quick replug), wait for it to finish before declaring a collision. */
+    for (int tries = 0;; tries++) {
+        bool dying = false;
+        e4_lock_global_excl();
+        Status = STATUS_SUCCESS;
+        for (le = g_e4.voldevs.Flink; le != &g_e4.voldevs; le = le->Flink) {
+            e4_voldev* v = CONTAINING_RECORD(le, e4_voldev, list);
+            if (v->lower_base == vd->lower_base) {
+                Status = STATUS_DEVICE_BUSY;
+                if (v->state != VD_ACTIVE)
+                    dying = true;
+            } else if (RtlCompareMemory(v->uuid, vd->uuid, 16) == 16) {
+                Status = STATUS_OBJECT_NAME_COLLISION;
+                if (v->state != VD_ACTIVE)
+                    dying = true;
+            }
+        }
+        if (NT_SUCCESS(Status)) {
+            InsertTailList(&g_e4.voldevs, &vd->list);
+            inserted = true;
+        }
+        e4_unlock_global();
+        if (NT_SUCCESS(Status) || !dying || tries == 60)
+            break;
+        e4_sleep_ms(50);
     }
-    if (NT_SUCCESS(Status)) {
-        InsertTailList(&g_e4.voldevs, &vd->list);
-        inserted = true;
-    }
-    e4_unlock_global();
     if (!NT_SUCCESS(Status)) {
         if (Status == STATUS_OBJECT_NAME_COLLISION)
             WARN("%wZ: another ext4 volume with the same UUID is already open\n", path);

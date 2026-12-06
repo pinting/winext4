@@ -123,6 +123,8 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (fcb->is_volume)
         return e4_volume_io(vcb, Irp, false);
+    if (!fcb->inode)
+        return e4_complete(Irp, STATUS_FILE_DELETED, 0);
     if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
         return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);    /* directories, links, devices */
     if (fcb->attr.encrypted)
