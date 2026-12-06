@@ -350,9 +350,9 @@ Each stage ends with its tests passing and a commit (here and, for the tests, in
 | S2 | Core, read-only: superblock, groups, inodes, extents, indirect, directories, htree, xattrs, inline data, symlinks, checksums, casefold lookup; host tests over the image matrix; fuzzing | done |
 | S3 | FSD, read-only, and the volume provider: mount, create, read, directory enumeration, information classes, volume information, reparse points, automount and drive letters, removal; E1, E2 (read part), F1 (read part) | done |
 | S4 | Core, writing: bcache, transactions, jbd2 writing/recovery, allocators, inode lifecycle, extents/indirect writes, directories incl. htree splits, xattrs, inline conversion, orphans, MMP, quota, bigalloc, casefold insert; host model tests, crash simulation | done |
-| S5 | FSD, writing: write paths, delayed allocation, create/delete/rename/links, set information, EAs, symlink creation, sparse/zero data, flush, shutdown; all F tests and E tests | |
-| S6 | Hardening: Driver Verifier, IfsTest, winfsp-tests, fsx, power cuts, low resources, large volumes, corrupted images; fix everything found | |
-| S7 | README, LICENSE, final review | |
+| S5 | FSD, writing: write paths, delayed allocation, create/delete/rename/links, set information, EAs, symlink creation, sparse/zero data, flush, shutdown; all F tests and E tests | done |
+| S6 | Hardening: Driver Verifier, IfsTest, winfsp-tests, fsx, power cuts, low resources, large volumes, corrupted images; fix everything found | done |
+| S7 | README, LICENSE, final review | done |
 
 ## 7. Progress log
 
@@ -408,3 +408,30 @@ Each stage ends with its tests passing and a commit (here and, for the tests, in
   checksum covers the physical block number; bigalloc runs reaching into the next
   extent's cluster; zero-range shrinking files; the parent's i_blocks charge for EA
   inode values; v2r1 block limits are in KiB.
+* S5: the writable FSD: cached/non-cached/paging writes with unwritten-extent preallocation
+  and concurrent direct-IO FUA overwrite fast path, create/overwrite/supersede, POSIX and
+  classic delete/rename, hard links, symlink creation (`FSCTL_SET_REPARSE_POINT`), EAs and
+  WSL `$LX*` setters, sparse/zero-data/allocation-size FSCTLs, volume label writes, flush,
+  clean dismount/shutdown and the periodic commit thread. All F tests (F1, F2, F4, F5, F7,
+  F14, F15, F16) and E tests (E1–E15) run against WinExt4 in the Windows 11 VM and verify
+  clean with `e2fsck -fn` and host manifest comparison.
+* S6: hardening across third-party suites, power cuts, large volumes, corruption, Driver
+  Verifier and fuzzing. Fixed bugs uncovered by IfsTest, winfsp-tests and winfstest:
+  overwrite sharing and `STATUS_USER_MAPPED_FILE` mapping, allocation shrink and
+  `TruncateOnClose` tail-block release, mmap coherency on non-cached writes, POSIX
+  delete/rename status on unlinked handles, directory delete change-notification wakeup via
+  `FsRtlNotifyFullChangeDirectory(..., fcb, ..., NotifyIrp=NULL)`, `EaSize` in directory
+  queries via deadlock-free `e4_ilock_tryshared`, sparse attribute reset on overwrite and
+  actual allocated byte reporting, explicit `ChangeTime` preservation across close, and
+  refusing `FILE_DELETE_ON_CLOSE` on read-only file creation. Under Driver Verifier
+  (`0x209BB`, all 13 non-reboot F/E tests) and low-resources simulation (`0x209BF`, E16 with
+  474+ deliberate allocation failures), all 14/14 tests passed with zero bugchecks, zero leaks
+  and clean `e2fsck -fn`; fixed `STATUS_WORKING_SET_QUOTA` mapping to `E4_ERR_NOMEM`,
+  skipped scanning the 32-block orphan file on clean mounts, replaced `PagedPool` FCB list
+  allocations in `purge_all` and `e4_flush_volume` with zero-allocation stack batches, and
+  added transient PnP arrival retries in `probe_device`. Host `make check FUZZ_SECONDS=60`
+  passed all C/Go unit tests (30 read profiles, 31 write profiles, 13 crash profiles, quota
+  limits) and 4 libFuzzer targets (`fuzz_ext4`: 134,892 execs, 0 findings).
+* S7: verified clean SPDX headers across all 56 source files and ran the `audit/` copying
+  audit (no non-boilerplate matches against WinBtrfs); polished `README.md`, `LICENSE` and
+  `GOAL.md`.
