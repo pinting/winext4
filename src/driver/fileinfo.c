@@ -25,13 +25,17 @@ static const UNICODE_STRING* last_component(const UNICODE_STRING* path, UNICODE_
 
 ULONG e4_fcb_attributes(e4_fcb* fcb, e4_ccb* ccb) {
     UNICODE_STRING last;
+    ULONG r;
 
     if (fcb->is_volume)
         return FILE_ATTRIBUTE_NORMAL;
     if (fcb->ino == E4_ROOT_INO)
         return FILE_ATTRIBUTE_DIRECTORY;
-    return e4_file_attributes(&fcb->attr, ccb ? last_component(&ccb->name, &last) : NULL,
-                              (fcb->vcb->flags & VCB_READONLY) != 0);
+    r = e4_file_attributes(&fcb->attr, ccb ? last_component(&ccb->name, &last) : NULL,
+                           (fcb->vcb->flags & VCB_READONLY) != 0);
+    if (fcb->sparse && !fcb->is_dir)
+        r |= FILE_ATTRIBUTE_SPARSE_FILE;
+    return r;
 }
 
 static void fill_basic(e4_fcb* fcb, e4_ccb* ccb, FILE_BASIC_INFORMATION* b) {

@@ -20,6 +20,7 @@ e4_lock *e4_os_lock_new(void);
 void e4_os_lock_free(e4_lock *l);
 void e4_os_lock_shared(e4_lock *l);
 void e4_os_lock_excl(e4_lock *l);
+bool e4_os_try_shared(e4_lock *l);
 bool e4_os_try_excl(e4_lock *l);
 void e4_os_unlock(e4_lock *l);
 

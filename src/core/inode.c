@@ -221,6 +221,7 @@ void e4_iput(struct e4_inode *in) {
 uint32_t e4_ino(struct e4_inode *in) { return in->ino; }
 
 void e4_ilock_shared(struct e4_inode *in) { e4_os_lock_shared(in->lock); }
+bool e4_ilock_tryshared(struct e4_inode *in) { return e4_os_try_shared(in->lock); }
 void e4_ilock_excl(struct e4_inode *in) { e4_os_lock_excl(in->lock); }
 void e4_iunlock(struct e4_inode *in) { e4_os_unlock(in->lock); }
 

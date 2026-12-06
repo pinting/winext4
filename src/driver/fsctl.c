@@ -219,9 +219,17 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
             CcFlushCache(&fcb->sop, NULL, 0, &iosb);
             Status = iosb.Status;
             if (NT_SUCCESS(Status)) {
-                off.QuadPart = (LONGLONG)start;
+                uint64_t p = start;
                 ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-                CcPurgeCacheSection(&fcb->sop, &off, (ULONG)min(end - start, (uint64_t)0xFFFFF000), FALSE);
+                while (p < end) {
+                    ULONG chunk = (ULONG)min(end - p, (uint64_t)0xFFFFF000);
+                    off.QuadPart = (LONGLONG)p;
+                    if (!CcPurgeCacheSection(&fcb->sop, &off, chunk, FALSE)) {
+                        Status = STATUS_USER_MAPPED_FILE;
+                        break;
+                    }
+                    p += chunk;
+                }
                 ExReleaseResourceLite(&fcb->paging);
             }
         }
@@ -231,14 +239,10 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
             e4_iunlock(fcb->inode);
             if (err)
                 Status = err == E4_ERR_NOSPC ? STATUS_DISK_FULL : e4_status(err);
-            /* a purge of more than 4 GiB is done in pieces */
-            if (NT_SUCCESS(Status) && end - start > 0xFFFFF000 && fcb->sop.DataSectionObject) {
-                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-                CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE);
-                ExReleaseResourceLite(&fcb->paging);
-            }
         }
         e4_fcb_refresh(fcb);
+        if (NT_SUCCESS(Status) && fcb->attr.alloc_bytes < (uint64_t)fcb->header.FileSize.QuadPart)
+            fcb->sparse = true;
     }
     ExReleaseResourceLite(&fcb->main);
     if (NT_SUCCESS(Status))
@@ -307,9 +311,26 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
         break;
     case FSCTL_SET_SPARSE:
         /* every ext4 file can have holes */
-        Status = (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED
-                 : (fcb->is_dir || !fcb->inode) ? STATUS_INVALID_PARAMETER
-                                                : STATUS_SUCCESS;
+        if (vcb->flags & VCB_READONLY)
+            Status = STATUS_MEDIA_WRITE_PROTECTED;
+        else if (fcb->is_dir || !fcb->inode)
+            Status = STATUS_INVALID_PARAMETER;
+        else {
+            bool set = true;
+            ULONG inlen = sl->Parameters.FileSystemControl.InputBufferLength;
+            if (inlen > 0) {
+                FILE_SET_SPARSE_BUFFER* sb = Irp->AssociatedIrp.SystemBuffer;
+                if (inlen < sizeof(*sb) || !sb) {
+                    Status = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                set = sb->SetSparse != FALSE;
+            }
+            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+            fcb->sparse = set;
+            ExReleaseResourceLite(&fcb->main);
+            Status = STATUS_SUCCESS;
+        }
         break;
     case FSCTL_SET_ZERO_DATA:
         Status = (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED

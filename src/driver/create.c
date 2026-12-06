@@ -93,10 +93,16 @@ struct open_req {
 
 static NTSTATUS grant_access(struct open_req* r, const struct e4_attr* a, bool is_dir, ACCESS_MASK* granted) {
     ACCESS_MASK want = r->want;
+    bool file_ro = a && !is_dir && (a->mode & E4_S_IFMT) != E4_S_IFLNK && !(a->mode & 0222);
 
     if (want & MAXIMUM_ALLOWED) {
         want &= ~MAXIMUM_ALLOWED;
-        want |= r->readonly || (a && (a->flags & E4_IMMUTABLE_FL)) ? (READ_ACCESS | SYNCHRONIZE | READ_CONTROL) : FILE_ALL_ACCESS;
+        if (r->readonly || (a && (a->flags & E4_IMMUTABLE_FL)))
+            want |= READ_ACCESS | SYNCHRONIZE | READ_CONTROL;
+        else if (file_ro)
+            want |= FILE_ALL_ACCESS & ~(FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA);
+        else
+            want |= FILE_ALL_ACCESS;
     }
     if (want & WRITE_ACCESS) {
         if (r->readonly)
@@ -104,9 +110,10 @@ static NTSTATUS grant_access(struct open_req* r, const struct e4_attr* a, bool i
         if (a && (a->flags & E4_IMMUTABLE_FL))
             return STATUS_ACCESS_DENIED;
     }
+    if (file_ro && (want & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA)))
+        return STATUS_ACCESS_DENIED;
     if (a && a->encrypted && (want & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE)))
         return STATUS_ACCESS_DENIED;
-    UNREFERENCED_PARAMETER(is_dir);
     *granted = want;
     return STATUS_SUCCESS;
 }
@@ -119,6 +126,9 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     if (fcb->delete_pending && !fcb->is_volume)
         Status = STATUS_DELETE_PENDING;
+    else if (!fcb->is_dir && !fcb->is_volume && ((granted & (FILE_WRITE_DATA | FILE_APPEND_DATA)) || overwrite) &&
+             fcb->sop.ImageSectionObject && !MmFlushImageSection(&fcb->sop, MmFlushForWrite))
+        Status = STATUS_SHARING_VIOLATION;
     else if (fcb->handles > 0) {
         if (overwrite)
             Status = IoCheckShareAccess(granted | FILE_WRITE_DATA, r->share, r->fo, &fcb->share, FALSE);
@@ -169,6 +179,8 @@ static NTSTATUS open_volume(struct open_req* r) {
         return STATUS_ACCESS_DENIED;
     if (r->options & FILE_DIRECTORY_FILE)
         return STATUS_NOT_A_DIRECTORY;
+    if (!(r->share & (FILE_SHARE_READ | FILE_SHARE_WRITE)) && vcb->open_handles > 0)
+        return STATUS_SHARING_VIOLATION;
     /* the volume itself may be opened for writing (to lock and dismount it), but its
      * blocks are only written while it's locked */
     granted = r->want & MAXIMUM_ALLOWED ? (r->want & ~MAXIMUM_ALLOWED) | FILE_ALL_ACCESS : r->want;
@@ -388,7 +400,7 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
 
     if (related) {
         if (name.Length && name.Buffer[0] == L'\\')
-            return e4_complete(Irp, STATUS_OBJECT_NAME_INVALID, 0);
+            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
         if (!rel_fcb->inode)
             return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
         if (!rel_fcb->is_dir && name.Length)
@@ -445,6 +457,8 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     /* walk */
     n = name.Length / sizeof(WCHAR);
     pos = (!related) ? 1 : 0;
+    if (!related && pos < n && name.Buffer[pos] == L'\\')
+        pos++;
     while (pos < n) {
         USHORT end = pos;
         bool last;
@@ -641,15 +655,26 @@ opened:
             /* overwrite: the data goes, optional initial allocation is reserved, EAs replace old ones */
             ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
             Status = e4_truncate_file(fcb, fo, 0);
+            if (Status == STATUS_USER_MAPPED_FILE)
+                Status = STATUS_SHARING_VIOLATION;
+            if (NT_SUCCESS(Status)) {
+                fcb->prealloc_end = 0;
+                if (r.disposition == FILE_SUPERSEDE)
+                    fcb->sparse = false;
+            }
             if (NT_SUCCESS(Status) && Irp->Overlay.AllocationSize.QuadPart > 0) {
                 uint64_t alloc = (uint64_t)Irp->Overlay.AllocationSize.QuadPart;
+                uint64_t bs = vcb->block_size;
                 e4_ilock_excl(fcb->inode);
                 err = e4_fallocate(fcb->inode, 0, alloc, E4_FALLOC_KEEP_SIZE);
                 e4_iunlock(fcb->inode);
                 if (err && err != E4_ERR_UNSUPP)
                     Status = create_status(err);
-                else
+                else {
+                    if (!err)
+                        fcb->prealloc_end = (alloc + bs - 1) & ~(bs - 1);
                     e4_fcb_refresh(fcb);
+                }
             }
             ExReleaseResourceLite(&fcb->main);
             if (NT_SUCCESS(Status) && ea_len)
@@ -676,6 +701,10 @@ create_new:
 
         if (trailing && !mkdir) {
             Status = STATUS_OBJECT_NAME_INVALID;
+            goto out;
+        }
+        if (mkdir && (sl->Parameters.Create.FileAttributes & FILE_ATTRIBUTE_TEMPORARY)) {
+            Status = STATUS_INVALID_PARAMETER;
             goto out;
         }
         e4_getattr(cur, &a);
@@ -721,6 +750,7 @@ create_new:
             goto undo_create;
         if (!mkdir && Irp->Overlay.AllocationSize.QuadPart > 0) {
             uint64_t alloc = (uint64_t)Irp->Overlay.AllocationSize.QuadPart;
+            uint64_t bs = vcb->block_size;
             e4_ilock_excl(fcb->inode);
             err = e4_fallocate(fcb->inode, 0, alloc, E4_FALLOC_KEEP_SIZE);
             e4_iunlock(fcb->inode);
@@ -728,6 +758,8 @@ create_new:
                 Status = create_status(err);
                 goto undo_create;
             }
+            if (!err)
+                fcb->prealloc_end = (alloc + bs - 1) & ~(bs - 1);
             e4_fcb_refresh(fcb);
         }
         if (ea_len) {

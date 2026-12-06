@@ -60,7 +60,10 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
     struct fill_ctx* c = ctx;
     UNICODE_STRING us;
     struct e4_attr a;
-    ULONG fixed = fixed_size(c->cls), start, size, attrs = 0, tag = 0;
+    ULONG fixed = fixed_size(c->cls), start, size, attrs = 0, tag = 0, ea_size = 0;
+    bool want_ea = c->cls == FileFullDirectoryInformation || c->cls == FileIdFullDirectoryInformation ||
+                   c->cls == FileBothDirectoryInformation || c->cls == FileIdBothDirectoryInformation ||
+                   c->cls == FileIdExtdDirectoryInformation || c->cls == FileIdExtdBothDirectoryInformation;
     uint8_t* e;
     int n;
 
@@ -91,9 +94,11 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
         struct e4_inode* in;
         int err;
 
-        if (ino == c->dir->ino)
+        if (ino == c->dir->ino) {
             a = c->dir->attr;
-        else {
+            if (want_ea)
+                ea_size = e4_ea_size_inode(c->dir->inode, a.encrypted, true);
+        } else {
             err = e4_iget(c->vcb->fs, ino, &in);
             if (err) {
                 /* a damaged entry: leave it out rather than fail the listing */
@@ -102,6 +107,14 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
                 return err == E4_ERR_NOMEM ? err : 0;
             }
             e4_getattr(in, &a);
+            if (want_ea && !e4_reparse_tag(a.mode)) {
+                if (ino > c->dir->ino)
+                    ea_size = e4_ea_size_inode(in, a.encrypted, false);
+                else if (e4_ilock_tryshared(in)) {
+                    ea_size = e4_ea_size_inode(in, a.encrypted, true);
+                    e4_iunlock(in);
+                }
+            }
             e4_iput(in);
             if ((a.mode & E4_S_IFMT) == E4_S_IFREG) {
                 uint64_t open_size;
@@ -148,7 +161,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
         FILE_FULL_DIR_INFORMATION* d = (void*)e;
         fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        d->EaSize = tag;
+        d->EaSize = tag ? tag : ea_size;
         RtlCopyMemory(d->FileName, us.Buffer, us.Length);
         break;
     }
@@ -156,7 +169,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
         FILE_ID_FULL_DIR_INFORMATION* d = (void*)e;
         fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        d->EaSize = tag;
+        d->EaSize = tag ? tag : ea_size;
         d->FileId.QuadPart = ino;
         RtlCopyMemory(d->FileName, us.Buffer, us.Length);
         break;
@@ -165,7 +178,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
         FILE_BOTH_DIR_INFORMATION* d = (void*)e;
         fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        d->EaSize = tag;
+        d->EaSize = tag ? tag : ea_size;
         RtlCopyMemory(d->FileName, us.Buffer, us.Length);
         break;
     }
@@ -173,7 +186,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
         FILE_ID_BOTH_DIR_INFORMATION* d = (void*)e;
         fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        d->EaSize = tag;
+        d->EaSize = tag ? tag : ea_size;
         d->FileId.QuadPart = ino;
         RtlCopyMemory(d->FileName, us.Buffer, us.Length);
         break;
@@ -188,6 +201,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
         E4_FILE_ID_EXTD_DIR_INFORMATION* d = (void*)e;
         fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
+        d->EaSize = ea_size;
         d->ReparsePointTag = tag;
         RtlCopyMemory(d->FileId.Identifier, &ino, sizeof(ino));
         RtlCopyMemory(d->FileName, us.Buffer, us.Length);
@@ -197,6 +211,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
         E4_FILE_ID_EXTD_BOTH_DIR_INFORMATION* d = (void*)e;
         fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
+        d->EaSize = ea_size;
         d->ReparsePointTag = tag;
         RtlCopyMemory(d->FileId.Identifier, &ino, sizeof(ino));
         RtlCopyMemory(d->FileName, us.Buffer, us.Length);

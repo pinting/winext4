@@ -235,6 +235,8 @@ static NTSTATUS set_allocation(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t alloc) {
             e4_iunlock(fcb->inode);
             if (err && err != E4_ERR_UNSUPP)
                 Status = core_status(err);
+            else if (!err && aligned > fcb->prealloc_end)
+                fcb->prealloc_end = aligned;
             e4_fcb_refresh(fcb);
         } else if (aligned < cur_alloc) {
             uint64_t from = max(aligned, (size + bs - 1) & ~(bs - 1));
@@ -244,6 +246,8 @@ static NTSTATUS set_allocation(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t alloc) {
                 e4_iunlock(fcb->inode);
                 if (err && err != E4_ERR_UNSUPP)
                     Status = core_status(err);
+                else if (!err && fcb->prealloc_end > from)
+                    fcb->prealloc_end = from;
                 e4_fcb_refresh(fcb);
             }
         }

@@ -119,5 +119,12 @@ NTSTATUS e4_query_security(e4_vcb* vcb, PIRP Irp) {
 }
 
 NTSTATUS e4_set_security(e4_vcb* vcb, PIRP Irp) {
-    return e4_complete(Irp, (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS, 0);
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    e4_ccb* ccb = sl->FileObject ? sl->FileObject->FsContext2 : NULL;
+
+    if (vcb->flags & VCB_READONLY)
+        return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
+    if (ccb && ccb->name.Length)
+        e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_SECURITY, FILE_ACTION_MODIFIED);
+    return e4_complete(Irp, STATUS_SUCCESS, 0);
 }

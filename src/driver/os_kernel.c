@@ -42,6 +42,14 @@ void e4_os_lock_excl(e4_lock* l) {
     ExAcquireResourceExclusiveLite(&l->r, TRUE);
 }
 
+bool e4_os_try_shared(e4_lock* l) {
+    KeEnterCriticalRegion();
+    if (ExAcquireResourceSharedLite(&l->r, FALSE))
+        return true;
+    KeLeaveCriticalRegion();
+    return false;
+}
+
 bool e4_os_try_excl(e4_lock* l) {
     KeEnterCriticalRegion();
     if (ExAcquireResourceExclusiveLite(&l->r, FALSE))

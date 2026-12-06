@@ -75,8 +75,15 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
 
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     if (writable && fcb->inode && !fcb->is_volume) {
-        if ((fo->Flags & FO_FILE_MODIFIED) && !fcb->deleted)
+        if ((fo->Flags & FO_FILE_MODIFIED) && !fcb->deleted) {
             touch_modified(fcb, ccb);
+            if (ccb) {
+                ULONG filter = FILE_NOTIFY_CHANGE_LAST_WRITE;
+                if (fo->Flags & FO_FILE_SIZE_CHANGED)
+                    filter |= FILE_NOTIFY_CHANGE_SIZE;
+                e4_notify(vcb, &ccb->name, filter, FILE_ACTION_MODIFIED);
+            }
+        }
         /* delete-on-close becomes the file's delete-pending with this handle's name */
         if (ccb && ccb->delete_on_close && !fcb->delete_pending && ccb->parent) {
             fcb->delete_pending = true;
@@ -98,6 +105,16 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
             delete_now(vcb, fcb, fo, ccb, fcb->del_parent, fcb->del_name, fcb->del_len, true);
     } else if (fcb->handles == 0 && fcb->deleted) {
         purge_deleted(fcb, fo);
+    } else if (fcb->handles == 0 && writable && !fcb->is_dir && !fcb->is_volume && fcb->inode && fcb->prealloc_end) {
+        uint64_t bs = vcb->block_size;
+        uint64_t rounded = ((uint64_t)fcb->header.FileSize.QuadPart + bs - 1) & ~(bs - 1);
+        if (fcb->prealloc_end > rounded) {
+            e4_ilock_excl(fcb->inode);
+            e4_fallocate(fcb->inode, rounded, fcb->prealloc_end - rounded, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
+            e4_iunlock(fcb->inode);
+            e4_fcb_refresh(fcb);
+        }
+        fcb->prealloc_end = 0;
     }
     if (!fcb->is_dir && !fcb->is_volume) {
         LARGE_INTEGER zero = { 0 };

@@ -130,6 +130,8 @@ void e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
 
 uint64_t e4_fcb_alloc_size(e4_fcb* fcb) {
     uint64_t a = fcb->attr.alloc_bytes, h = (uint64_t)fcb->header.AllocationSize.QuadPart;
+    if (fcb->sparse)
+        return a;
     return a > h ? a : h;
 }
 
@@ -164,6 +166,8 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out) {
     fcb->inode = inode;
     fcb->ino = ino;
     e4_fcb_refresh(fcb);
+    if (!fcb->is_dir && (fcb->attr.mode & E4_S_IFMT) == E4_S_IFREG && fcb->attr.alloc_bytes < fcb->attr.size)
+        fcb->sparse = true;
     e4_fcb_set_size(fcb, NULL, fcb->attr.size);
     InsertTailList(&vcb->fcbs, &fcb->list);
     ExReleaseResourceLite(&vcb->resource);

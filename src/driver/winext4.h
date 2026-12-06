@@ -205,6 +205,8 @@ typedef struct e4_fcb {
                                          * cached data isn't written yet) */
     ULONG attributes;                   /* FILE_ATTRIBUTE_* */
     bool is_dir, is_volume;
+    bool sparse;                        /* FSCTL_SET_SPARSE or holes on disk */
+    uint64_t prealloc_end;              /* preallocated tail end (freed on final cleanup) */
     bool delete_pending;                /* the name below goes with the last handle */
     bool deleted;                       /* the name is gone */
     uint32_t del_parent;
@@ -258,6 +260,8 @@ void e4_ccb_free(e4_ccb* ccb);
 void e4_fcb_refresh(e4_fcb* fcb);
 /* the sizes Windows sees (header) after the file's size changed */
 void e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
+ULONG e4_ea_size(e4_fcb* fcb);
+ULONG e4_ea_size_inode(struct e4_inode* in, bool encrypted, bool locked);
 uint64_t e4_fcb_alloc_size(e4_fcb* fcb);
 NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir);
 e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino);

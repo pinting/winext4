@@ -163,6 +163,7 @@ uint32_t e4_ino(struct e4_inode *inode);
 void e4_getattr(struct e4_inode *inode, struct e4_attr *a);
 
 void e4_ilock_shared(struct e4_inode *inode);
+bool e4_ilock_tryshared(struct e4_inode *inode);
 void e4_ilock_excl(struct e4_inode *inode);
 void e4_iunlock(struct e4_inode *inode);
 

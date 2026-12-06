@@ -57,23 +57,39 @@ static ULONG entry_size(ULONG nlen, ULONG vlen) {
     return FIELD_OFFSET(FILE_FULL_EA_INFORMATION, EaName) + nlen + 1 + vlen;
 }
 
+struct ea_size_ctx {
+    ULONG total;
+    ULONG count;
+};
+
+static int sum_ea_size(void* ctx, int index, const char* name, unsigned len, uint32_t value_size) {
+    struct ea_size_ctx* s = ctx;
+
+    if (index != E4_XATTR_INDEX_USER || !valid_ea_name(name, len) || value_size > 65535)
+        return 0;
+    if (s->count < MAX_EAS) {
+        s->total += (entry_size(len, value_size) + 3) & ~3UL;
+        s->count++;
+    }
+    return 0;
+}
+
+ULONG e4_ea_size_inode(struct e4_inode* in, bool encrypted, bool locked) {
+    struct ea_size_ctx s = { 0 };
+
+    if (!in || encrypted)
+        return 0;
+    if (!locked)
+        e4_ilock_shared(in);
+    e4_xattr_list(in, sum_ea_size, &s);
+    if (!locked)
+        e4_iunlock(in);
+    return s.total;
+}
+
 /* FileEaInformation: what a full listing would take */
 ULONG e4_ea_size(e4_fcb* fcb) {
-    struct collect c = { 0 };
-    ULONG total = 0;
-
-    if (!fcb->inode || fcb->attr.encrypted)
-        return 0;
-    c.e = e4_alloc(PagedPool, MAX_EAS * sizeof(struct ea_ent));
-    if (!c.e)
-        return 0;
-    e4_ilock_shared(fcb->inode);
-    e4_xattr_list(fcb->inode, collect_one, &c);
-    e4_iunlock(fcb->inode);
-    for (ULONG i = 0; i < c.n; i++)
-        total += (entry_size(c.e[i].nlen, c.e[i].vsize) + 3) & ~3UL;
-    e4_free(c.e);
-    return total;
+    return e4_ea_size_inode(fcb->inode, fcb->attr.encrypted, false);
 }
 
 static bool name_eq(const char* a, unsigned alen, const char* b, unsigned blen) {
