@@ -175,22 +175,9 @@ NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp) {
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
-    if (sl->Parameters.QueryEa.EaList && list_len) {
-        list = e4_alloc(PagedPool, list_len);
-        if (!list) {
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto out;
-        }
-        __try {
-            if (Irp->RequestorMode != KernelMode)
-                ProbeForRead(sl->Parameters.QueryEa.EaList, list_len, 1);
-            RtlCopyMemory(list, sl->Parameters.QueryEa.EaList, list_len);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            Status = GetExceptionCode();
-        }
-        if (!NT_SUCCESS(Status))
-            goto out;
-    }
+    if (sl->Parameters.QueryEa.EaList && list_len)
+        /* the I/O manager already copied the caller's EaList into a kernel buffer */
+        list = sl->Parameters.QueryEa.EaList;
 
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
     e4_ilock_shared(fcb->inode);
@@ -279,7 +266,6 @@ NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp) {
 out:
     e4_free(c.e);
     e4_free(val);
-    e4_free(list);
     return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? used : 0);
 }
 

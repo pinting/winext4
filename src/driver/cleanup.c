@@ -23,13 +23,9 @@ static void touch_modified(e4_fcb* fcb, e4_ccb* ccb) {
     e4_fcb_refresh(fcb);
 }
 
-/* the name goes: the cache first (nothing of a deleted file is written back) */
-static void delete_now(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, uint32_t parent,
-                       const char* name, unsigned len) {
-    NTSTATUS Status;
-    bool last_link = fcb->attr.links <= 1 || fcb->is_dir;
-
-    if (!fcb->is_dir && last_link && fcb->sop.DataSectionObject) {
+/* discards cached data of a deleted file (nothing left to write back) */
+static void purge_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
+    if (!fcb->is_dir && fcb->sop.DataSectionObject) {
         LARGE_INTEGER zero = { 0 };
         ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
         if (MmCanFileBeTruncated(&fcb->sop, &zero)) {
@@ -38,6 +34,16 @@ static void delete_now(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, u
         }
         ExReleaseResourceLite(&fcb->paging);
     }
+}
+
+/* the name goes: if no other handle holds the file, its cache goes first */
+static void delete_now(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, uint32_t parent,
+                       const char* name, unsigned len, bool last_handle) {
+    NTSTATUS Status;
+    bool last_link = fcb->attr.links <= 1 || fcb->is_dir;
+
+    if (last_link && last_handle)
+        purge_deleted(fcb, fo);
     Status = e4_unlink_name(vcb, fcb, parent, name, len);
     if (!NT_SUCCESS(Status)) {
         WARN("deleting inode %u at close failed: %08lx\n", fcb->ino, Status);
@@ -80,7 +86,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         }
         if (ccb && ccb->posix_delete) {
             ccb->posix_delete = false;
-            delete_now(vcb, fcb, fo, ccb, ccb->parent, ccb->name8, ccb->name8_len);
+            delete_now(vcb, fcb, fo, ccb, ccb->parent, ccb->name8, ccb->name8_len, fcb->handles <= 1);
         }
     }
     IoRemoveShareAccess(fo, &fcb->share);
@@ -88,7 +94,9 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     if (fcb->handles == 0 && fcb->delete_pending) {
         fcb->delete_pending = false;
         if (writable && !fcb->deleted)
-            delete_now(vcb, fcb, fo, ccb, fcb->del_parent, fcb->del_name, fcb->del_len);
+            delete_now(vcb, fcb, fo, ccb, fcb->del_parent, fcb->del_name, fcb->del_len, true);
+    } else if (fcb->handles == 0 && fcb->deleted) {
+        purge_deleted(fcb, fo);
     }
     if (!fcb->is_dir && !fcb->is_volume) {
         LARGE_INTEGER zero = { 0 };
@@ -100,7 +108,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
             if (!NT_SUCCESS(iosb.Status))
                 WARN("writing inode %u at close failed: %08lx\n", fcb->ino, iosb.Status);
         }
-        CcUninitializeCacheMap(fo, fcb->deleted ? &zero : NULL, NULL);
+        CcUninitializeCacheMap(fo, (fcb->deleted && fcb->handles == 0) ? &zero : NULL, NULL);
     }
     ExReleaseResourceLite(&fcb->main);
 
