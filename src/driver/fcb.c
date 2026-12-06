@@ -130,7 +130,7 @@ void e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
 
 uint64_t e4_fcb_alloc_size(e4_fcb* fcb) {
     uint64_t a = fcb->attr.alloc_bytes, h = (uint64_t)fcb->header.AllocationSize.QuadPart;
-    if (fcb->sparse)
+    if (fcb->sparse || (!fcb->is_dir && (fcb->attr.flags & E4_EXTENTS_FL) && a < (uint64_t)fcb->header.FileSize.QuadPart))
         return a;
     return a > h ? a : h;
 }

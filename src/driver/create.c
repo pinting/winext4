@@ -659,8 +659,7 @@ opened:
                 Status = STATUS_SHARING_VIOLATION;
             if (NT_SUCCESS(Status)) {
                 fcb->prealloc_end = 0;
-                if (r.disposition == FILE_SUPERSEDE)
-                    fcb->sparse = false;
+                fcb->sparse = false;
             }
             if (NT_SUCCESS(Status) && Irp->Overlay.AllocationSize.QuadPart > 0) {
                 uint64_t alloc = (uint64_t)Irp->Overlay.AllocationSize.QuadPart;
@@ -720,6 +719,11 @@ create_new:
                 Status = STATUS_ACCESS_DENIED;
                 goto out;
             }
+        }
+        if ((r.options & FILE_DELETE_ON_CLOSE) && !mkdir &&
+            (sl->Parameters.Create.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
+            Status = STATUS_CANNOT_DELETE;
+            goto out;
         }
         if ((r.options & FILE_DELETE_ON_CLOSE) && !(r.want & (DELETE | MAXIMUM_ALLOWED))) {
             Status = STATUS_ACCESS_DENIED;

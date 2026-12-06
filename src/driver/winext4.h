@@ -226,7 +226,7 @@ typedef struct e4_ccb {
     char name8[256];                    /* the name in it, as stored */
     bool delete_on_close;               /* FILE_DELETE_ON_CLOSE */
     bool posix_delete;                  /* unlink at this handle's cleanup */
-    bool user_mtime, user_atime;        /* times set explicitly: not touched at cleanup */
+    bool user_mtime, user_atime, user_ctime; /* times set explicitly: not touched at cleanup */
     uint64_t cookie;                    /* directory enumeration */
     bool enum_started, enum_done;
     UNICODE_STRING pattern;

@@ -97,9 +97,14 @@ static NTSTATUS set_basic(e4_fcb* fcb, e4_ccb* ccb, const FILE_BASIC_INFORMATION
         e4_from_nt_time(b->LastAccessTime.QuadPart, &sa.atime);
         sa.mask |= E4_SET_ATIME;
     }
-    if (b->ChangeTime.QuadPart > 0) {
+    if (b->ChangeTime.QuadPart == -1)
+        ccb->user_ctime = true;
+    else if (b->ChangeTime.QuadPart == -2)
+        ccb->user_ctime = false;
+    else if (b->ChangeTime.QuadPart > 0) {
         e4_from_nt_time(b->ChangeTime.QuadPart, &sa.ctime);
         sa.mask |= E4_SET_CTIME;
+        ccb->user_ctime = true;
     }
     if (b->CreationTime.QuadPart > 0 && fcb->attr.has_crtime) {
         e4_from_nt_time(b->CreationTime.QuadPart, &sa.crtime);
@@ -137,20 +142,28 @@ static NTSTATUS set_basic(e4_fcb* fcb, e4_ccb* ccb, const FILE_BASIC_INFORMATION
  * Deleting
  * ------------------------------------------------------------------------ */
 
-static NTSTATUS set_disposition(e4_fcb* fcb, e4_ccb* ccb, ULONG flags) {
+static void notify_dir_delete(e4_vcb* vcb, e4_fcb* fcb) {
+    /* When NotifyIrp is NULL, FsRtl matches Notify->StreamID (FileObject->FsContext == fcb)
+     * and completes all pending change-notify IRPs on the directory with STATUS_DELETE_PENDING. */
+    FsRtlNotifyFullChangeDirectory(vcb->notify_sync, &vcb->notify_list, fcb, NULL, FALSE, FALSE, 0, NULL, NULL, NULL);
+}
+
+static NTSTATUS set_disposition(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, ULONG flags) {
     bool del = (flags & FILE_DISPOSITION_DELETE) != 0;
 
+    if (fcb->deleted)
+        return STATUS_FILE_DELETED;
     if (!del) {
         if (flags & FILE_DISPOSITION_ON_CLOSE)
             ccb->delete_on_close = false;
         else {
             fcb->delete_pending = false;
             ccb->posix_delete = false;
+            if (fo)
+                fo->DeletePending = FALSE;
         }
         return STATUS_SUCCESS;
     }
-    if (fcb->deleted)
-        return STATUS_FILE_DELETED;
     if (fcb->ino == E4_ROOT_INO)
         return STATUS_CANNOT_DELETE;
     if (!ccb->parent)
@@ -173,6 +186,10 @@ static NTSTATUS set_disposition(e4_fcb* fcb, e4_ccb* ccb, ULONG flags) {
     if (flags & FILE_DISPOSITION_POSIX_SEMANTICS) {
         ccb->posix_delete = true;
         fcb->delete_pending = true;
+        if (fo)
+            fo->DeletePending = TRUE;
+        if (fcb->is_dir)
+            notify_dir_delete(vcb, fcb);
         return STATUS_SUCCESS;
     }
     if (!fcb->delete_pending) {
@@ -181,6 +198,10 @@ static NTSTATUS set_disposition(e4_fcb* fcb, e4_ccb* ccb, ULONG flags) {
         fcb->del_len = ccb->name8_len;
         RtlCopyMemory(fcb->del_name, ccb->name8, ccb->name8_len);
     }
+    if (fo)
+        fo->DeletePending = TRUE;
+    if (fcb->is_dir)
+        notify_dir_delete(vcb, fcb);
     return STATUS_SUCCESS;
 }
 
@@ -417,7 +438,7 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
     ignore_ro = (flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) != 0;
 
     if (fcb->deleted)
-        return STATUS_FILE_DELETED;
+        return STATUS_ACCESS_DENIED;
     if (fcb->ino == E4_ROOT_INO)
         return STATUS_ACCESS_DENIED;
     if (!ccb->parent)
@@ -670,14 +691,14 @@ NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        Status = set_disposition(fcb, ccb, ((FILE_DISPOSITION_INFORMATION*)buf)->DeleteFile ? FILE_DISPOSITION_DELETE : 0);
+        Status = set_disposition(vcb, fcb, fo, ccb, ((FILE_DISPOSITION_INFORMATION*)buf)->DeleteFile ? FILE_DISPOSITION_DELETE : 0);
         break;
     case FileDispositionInformationEx:
         if (len < sizeof(E4_DISPOSITION_INFO_EX)) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        Status = set_disposition(fcb, ccb, ((E4_DISPOSITION_INFO_EX*)buf)->Flags);
+        Status = set_disposition(vcb, fcb, fo, ccb, ((E4_DISPOSITION_INFO_EX*)buf)->Flags);
         break;
     case FileEndOfFileInformation:
         if (len < sizeof(FILE_END_OF_FILE_INFORMATION)) {

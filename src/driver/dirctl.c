@@ -350,6 +350,8 @@ static NTSTATUS notify_change(e4_vcb* vcb, PIRP Irp) {
 
     if (!fcb->is_dir || (fo->Flags & FO_CLEANUP_COMPLETE))
         return e4_complete(Irp, fcb->is_dir ? STATUS_NOTIFY_CLEANUP : STATUS_INVALID_PARAMETER, 0);
+    if (fcb->delete_pending || fcb->deleted)
+        return e4_complete(Irp, STATUS_DELETE_PENDING, 0);
     FsRtlNotifyFullChangeDirectory(vcb->notify_sync, &vcb->notify_list, ccb, (PSTRING)&ccb->name,
                                    (sl->Flags & SL_WATCH_TREE) != 0, FALSE,
                                    sl->Parameters.NotifyDirectory.CompletionFilter, Irp, NULL, NULL);

@@ -180,6 +180,7 @@ static NTSTATUS control_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
     switch (sl->MajorFunction) {
     case IRP_MJ_CREATE:
+        return complete(Irp, STATUS_SUCCESS, FILE_OPENED);
     case IRP_MJ_CLEANUP:
     case IRP_MJ_CLOSE:
         return complete(Irp, STATUS_SUCCESS, 0);

@@ -9,14 +9,20 @@
 /* the last write's time on a handle that wrote (unless it set the times itself) */
 static void touch_modified(e4_fcb* fcb, e4_ccb* ccb) {
     struct e4_setattr sa;
+    struct e4_time now;
 
     RtlZeroMemory(&sa, sizeof(sa));
-    e4_now(&sa.ctime);
-    sa.mask = E4_SET_CTIME;
+    e4_now(&now);
+    if (!ccb || !ccb->user_ctime) {
+        sa.ctime = now;
+        sa.mask |= E4_SET_CTIME;
+    }
     if (!ccb || !ccb->user_mtime) {
-        sa.mtime = sa.ctime;
+        sa.mtime = now;
         sa.mask |= E4_SET_MTIME;
     }
+    if (!sa.mask)
+        return;
     e4_ilock_excl(fcb->inode);
     e4_setattr(fcb->inode, &sa);
     e4_iunlock(fcb->inode);
