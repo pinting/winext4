@@ -340,25 +340,35 @@ static NTSTATUS lock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
     if (!(vcb->flags & VCB_READONLY))
         e4_flush_volume(vcb, true);
 
-    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    if (vcb->flags & VCB_LOCKED)
-        Status = STATUS_ACCESS_DENIED;
-    else if (vcb->open_handles > (fo ? 1 : 0)) {
-        LOG("lock: %ld handle(s) open\n", vcb->open_handles - (fo ? 1 : 0));
-        Status = STATUS_ACCESS_DENIED;
-    } else {
-        IoAcquireVpbSpinLock(&irql);
-        if (vcb->vpb->Flags & VPB_LOCKED)
+    /* give Explorer/Defender a moment to close handles after FSRTL_VOLUME_LOCK */
+    for (int tries = 0;; tries++) {
+        ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
+        if (vcb->flags & VCB_LOCKED)
             Status = STATUS_ACCESS_DENIED;
-        else
-            vcb->vpb->Flags |= VPB_LOCKED;
-        IoReleaseVpbSpinLock(irql);
-        if (NT_SUCCESS(Status)) {
-            vcb->flags |= VCB_LOCKED;
-            vcb->locker = fo;
+        else if (vcb->open_handles > (fo ? 1 : 0)) {
+            if (fo && tries < 10) {
+                ExReleaseResourceLite(&vcb->resource);
+                e4_sleep_ms(50);
+                purge_all(vcb, false);
+                continue;
+            }
+            LOG("lock: %ld handle(s) open\n", vcb->open_handles - (fo ? 1 : 0));
+            Status = STATUS_ACCESS_DENIED;
+        } else {
+            IoAcquireVpbSpinLock(&irql);
+            if (vcb->vpb->Flags & VPB_LOCKED)
+                Status = STATUS_ACCESS_DENIED;
+            else
+                vcb->vpb->Flags |= VPB_LOCKED;
+            IoReleaseVpbSpinLock(irql);
+            if (NT_SUCCESS(Status)) {
+                vcb->flags |= VCB_LOCKED;
+                vcb->locker = fo;
+            }
         }
+        ExReleaseResourceLite(&vcb->resource);
+        break;
     }
-    ExReleaseResourceLite(&vcb->resource);
 
     if (!NT_SUCCESS(Status) && fo)
         FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_LOCK_FAILED);
@@ -375,6 +385,8 @@ static NTSTATUS unlock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
         vcb->locker = NULL;
         IoAcquireVpbSpinLock(&irql);
         vcb->vpb->Flags &= ~VPB_LOCKED;
+        if (vcb->real && vcb->real->Vpb)
+            vcb->real->Vpb->Flags &= ~VPB_LOCKED;
         IoReleaseVpbSpinLock(irql);
         Status = STATUS_SUCCESS;
     }
@@ -508,16 +520,19 @@ NTSTATUS e4_dismount(e4_vcb* vcb, bool force) {
 
     IoAcquireVpbSpinLock(&irql);
     if (vcb->real->Vpb == vcb->vpb && newvpb && vcb->vpb->ReferenceCount > 1) {
-        /* files are open: give the device a fresh VPB, keep the old one for them */
+        /* files are open: give the device a fresh VPB, keep the old one for them.
+         * Preserve VPB_LOCKED so nothing remounts while the lock holder still owns it. */
         RtlZeroMemory(newvpb, sizeof(VPB));
         newvpb->Type = IO_TYPE_VPB;
         newvpb->Size = sizeof(VPB);
         newvpb->RealDevice = vcb->real;
-        newvpb->Flags = vcb->vpb->Flags & VPB_REMOVE_PENDING;
+        newvpb->Flags = vcb->vpb->Flags & (VPB_REMOVE_PENDING | VPB_LOCKED);
         vcb->real->Vpb = newvpb;
         newvpb = NULL;
     } else {
-        vcb->vpb->Flags &= ~(VPB_MOUNTED | VPB_LOCKED);
+        vcb->vpb->Flags &= ~VPB_MOUNTED;
+        if (!(vcb->flags & VCB_LOCKED))
+            vcb->vpb->Flags &= ~VPB_LOCKED;
         vcb->vpb->DeviceObject = NULL;
     }
     vcb->vpb->Flags &= ~VPB_MOUNTED;
