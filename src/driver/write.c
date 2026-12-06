@@ -316,6 +316,7 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
             !drop_eof_page(fcb, (uint64_t)fcb->header.FileSize.QuadPart, false))
             zero_cached_tail(fcb, fo, (uint64_t)fcb->header.FileSize.QuadPart, (uint64_t)off.QuadPart);
         /* cached copies of the range go to disk first, then away */
+        bool purged = true;
         if (fcb->sop.DataSectionObject) {
             CcFlushCache(&fcb->sop, &off, len, &iosb);
             if (!NT_SUCCESS(iosb.Status)) {
@@ -323,7 +324,7 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
                 goto out;
             }
             ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-            CcPurgeCacheSection(&fcb->sop, &off, len, FALSE);
+            purged = CcPurgeCacheSection(&fcb->sop, &off, len, FALSE) != FALSE;
             ExReleaseResourceLite(&fcb->paging);
         }
         buf = Irp->MdlAddress ? MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute)
@@ -332,19 +333,50 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
             Status = Irp->MdlAddress ? STATUS_INSUFFICIENT_RESOURCES : STATUS_INVALID_PARAMETER;
             goto out;
         }
-        e4_ilock_excl(fcb->inode);
-        err = e4_write(fcb->inode, (uint64_t)off.QuadPart, buf, len, &done);
-        e4_iunlock(fcb->inode);
-        if (err) {
-            Status = core_status(err);
-            goto out;
-        }
-        info = done;
-        if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
-            ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-            e4_fcb_set_size(fcb, fo, end);
-            ExReleaseResourceLite(&fcb->paging);
-            grew = true;
+        if (!purged) {
+            /* A user memory-mapped view is active on this range: route through Cc and
+             * flush immediately so the mapped view and disk stay coherent. */
+            Status = prealloc(fcb, (uint64_t)off.QuadPart, len);
+            if (!NT_SUCCESS(Status))
+                goto out;
+            if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
+                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+                e4_fcb_set_size(fcb, fo, end);
+                ExReleaseResourceLite(&fcb->paging);
+                grew = true;
+            }
+            init_cache(fcb, fo);
+            __try {
+                if (!CcCopyWrite(fo, &off, len, TRUE, buf))
+                    Status = STATUS_UNSUCCESSFUL;
+                else
+                    info = len;
+            } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                Status = GetExceptionCode();
+                info = 0;
+            }
+            if (!NT_SUCCESS(Status))
+                goto out;
+            CcFlushCache(&fcb->sop, &off, len, &iosb);
+            if (!NT_SUCCESS(iosb.Status)) {
+                Status = iosb.Status;
+                goto out;
+            }
+        } else {
+            e4_ilock_excl(fcb->inode);
+            err = e4_write(fcb->inode, (uint64_t)off.QuadPart, buf, len, &done);
+            e4_iunlock(fcb->inode);
+            if (err) {
+                Status = core_status(err);
+                goto out;
+            }
+            info = done;
+            if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
+                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+                e4_fcb_set_size(fcb, fo, end);
+                ExReleaseResourceLite(&fcb->paging);
+                grew = true;
+            }
         }
         if (fo->Flags & FO_WRITE_THROUGH) {
             bool dirty = e4_commit_pending(vcb->fs);

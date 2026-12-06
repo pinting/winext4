@@ -149,7 +149,9 @@ static NTSTATUS set_disposition(e4_fcb* fcb, e4_ccb* ccb, ULONG flags) {
         }
         return STATUS_SUCCESS;
     }
-    if (fcb->ino == E4_ROOT_INO || fcb->deleted)
+    if (fcb->deleted)
+        return STATUS_FILE_DELETED;
+    if (fcb->ino == E4_ROOT_INO)
         return STATUS_CANNOT_DELETE;
     if (!ccb->parent)
         return STATUS_CANNOT_DELETE;    /* opened by ID: which name? */
@@ -220,14 +222,31 @@ static NTSTATUS set_allocation(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t alloc) {
         return Status;
     }
     /* more room than the data: reserve it past the end (block maps can't, which only
-     * costs the guarantee) */
-    if (alloc > e4_fcb_alloc_size(fcb) && alloc > size) {
-        e4_ilock_excl(fcb->inode);
-        err = e4_fallocate(fcb->inode, size, alloc - size, E4_FALLOC_KEEP_SIZE);
-        e4_iunlock(fcb->inode);
-        if (err && err != E4_ERR_UNSUPP)
-            Status = core_status(err);
-        e4_fcb_refresh(fcb);
+     * costs the guarantee); less room than currently allocated (but >= size): free excess
+     * preallocated blocks past alloc. */
+    {
+        uint64_t cur_alloc = e4_fcb_alloc_size(fcb);
+        uint64_t bs = fcb->vcb->block_size;
+        uint64_t aligned = (alloc + bs - 1) & ~(bs - 1);
+
+        if (alloc > cur_alloc && alloc > size) {
+            e4_ilock_excl(fcb->inode);
+            err = e4_fallocate(fcb->inode, size, alloc - size, E4_FALLOC_KEEP_SIZE);
+            e4_iunlock(fcb->inode);
+            if (err && err != E4_ERR_UNSUPP)
+                Status = core_status(err);
+            e4_fcb_refresh(fcb);
+        } else if (aligned < cur_alloc) {
+            uint64_t from = max(aligned, (size + bs - 1) & ~(bs - 1));
+            if (from < cur_alloc) {
+                e4_ilock_excl(fcb->inode);
+                err = e4_fallocate(fcb->inode, from, cur_alloc - from, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
+                e4_iunlock(fcb->inode);
+                if (err && err != E4_ERR_UNSUPP)
+                    Status = core_status(err);
+                e4_fcb_refresh(fcb);
+            }
+        }
     }
     return Status;
 }
@@ -393,7 +412,9 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
     posix = (flags & FILE_RENAME_POSIX_SEMANTICS) != 0;
     ignore_ro = (flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) != 0;
 
-    if (fcb->ino == E4_ROOT_INO || fcb->deleted)
+    if (fcb->deleted)
+        return STATUS_FILE_DELETED;
+    if (fcb->ino == E4_ROOT_INO)
         return STATUS_ACCESS_DENIED;
     if (!ccb->parent)
         return STATUS_INVALID_PARAMETER;    /* opened by ID: which name? */
