@@ -209,6 +209,7 @@ typedef struct e4_fcb {
     uint64_t prealloc_end;              /* preallocated tail end (freed on final cleanup) */
     bool delete_pending;                /* the name below goes with the last handle */
     bool deleted;                       /* the name is gone */
+    bool purge_mark, flush_mark;        /* lock/dismount/flush zero-alloc batch walk */
     uint32_t del_parent;
     UCHAR del_len;
     char del_name[256];

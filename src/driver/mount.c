@@ -294,41 +294,43 @@ static NTSTATUS verify_volume(PIRP Irp) {
  * ------------------------------------------------------------------------ */
 
 /* purges the cache of every file nobody has a handle to (the cache manager keeps its own
- * file object references; lock and dismount want them gone) */
+ * file object references; lock and dismount want them gone). Uses a fixed stack batch so
+ * dismount never skips purging under low-memory pressure. */
 static void purge_all(e4_vcb* vcb, bool force) {
     LIST_ENTRY* le;
-    e4_fcb** list;
-    ULONG n = 0, i, max;
+    e4_fcb* batch[32];
 
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    max = 0;
     for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink)
-        max++;
-    list = max ? e4_alloc(PagedPool, max * sizeof(*list)) : NULL;
-    if (list) {
-        for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink) {
+        CONTAINING_RECORD(le, e4_fcb, list)->purge_mark = false;
+    for (;;) {
+        ULONG n = 0, i;
+
+        for (le = vcb->fcbs.Flink; le != &vcb->fcbs && n < 32; le = le->Flink) {
             e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
-            if (!fcb->is_volume && (force || fcb->handles == 0)) {
+            if (!fcb->purge_mark && !fcb->is_volume && (force || fcb->handles == 0)) {
+                fcb->purge_mark = true;
                 fcb->refs++;
-                list[n++] = fcb;
+                batch[n++] = fcb;
             }
         }
-    }
-    ExReleaseResourceLite(&vcb->resource);
-
-    for (i = 0; i < n; i++) {
-        e4_fcb* fcb = list[i];
-        ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-        if (fcb->sop.ImageSectionObject)
-            MmFlushImageSection(&fcb->sop, MmFlushForWrite);
-        if (fcb->sop.DataSectionObject) {
-            CcFlushCache(&fcb->sop, NULL, 0, NULL);
-            CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE);
+        ExReleaseResourceLite(&vcb->resource);
+        if (n == 0)
+            return;
+        for (i = 0; i < n; i++) {
+            e4_fcb* fcb = batch[i];
+            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+            if (fcb->sop.ImageSectionObject)
+                MmFlushImageSection(&fcb->sop, MmFlushForWrite);
+            if (fcb->sop.DataSectionObject) {
+                CcFlushCache(&fcb->sop, NULL, 0, NULL);
+                CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE);
+            }
+            ExReleaseResourceLite(&fcb->main);
+            e4_fcb_put(fcb);
         }
-        ExReleaseResourceLite(&fcb->main);
-        e4_fcb_put(fcb);
+        ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     }
-    e4_free(list);
 }
 
 static NTSTATUS lock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {

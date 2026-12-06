@@ -144,7 +144,10 @@ static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsi
             InterlockedIncrement64(&g_e4.io_errors);
             ERR("%s of %lu bytes at %llu failed: 0x%08lx", major == IRP_MJ_READ ? "read" : "write", n,
                 (unsigned long long)off, st);
-            return st == STATUS_INSUFFICIENT_RESOURCES ? E4_ERR_NOMEM : E4_ERR_IO;
+            if (st == STATUS_INSUFFICIENT_RESOURCES || st == STATUS_WORKING_SET_QUOTA ||
+                st == STATUS_NO_MEMORY || st == STATUS_COMMITMENT_LIMIT)
+                return E4_ERR_NOMEM;
+            return E4_ERR_IO;
         }
         p += n;
         off += n;

@@ -655,7 +655,14 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
     if (g_e4.shutting_down)
         return;
     /* a direct device open: nothing gets mounted for it */
-    Status = IoGetDeviceObjectPointer(path, FILE_READ_ATTRIBUTES, &fo, &dev);
+    for (int tries = 0;; tries++) {
+        Status = IoGetDeviceObjectPointer(path, FILE_READ_ATTRIBUTES, &fo, &dev);
+        if (NT_SUCCESS(Status) || tries == 9 ||
+            (Status != STATUS_DEVICE_NOT_READY && Status != STATUS_VERIFY_REQUIRED &&
+             Status != STATUS_SHARING_VIOLATION && Status != STATUS_NO_MEDIA_IN_DEVICE))
+            break;
+        e4_sleep_ms(100);
+    }
     if (!NT_SUCCESS(Status))
         return;
     if (fo->DeviceObject->DriverObject == g_e4.drvobj || e4_is_lower_of_voldev(fo->DeviceObject))
@@ -693,7 +700,14 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
     if (NT_SUCCESS(Status) && ret >= sizeof(geom) && geom.BytesPerSector >= 512 && geom.BytesPerSector <= 65536 &&
         !(geom.BytesPerSector & (geom.BytesPerSector - 1)))
         sector = geom.BytesPerSector;
-    Status = e4_dev_ioctl(dev, fo, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli), &ret);
+    for (int tries = 0;; tries++) {
+        Status = e4_dev_ioctl(dev, fo, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli), &ret);
+        if (NT_SUCCESS(Status) || tries == 9 ||
+            (Status != STATUS_DEVICE_NOT_READY && Status != STATUS_VERIFY_REQUIRED &&
+             Status != STATUS_NO_MEDIA_IN_DEVICE))
+            break;
+        e4_sleep_ms(100);
+    }
     if (!NT_SUCCESS(Status) || ret < sizeof(gli) || gli.Length.QuadPart < 65536)
         goto out;
 

@@ -469,6 +469,8 @@ static int mount_rw(struct e4_fs *fs, const struct e4_mount_opts *opts) {
     e4_os_unlock(fs->sb_lock);
     if (!err)
         err = e4_os_flush(fs->dev);
+    if (err == E4_ERR_NOMEM)
+        return err;
     if (err) {
         e4_write_failed(fs, err, "writing the superblock");
         go_readonly(fs, "the superblock can't be written");

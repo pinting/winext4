@@ -70,6 +70,8 @@ int e4_orphan_init(struct e4_fs *fs) {
     fs->orphan_used = e4_os_zalloc((fs->orphan_slots + 7) / 8 + 1);
     if (!fs->orphan_used)
         return E4_ERR_NOMEM;
+    if (!(fs->ro_compat & E4_RO_COMPAT_ORPHAN_PRESENT))
+        return 0;
     for (uint32_t l = 0; l < blocks; l++) {
         struct e4_buf *b;
         err = of_block(fs, l, &b);

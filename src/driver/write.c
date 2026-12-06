@@ -483,33 +483,38 @@ NTSTATUS e4_flush_file(e4_fcb* fcb) {
     return iosb.Status;
 }
 
-/* every file's cached data, then (commit) the metadata and the device's cache */
+/* every file's cached data, then (commit) the metadata and the device's cache.
+ * Uses a fixed stack batch so flush never skips files under low memory. */
 NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit) {
     LIST_ENTRY* le;
-    e4_fcb** list = NULL;
-    ULONG n = 0, max = 0, i;
+    e4_fcb* batch[32];
     NTSTATUS Status = STATUS_SUCCESS, s;
 
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink)
-        max++;
-    if (max)
-        list = e4_alloc(PagedPool, max * sizeof(*list));
-    for (le = vcb->fcbs.Flink; list && le != &vcb->fcbs; le = le->Flink) {
-        e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
-        if (!fcb->is_volume && fcb->sop.DataSectionObject) {
-            fcb->refs++;
-            list[n++] = fcb;
+        CONTAINING_RECORD(le, e4_fcb, list)->flush_mark = false;
+    for (;;) {
+        ULONG n = 0, i;
+
+        for (le = vcb->fcbs.Flink; le != &vcb->fcbs && n < 32; le = le->Flink) {
+            e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
+            if (!fcb->flush_mark && !fcb->is_volume && fcb->sop.DataSectionObject) {
+                fcb->flush_mark = true;
+                fcb->refs++;
+                batch[n++] = fcb;
+            }
         }
+        ExReleaseResourceLite(&vcb->resource);
+        if (n == 0)
+            break;
+        for (i = 0; i < n; i++) {
+            s = e4_flush_file(batch[i]);
+            if (!NT_SUCCESS(s) && NT_SUCCESS(Status))
+                Status = s;
+            e4_fcb_put(batch[i]);
+        }
+        ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     }
-    ExReleaseResourceLite(&vcb->resource);
-    for (i = 0; i < n; i++) {
-        s = e4_flush_file(list[i]);
-        if (!NT_SUCCESS(s) && NT_SUCCESS(Status))
-            Status = s;
-        e4_fcb_put(list[i]);
-    }
-    e4_free(list);
     if (commit && !(vcb->flags & VCB_READONLY)) {
         int err = e4_commit(vcb->fs);
         if (!err)
