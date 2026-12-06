@@ -65,6 +65,7 @@ static BOOLEAN __stdcall fast_query_standard(PFILE_OBJECT fo, BOOLEAN wait, PFIL
         s->AllocationSize.QuadPart = (LONGLONG)e4_fcb_alloc_size(fcb);
     }
     s->NumberOfLinks = e4_fcb_links(fcb);
+    s->DeletePending = fcb->delete_pending;
     s->Directory = fcb->is_dir;
     ExReleaseResourceLite(&fcb->main);
     FsRtlExitFileSystem();

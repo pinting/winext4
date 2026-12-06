@@ -279,11 +279,13 @@ NTSTATUS e4_set_symlink(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len) {
 
     if (len < REPARSE_DATA_BUFFER_HEADER_SIZE || rp->ReparseDataLength > len - REPARSE_DATA_BUFFER_HEADER_SIZE)
         return STATUS_IO_REPARSE_DATA_INVALID;
-    if (fcb->is_dir)
-        return STATUS_NOT_SUPPORTED;    /* directory symlinks need a directory turned into one */
     if ((fcb->attr.mode & E4_S_IFMT) == E4_S_IFLNK)
-        return STATUS_NOT_SUPPORTED;    /* already one */
-    if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG || fcb->header.FileSize.QuadPart || fcb->attr.size)
+        return STATUS_NOT_SUPPORTED;    /* already a symlink */
+    if (fcb->is_dir) {
+        Status = e4_fsd_dir_empty(fcb->inode);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    } else if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG || fcb->header.FileSize.QuadPart || fcb->attr.size)
         return STATUS_DIRECTORY_NOT_EMPTY;
     if (!ccb->parent)
         return STATUS_INVALID_PARAMETER;

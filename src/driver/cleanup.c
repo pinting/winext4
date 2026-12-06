@@ -86,6 +86,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         }
         if (ccb && ccb->posix_delete) {
             ccb->posix_delete = false;
+            fcb->delete_pending = false;
             delete_now(vcb, fcb, fo, ccb, ccb->parent, ccb->name8, ccb->name8_len, fcb->handles <= 1);
         }
     }

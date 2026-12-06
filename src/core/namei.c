@@ -487,16 +487,23 @@ int e4_tick(struct e4_fs *fs) {
     return err;
 }
 
-/* Turns an empty regular file named name in dir into a symlink to target (Windows makes
- * symlinks as files first, then sets their reparse point). */
+/* Turns an empty regular file or empty directory named name in dir into a symlink to
+ * target (Windows makes file/directory symlinks first, then sets their reparse point). */
 int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in, const char *target,
                     unsigned tlen) {
     struct e4_fs *fs = in->fs;
     uint32_t found;
+    bool was_dir = e4_is_dir(in);
     int err = e4_writable(fs);
     if (err)
         return err;
-    if (!e4_is_reg(in) || in->size)
+    if (was_dir) {
+        if (in->ino == E4_ROOT_INO || in->ino < fs->first_ino)
+            return E4_ERR_BUSY;
+        err = e4_dir_empty(in);
+        if (err)
+            return err;
+    } else if (!e4_is_reg(in) || in->size)
         return E4_ERR_INVAL;
     if (in->flags & (E4_INLINE_DATA_FL | E4_IMMUTABLE_FL | E4_APPEND_FL | E4_VERITY_FL | E4_ENCRYPT_FL))
         return E4_ERR_UNSUPP;
@@ -507,7 +514,7 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
         err = E4_ERR_NOENT;
     if (err)
         return err;
-    /* blocks fallocate left behind */
+    /* free directory blocks (or blocks fallocate left behind on regular files) */
     err = e4_free_range(in, 0, UINT32_MAX);
     if (err)
         return err;
@@ -515,9 +522,20 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
     if (err)
         return err;
-    in->mode = (uint16_t)(E4_S_IFLNK | 0777);
-    e4_raw(in)->i_mode = in->mode;
-    err = write_target(&h, in, target, tlen);
+    if (was_dir) {
+        in->flags &= ~E4_INDEX_FL;
+        e4_inode_set_links(in, 1);
+        dir_link_dec(dir);
+        e4_inode_touch(dir, E4_T_MTIME | E4_T_CTIME);
+        err = e4_inode_write(&h, dir);
+        if (!err)
+            err = e4_dir_count_dec(&h, in->ino);
+    }
+    if (!err) {
+        in->mode = (uint16_t)(E4_S_IFLNK | 0777);
+        e4_raw(in)->i_mode = in->mode;
+        err = write_target(&h, in, target, tlen);
+    }
     if (!err) {
         e4_inode_touch(in, E4_T_CTIME);
         err = e4_inode_write(&h, in);

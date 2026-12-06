@@ -644,6 +644,23 @@ out:
     return err;
 }
 
+/* Decrements bg_used_dirs_count when an empty directory is converted into a symlink. */
+int e4_dir_count_dec(struct e4_tx *h, uint32_t ino) {
+    struct e4_fs *fs = h->fs;
+    uint32_t g = (ino - 1) / fs->inodes_per_group;
+    struct e4_group_desc *gd = e4_gd(fs, g);
+    int err = 0;
+
+    e4_os_lock_excl(fs->alloc_lock);
+    if (e4_gd_used_dirs(fs, gd)) {
+        gd_set_used_dirs(fs, gd, e4_gd_used_dirs(fs, gd) - 1);
+        fs->dirs--;
+        err = gd_dirty(h, g);
+    }
+    e4_os_unlock(fs->alloc_lock);
+    return err;
+}
+
 /* the first block for a new file's data: after its group's inode table (flex_bg puts the
  * tables of several groups together; data then starts after the flex group's tables) */
 uint64_t e4_data_goal(struct e4_inode *in) {

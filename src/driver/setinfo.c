@@ -170,6 +170,7 @@ static NTSTATUS set_disposition(e4_fcb* fcb, e4_ccb* ccb, ULONG flags) {
     }
     if (flags & FILE_DISPOSITION_POSIX_SEMANTICS) {
         ccb->posix_delete = true;
+        fcb->delete_pending = true;
         return STATUS_SUCCESS;
     }
     if (!fcb->delete_pending) {
@@ -504,17 +505,23 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
             goto unlock_ns;
         }
         e4_getattr(victim, &va);
-        if ((va.mode & E4_S_IFMT) == E4_S_IFDIR || (va.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)) ||
+        if (fcb->is_dir || (va.mode & E4_S_IFMT) == E4_S_IFDIR || (va.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)) ||
             (!deletable_mode(&va) && !ignore_ro)) {
             Status = STATUS_ACCESS_DENIED;
             goto unlock_ns;
         }
         vfcb = e4_fcb_find(vcb, vino);
-        if (vfcb && vfcb->handles && !posix) {
-            Status = STATUS_ACCESS_DENIED;
-            goto unlock_ns;
+        if (vfcb && vfcb->handles) {
+            if (!posix) {
+                Status = STATUS_ACCESS_DENIED;
+                goto unlock_ns;
+            }
+            if (vfcb->share.SharedDelete < vfcb->share.OpenCount) {
+                Status = STATUS_SHARING_VIOLATION;
+                goto unlock_ns;
+            }
         }
-        if (vfcb && !vfcb->handles && vfcb->sop.ImageSectionObject &&
+        if (vfcb && vfcb->sop.ImageSectionObject &&
             !MmFlushImageSection(&vfcb->sop, MmFlushForDelete)) {
             Status = STATUS_ACCESS_DENIED;
             goto unlock_ns;

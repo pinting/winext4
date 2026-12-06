@@ -402,6 +402,7 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
 int e4_free_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t pblk, uint64_t count);
 int e4_new_inode_nr(struct e4_tx *h, struct e4_inode *dir, bool is_dir, uint32_t *ino);
 int e4_free_inode_nr(struct e4_tx *h, uint32_t ino, bool is_dir);
+int e4_dir_count_dec(struct e4_tx *h, uint32_t ino);
 uint64_t e4_data_goal(struct e4_inode *in);
 uint64_t e4_inode_iblocks(struct e4_inode *in);
 void e4_inode_set_iblocks(struct e4_inode *in, uint64_t sectors);

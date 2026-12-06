@@ -251,7 +251,7 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
             break;
         }
         l->NumberOfAccessibleLinks = l->TotalNumberOfLinks = e4_fcb_links(fcb);
-        l->DeletePending = FALSE;
+        l->DeletePending = fcb->delete_pending;
         l->Directory = fcb->is_dir;
         used = sizeof(*l);
         break;

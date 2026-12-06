@@ -111,7 +111,7 @@ static NTSTATUS grant_access(struct open_req* r, const struct e4_attr* a, bool i
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK granted) {
+static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK granted, bool overwrite) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(r->Irp);
     PACCESS_STATE as = sl->Parameters.Create.SecurityContext->AccessState;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -119,9 +119,12 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     if (fcb->delete_pending && !fcb->is_volume)
         Status = STATUS_DELETE_PENDING;
-    else if (fcb->handles > 0)
-        Status = IoCheckShareAccess(granted, r->share, r->fo, &fcb->share, TRUE);
-    else
+    else if (fcb->handles > 0) {
+        if (overwrite)
+            Status = IoCheckShareAccess(granted | FILE_WRITE_DATA, r->share, r->fo, &fcb->share, FALSE);
+        if (NT_SUCCESS(Status))
+            Status = IoCheckShareAccess(granted, r->share, r->fo, &fcb->share, TRUE);
+    } else
         IoSetShareAccess(granted, r->share, r->fo, &fcb->share);
     if (NT_SUCCESS(Status))
         fcb->handles++;
@@ -174,7 +177,7 @@ static NTSTATUS open_volume(struct open_req* r) {
         return STATUS_INSUFFICIENT_RESOURCES;
     ccb->dasd = true;
     e4_fcb_ref(vcb->volume_fcb);
-    Status = attach(r, vcb->volume_fcb, ccb, granted);
+    Status = attach(r, vcb->volume_fcb, ccb, granted, false);
     if (!NT_SUCCESS(Status)) {
         e4_fcb_put(vcb->volume_fcb);
         e4_ccb_free(ccb);
@@ -577,16 +580,16 @@ opened:
             }
             goto out;
         }
-        if ((trailing || (r.options & FILE_DIRECTORY_FILE)) && !is_dir) {
-            Status = trailing ? STATUS_OBJECT_NAME_INVALID : STATUS_NOT_A_DIRECTORY;
-            goto out;
-        }
         if ((r.options & FILE_NON_DIRECTORY_FILE) && is_dir) {
             Status = STATUS_FILE_IS_A_DIRECTORY;
             goto out;
         }
         if (r.disposition == FILE_CREATE) {
             Status = STATUS_OBJECT_NAME_COLLISION;
+            goto out;
+        }
+        if ((trailing || (r.options & FILE_DIRECTORY_FILE)) && !is_dir) {
+            Status = trailing ? STATUS_OBJECT_NAME_INVALID : STATUS_NOT_A_DIRECTORY;
             goto out;
         }
         if (r.disposition == FILE_OVERWRITE || r.disposition == FILE_OVERWRITE_IF || r.disposition == FILE_SUPERSEDE) {
@@ -598,7 +601,6 @@ opened:
                 Status = STATUS_ACCESS_DENIED;
                 goto out;
             }
-            r.want |= FILE_WRITE_DATA;
             result = r.disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
         }
         if ((r.options & FILE_DELETE_ON_CLOSE) && !(r.want & (DELETE | MAXIMUM_ALLOWED))) {
@@ -632,13 +634,23 @@ opened:
             RtlCopyMemory(ccb->name8, name8, name8_len);
         ccb->delete_on_close = (r.options & FILE_DELETE_ON_CLOSE) != 0;
         path.buf = NULL;
-        Status = attach(&r, fcb, ccb, granted);
+        Status = attach(&r, fcb, ccb, granted, result != FILE_OPENED);
         if (!NT_SUCCESS(Status))
             goto out;
         if (result != FILE_OPENED) {
-            /* overwrite: the data goes, the EAs given replace the old ones */
+            /* overwrite: the data goes, optional initial allocation is reserved, EAs replace old ones */
             ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
             Status = e4_truncate_file(fcb, fo, 0);
+            if (NT_SUCCESS(Status) && Irp->Overlay.AllocationSize.QuadPart > 0) {
+                uint64_t alloc = (uint64_t)Irp->Overlay.AllocationSize.QuadPart;
+                e4_ilock_excl(fcb->inode);
+                err = e4_fallocate(fcb->inode, 0, alloc, E4_FALLOC_KEEP_SIZE);
+                e4_iunlock(fcb->inode);
+                if (err && err != E4_ERR_UNSUPP)
+                    Status = create_status(err);
+                else
+                    e4_fcb_refresh(fcb);
+            }
             ExReleaseResourceLite(&fcb->main);
             if (NT_SUCCESS(Status) && ea_len)
                 Status = e4_apply_eas(fcb, eas, ea_len);
@@ -707,6 +719,17 @@ create_new:
             Status = e4_fcb_get(vcb, ino, &fcb);
         if (!NT_SUCCESS(Status))
             goto undo_create;
+        if (!mkdir && Irp->Overlay.AllocationSize.QuadPart > 0) {
+            uint64_t alloc = (uint64_t)Irp->Overlay.AllocationSize.QuadPart;
+            e4_ilock_excl(fcb->inode);
+            err = e4_fallocate(fcb->inode, 0, alloc, E4_FALLOC_KEEP_SIZE);
+            e4_iunlock(fcb->inode);
+            if (err && err != E4_ERR_UNSUPP) {
+                Status = create_status(err);
+                goto undo_create;
+            }
+            e4_fcb_refresh(fcb);
+        }
         if (ea_len) {
             Status = e4_apply_eas(fcb, eas, ea_len);
             if (!NT_SUCCESS(Status))
@@ -726,7 +749,7 @@ create_new:
         RtlCopyMemory(ccb->name8, u8, len);
         ccb->delete_on_close = (r.options & FILE_DELETE_ON_CLOSE) != 0;
         path.buf = NULL;
-        Status = attach(&r, fcb, ccb, granted);
+        Status = attach(&r, fcb, ccb, granted, false);
         if (!NT_SUCCESS(Status)) {
             path.buf = ccb->name.Buffer;
             ccb->name.Buffer = NULL;
@@ -783,7 +806,7 @@ open_target:
     if (name8_len)
         RtlCopyMemory(ccb->name8, name8, name8_len);
     path.buf = NULL;
-    Status = attach(&r, fcb, ccb, granted);
+    Status = attach(&r, fcb, ccb, granted, false);
     if (!NT_SUCCESS(Status))
         goto out;
     RtlMoveMemory(fo->FileName.Buffer, comp.Buffer, comp.Length);

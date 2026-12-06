@@ -100,8 +100,11 @@ NTSTATUS e4_query_security(e4_vcb* vcb, PIRP Irp) {
         off += sizeof(acl1);
     }
 
+    /* IRP_MJ_QUERY_SECURITY returns STATUS_BUFFER_OVERFLOW with the required size in
+     * IoStatus.Information; the I/O manager copies LengthNeeded and translates it to
+     * STATUS_BUFFER_TOO_SMALL for the caller. */
     if (len < off)
-        return e4_complete(Irp, STATUS_BUFFER_TOO_SMALL, off);
+        return e4_complete(Irp, STATUS_BUFFER_OVERFLOW, off);
     out = e4_user_buffer(Irp);
     if (!out)
         return e4_complete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
