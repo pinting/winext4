@@ -3,7 +3,7 @@
 #
 # Clang targeting MinGW-w64 (x86-64), with MinGW-w64's headers, import libraries and linker.
 # Clang, unlike GCC, compiles structured exception handling (__try/__except/__finally),
-# which a file system driver needs (see GOAL.md §2).
+# which a file system driver needs.
 
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)

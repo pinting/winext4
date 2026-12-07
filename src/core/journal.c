@@ -5,7 +5,7 @@
  * a scan pass finds the last complete transaction, a revoke pass collects revoke
  * records, a replay pass writes the logged blocks home. Checksums v2/v3 are verified.
  * A read-only mount replays into pinned cache buffers (the overlay) instead of the disk.
- * The fast-commit area isn't replayed (GOAL.md §3.2). */
+ * The fast-commit area isn't replayed. */
 
 #include "e4_int.h"
 

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Transactions and the journal writer (GOAL.md §3.2). The on-disk format is jbd2's
+ * Transactions and the journal writer. The on-disk format is jbd2's
  * (Linux fs/jbd2/commit.c, Stephen C. Tweedie, Red Hat): descriptor blocks with block
  * tags (checksum v2/v3, 64-bit block numbers, escaping), the logged blocks, a commit
  * block.

@@ -65,7 +65,7 @@ target_compile_definitions(winext4 PRIVATE _KERNEL_MODE NTDDI_VERSION=0x0A000000
     __INTRINSIC_DEFINED_InterlockedBitTestAndSet __INTRINSIC_DEFINED_InterlockedBitTestAndReset)
 # -fms-extensions: __try/__except/__finally. -mllvm -trap-unreachable: keeps an __except
 # label after a noreturn call out of the enclosing __finally range. -fasync-exceptions:
-# faults of instructions inside a __try body are caught too (GOAL.md §2).
+# faults of instructions inside a __try body are caught too.
 target_compile_options(winext4 PRIVATE -fgnu89-inline -fms-extensions -mllvm -trap-unreachable -Xclang -fasync-exceptions
     -Wall -Wextra -Werror=implicit-function-declaration -Werror=incompatible-pointer-types
     -Werror=int-conversion -Werror=return-type

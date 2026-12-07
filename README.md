@@ -19,8 +19,7 @@
 WinExt4 reads and writes Linux ext4 (as well as ext2 and ext3) file systems on Windows 10
 and 11 (x64). Plug in a disk with an ext4 partition and it gets a drive letter like any
 other volume. It works through Windows' mount manager, PnP and cache manager directly,
-without a separate helper program, service or tray tool. [GOAL.md](GOAL.md) describes the
-design and feature matrix. The test suite lives in
+without a separate helper program, service or tray tool. The test suite lives in
 [volume-drivers](https://github.com/pinting/volume-drivers).
 
 ## Credits

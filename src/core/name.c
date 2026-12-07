@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The name policy (GOAL.md §3.5): ext4 names are bytes, shown to Windows as UTF-8.
+ * Name policy: ext4 names are bytes, shown to Windows as UTF-8.
  * Lossless both ways:
  *   - bytes that aren't valid UTF-8 → U+DC80..U+DCFF (one per byte), and back;
  *   - characters Windows forbids in names (\ : * ? " < > | and 0x01-0x1F) → U+F000+c,

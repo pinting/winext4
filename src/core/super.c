@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The superblock and the group descriptors: probing, the feature policy (GOAL.md §4),
+ * The superblock and the group descriptors: probing, feature policy,
  * mounting and unmounting. The checks follow Linux's ext4_fill_super() and
  * ext4_check_descriptors() (fs/ext4/super.c). */
 
@@ -217,7 +217,7 @@ void e4_super_update(struct e4_fs *fs) {
 }
 
 /* ------------------------------------------------------------------------
- * Probing: the policy of GOAL.md §4
+ * Probing: feature policy
  * ------------------------------------------------------------------------ */
 
 static void verdict(struct e4_probe *p, enum e4_verdict v, const char *why) {
