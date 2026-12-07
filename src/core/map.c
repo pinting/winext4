@@ -55,7 +55,6 @@ int e4_read(struct e4_inode *in, uint64_t off, void *buf, size_t len, size_t *do
     }
 
     uint32_t bs = fs->block_size, mask = bs - 1;
-    bool nospc_retried = false;
     while (len) {
         uint64_t lb64 = off >> fs->block_bits;
         if (lb64 >= (1ull << 32))
