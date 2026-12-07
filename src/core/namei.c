@@ -114,6 +114,8 @@ int e4_create(struct e4_inode *dir, const char *name, unsigned len, const struct
     if (err != E4_ERR_NOENT)
         return err ? err : E4_ERR_EXIST;
 
+    bool nospc_retried = false;
+retry_create:
     err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
     if (err)
         return err;
@@ -164,6 +166,12 @@ out:;
         err = e2;
     if (err) {
         e4_iput(in);
+        in = NULL;
+        if (err == E4_ERR_NOSPC && !nospc_retried && e4_frees_pending(fs)) {
+            nospc_retried = true;
+            if (!e4_release_frees(fs))
+                goto retry_create;
+        }
         return err;
     }
     *out = in;

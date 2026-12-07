@@ -55,6 +55,7 @@ int e4_read(struct e4_inode *in, uint64_t off, void *buf, size_t len, size_t *do
     }
 
     uint32_t bs = fs->block_size, mask = bs - 1;
+    bool nospc_retried = false;
     while (len) {
         uint64_t lb64 = off >> fs->block_bits;
         if (lb64 >= (1ull << 32))
@@ -385,6 +386,7 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
     if (((off + len - 1) >> fs->block_bits) >= max_blocks(in))
         return E4_ERR_FBIG;
 
+    bool nospc_retried = false;
     while (len) {
         uint32_t lblk = (uint32_t)(off >> fs->block_bits), at = (uint32_t)(off & mask);
         uint32_t want = (uint32_t)e4_min(((uint64_t)at + len + mask) >> fs->block_bits, (uint64_t)CHUNK_BLOCKS);
@@ -476,8 +478,14 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
         int e2 = e4_tx_end(&h);
         if (!err)
             err = e1 ? e1 : e2;
+        if (err == E4_ERR_NOSPC && !nospc_retried && e4_frees_pending(fs)) {
+            nospc_retried = true;
+            if (!e4_release_frees(fs))
+                continue;
+        }
         if (err)
             break;
+        nospc_retried = false;
         src += n;
         off += n;
         len -= n;
@@ -598,6 +606,7 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
     /* allocate the holes of the range: unwritten extents, or zeroed blocks in block maps */
     uint64_t lb = off >> fs->block_bits, le = (end + bs - 1) >> fs->block_bits;
     uint8_t *zero = NULL;
+    bool nospc_retried = false;
     while (lb < le) {
         struct e4_tx h;
         err = e4_tx_begin(fs, CHUNK_CREDITS, &h);
@@ -627,8 +636,14 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
         int e2 = e4_tx_end(&h);
         if (!err)
             err = e1 ? e1 : e2;
+        if (err == E4_ERR_NOSPC && !nospc_retried && e4_frees_pending(fs)) {
+            nospc_retried = true;
+            if (!e4_release_frees(fs))
+                continue;
+        }
         if (err)
             break;
+        nospc_retried = false;
         lb += step;
     }
     e4_os_free(zero);
