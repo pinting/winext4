@@ -81,6 +81,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         FsRtlFastUnlockAll(&fcb->lock, fo, IoGetRequestorProcess(Irp), NULL);
 
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    e4_fcb_async_drain(fcb);
     if (writable && fcb->inode && !fcb->is_volume) {
         if ((fo->Flags & FO_FILE_MODIFIED) && !fcb->deleted) {
             mutated = true;
@@ -122,6 +123,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         if (fcb->prealloc_end > rounded) {
             mutated = true;
             e4_ilock_excl(fcb->inode);
+            e4_fcb_async_drain(fcb);
             e4_fallocate(fcb->inode, rounded, fcb->prealloc_end - rounded, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
             e4_iunlock(fcb->inode);
             if (fcb->alloc_valid_end > rounded)
@@ -142,6 +144,9 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         }
         if (fcb->handles == 0 && fcb->deleted && !fcb->sop.DataSectionObject && !fcb->sop.ImageSectionObject && fcb->inode) {
             struct e4_inode* in = fcb->inode;
+            e4_ilock_excl(in);
+            e4_fcb_async_drain(fcb);
+            e4_iunlock(in);
             fcb->inode = NULL;
             e4_iput(in);
         }

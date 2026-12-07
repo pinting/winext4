@@ -61,7 +61,8 @@ NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write) {
 }
 
 /* non-cached and paging reads */
-static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, bool paging, ULONG_PTR* info) {
+static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo, uint64_t off, ULONG len, bool paging,
+                            ULONG_PTR* info, bool* main_locked) {
     uint8_t* buf = NULL;
     size_t done = 0;
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
@@ -99,6 +100,66 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         ULONG whole = (ULONG)(disk_avail & ~(uint64_t)(bs - 1));
         if (whole >= bs) {
             uint32_t bbits = e4_block_bits(vcb);
+            /* Async path for OVERLAPPED direct reads and paging reads when the entire
+             * transfer is backed by on-disk E4_MAP_DATA extents. */
+            if (whole == len && (paging || !(fo->Flags & FO_SYNCHRONOUS_IO))) {
+                e4_io_run runs[E4_MAX_ASYNC_RUNS];
+                ULONG nruns = 0, apos = 0;
+                bool pure_data = true;
+                int berr = 0;
+                while (apos < whole) {
+                    struct e4_map m;
+                    uint32_t lb = (uint32_t)((off + apos) >> bbits);
+                    uint32_t want = (whole - apos) >> bbits;
+                    berr = e4_bmap(fcb->inode, lb, want, &m);
+                    if (berr) {
+                        pure_data = false;
+                        break;
+                    }
+                    if (m.kind != E4_MAP_DATA || m.len == 0) {
+                        pure_data = false;
+                        break;
+                    }
+                    ULONG step = min(m.len, want) << bbits;
+                    uint64_t doff = m.pblk << bbits;
+                    ULONG moff = apos;
+                    while (step) {
+                        if (nruns >= E4_MAX_ASYNC_RUNS) {
+                            pure_data = false;
+                            break;
+                        }
+                        ULONG chunk = min(step, (ULONG)E4_IO_CHUNK);
+                        runs[nruns].disk_off = doff;
+                        runs[nruns].mdl_off = moff;
+                        runs[nruns].len = chunk;
+                        nruns++;
+                        doff += chunk;
+                        moff += chunk;
+                        step -= chunk;
+                    }
+                    if (!pure_data)
+                        break;
+                    apos += min(m.len, want) << bbits;
+                }
+                if (berr) {
+                    e4_iunlock(fcb->inode);
+                    return e4_status(berr);
+                }
+                if (pure_data && nruns > 0) {
+                    e4_fcb_async_begin(fcb);
+                    e4_iunlock(fcb->inode);
+                    if (*main_locked) {
+                        ExReleaseResourceLite(&fcb->main);
+                        *main_locked = false;
+                    }
+                    NTSTATUS ast = e4_kdev_mdl_io_async(&vcb->kdev, fcb, Irp, fo, IRP_MJ_READ, runs, nruns, off, len,
+                                                        paging ? len : n, 0, false, false);
+                    if (ast == STATUS_PENDING)
+                        return STATUS_PENDING;
+                    e4_fcb_async_end(fcb);
+                    return ast;
+                }
+            }
             ULONG pos = 0;
             NTSTATUS st = STATUS_SUCCESS;
             while (pos < whole) {
@@ -258,8 +319,11 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
             Status = GetExceptionCode();
             info = 0;
         }
-    } else
-        Status = read_direct(vcb, fcb, Irp, (uint64_t)off.QuadPart, len, paging, &info);
+    } else {
+        Status = read_direct(vcb, fcb, Irp, fo, (uint64_t)off.QuadPart, len, paging, &info, &locked);
+        if (Status == STATUS_PENDING)
+            return STATUS_PENDING;
+    }
 
     if (NT_SUCCESS(Status) && !paging) {
         if (fo->Flags & FO_SYNCHRONOUS_IO)

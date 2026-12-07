@@ -235,6 +235,7 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
         }
         if (NT_SUCCESS(Status)) {
             e4_ilock_excl(fcb->inode);
+            e4_fcb_async_drain(fcb);
             err = e4_fallocate(fcb->inode, start, end - start, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
             e4_iunlock(fcb->inode);
             if (fcb->alloc_valid_end > start)

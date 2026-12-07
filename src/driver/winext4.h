@@ -95,7 +95,21 @@ void e4_unlock_global(void);
 void e4_sleep_ms(ULONG ms);
 NTSTATUS e4_dev_ioctl(PDEVICE_OBJECT dev, PFILE_OBJECT fo, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen,
                       ULONG_PTR* ret_len);
+#define E4_MAX_ASYNC_RUNS 32
+#define E4_IO_CHUNK       (1024 * 1024)
+
+typedef struct e4_io_run {
+    uint64_t disk_off;
+    ULONG mdl_off;
+    ULONG len;
+} e4_io_run;
+
+struct e4_fcb;
+
 NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, ULONG mdl_off, ULONG len, unsigned flags);
+NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, struct e4_fcb* fcb, PIRP orig_irp, PFILE_OBJECT fo, UCHAR major,
+                              const e4_io_run* runs, ULONG nruns, uint64_t file_off, ULONG total_len,
+                              ULONG_PTR success_info, unsigned flags, bool mark_modified, bool update_pos);
 
 /* every device extension starts with its type */
 #define E4_NODE_VCB     0x34564358  /* file system volume device (the mounted ext4) */
@@ -216,6 +230,9 @@ typedef struct e4_fcb {
     bool sparse;                        /* FSCTL_SET_SPARSE or holes on disk */
     uint64_t prealloc_end;              /* preallocated tail end (freed on final cleanup) */
     uint64_t alloc_valid_end;           /* [0, alloc_valid_end) has no holes (main held excl to update) */
+    KSPIN_LOCK async_lock;              /* protects async_io + async_done */
+    LONG async_io;                      /* in-flight async direct/paging I/Os */
+    KEVENT async_done;                  /* signaled whenever async_io == 0 */
     bool delete_pending;                /* the name below goes with the last handle */
     bool deleted;                       /* the name is gone */
     bool purge_mark, flush_mark;        /* lock/dismount/flush zero-alloc batch walk */
@@ -258,6 +275,27 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out);
 NTSTATUS e4_fcb_volume(e4_vcb* vcb, e4_fcb** out);
 void e4_fcb_ref(e4_fcb* fcb);
 void e4_fcb_put(e4_fcb* fcb);
+
+static inline void e4_fcb_async_begin(e4_fcb* fcb) {
+    KIRQL irql;
+    KeAcquireSpinLock(&fcb->async_lock, &irql);
+    if (++fcb->async_io == 1)
+        KeClearEvent(&fcb->async_done);
+    KeReleaseSpinLock(&fcb->async_lock, irql);
+}
+
+static inline void e4_fcb_async_end(e4_fcb* fcb) {
+    KIRQL irql;
+    KeAcquireSpinLock(&fcb->async_lock, &irql);
+    if (--fcb->async_io == 0)
+        KeSetEvent(&fcb->async_done, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&fcb->async_lock, irql);
+}
+
+static inline void e4_fcb_async_drain(e4_fcb* fcb) {
+    if (!KeReadStateEvent(&fcb->async_done))
+        KeWaitForSingleObject(&fcb->async_done, Executive, KernelMode, FALSE, NULL);
+}
 
 /* the link count Windows sees: 1 for directories (theirs count subdirectories, and
  * Windows tools take NumberOfLinks > 1 for a hard-linked file) */

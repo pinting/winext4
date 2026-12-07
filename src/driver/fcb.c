@@ -81,6 +81,8 @@ static e4_fcb* fcb_alloc(e4_vcb* vcb) {
     ExInitializeResourceLite(&fcb->main);
     ExInitializeResourceLite(&fcb->paging);
     ExInitializeFastMutex(&fcb->header_mutex);
+    KeInitializeSpinLock(&fcb->async_lock);
+    KeInitializeEvent(&fcb->async_done, NotificationEvent, TRUE);
     fcb->header.NodeTypeCode = (CSHORT)0x4534;
     fcb->header.NodeByteSize = sizeof(e4_fcb);
     fcb->header.Resource = &fcb->main;
@@ -93,6 +95,7 @@ static e4_fcb* fcb_alloc(e4_vcb* vcb) {
 }
 
 static void fcb_free(e4_fcb* fcb) {
+    e4_fcb_async_drain(fcb);
     FsRtlUninitializeFileLock(&fcb->lock);
     FsRtlUninitializeOplock(&fcb->oplock);
     FsRtlTeardownPerStreamContexts(&fcb->header);

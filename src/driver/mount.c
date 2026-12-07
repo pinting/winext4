@@ -320,6 +320,7 @@ static void purge_all(e4_vcb* vcb, bool force) {
         for (i = 0; i < n; i++) {
             e4_fcb* fcb = batch[i];
             ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+            e4_fcb_async_drain(fcb);
             if (fcb->sop.ImageSectionObject)
                 MmFlushImageSection(&fcb->sop, MmFlushForWrite);
             if (fcb->sop.DataSectionObject) {
@@ -479,6 +480,11 @@ static void evict_deleted(e4_vcb* vcb) {
         struct e4_inode* in;
         ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
         in = fcb->inode;
+        if (in) {
+            e4_ilock_excl(in);
+            e4_fcb_async_drain(fcb);
+            e4_iunlock(in);
+        }
         fcb->inode = NULL;
         ExReleaseResourceLite(&fcb->main);
         if (in)

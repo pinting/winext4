@@ -131,6 +131,59 @@ static void init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
     CcSetReadAheadGranularity(fo, 256 * 1024);
 }
 
+/* Collects pure E4_MAP_DATA runs for a block-aligned in-place overwrite within on-disk size.
+ * Caller holds e4_ilock_shared(fcb->inode).
+ * Returns STATUS_SUCCESS with *out_nruns, STATUS_BUFFER_OVERFLOW if > max_runs (fall back
+ * to sync write_inplace_mdl), STATUS_NOT_SUPPORTED if not pure E4_MAP_DATA, or error. */
+static NTSTATUS collect_write_runs(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, ULONG len, e4_io_run* runs, ULONG max_runs,
+                                   ULONG* out_nruns) {
+    uint32_t bs = vcb->block_size;
+    uint32_t bbits = e4_block_bits(vcb);
+    struct e4_attr attr;
+    uint32_t total_blocks = len >> bbits;
+    uint32_t cur = (uint32_t)(off >> bbits);
+    uint32_t rem = total_blocks;
+    ULONG nruns = 0, pos = 0;
+    int err;
+
+    if ((off & (bs - 1)) || (len & (bs - 1)) || !total_blocks)
+        return STATUS_NOT_SUPPORTED;
+    e4_getattr(fcb->inode, &attr);
+    if ((attr.flags & (E4_INLINE_DATA_FL | E4_APPEND_FL | E4_IMMUTABLE_FL | E4_VERITY_FL)) || attr.encrypted ||
+        off > attr.size || len > attr.size - off)
+        return STATUS_NOT_SUPPORTED;
+
+    while (rem) {
+        struct e4_map m;
+        err = e4_bmap(fcb->inode, cur, rem, &m);
+        if (err)
+            return core_status(err);
+        if (m.kind != E4_MAP_DATA || m.len == 0)
+            return STATUS_NOT_SUPPORTED;
+        uint32_t step = min(m.len, rem);
+        ULONG bytes = step << bbits;
+        uint64_t doff = m.pblk << bbits;
+        ULONG moff = pos;
+        while (bytes) {
+            if (nruns >= max_runs)
+                return STATUS_BUFFER_OVERFLOW;
+            ULONG chunk = min(bytes, (ULONG)E4_IO_CHUNK);
+            runs[nruns].disk_off = doff;
+            runs[nruns].mdl_off = moff;
+            runs[nruns].len = chunk;
+            nruns++;
+            doff += chunk;
+            moff += chunk;
+            bytes -= chunk;
+        }
+        pos += step << bbits;
+        cur += step;
+        rem -= step;
+    }
+    *out_nruns = nruns;
+    return STATUS_SUCCESS;
+}
+
 /* Zero-relock MDL in-place overwrite of already-allocated E4_MAP_DATA blocks within the
  * inode's on-disk size. Caller holds e4_ilock_shared(fcb->inode). Returns STATUS_NOT_SUPPORTED
  * if any block is not E4_MAP_DATA or extends past on-disk size (caller falls back to e4_write). */
@@ -214,8 +267,24 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
 
     ULONG wlen = (ULONG)min((uint64_t)len, size - off);
     if (((off | wlen) & (fcb->vcb->block_size - 1)) == 0) {
+        e4_io_run runs[E4_MAX_ASYNC_RUNS];
+        ULONG nruns = 0;
         e4_ilock_shared(fcb->inode);
-        NTSTATUS fst = write_inplace_mdl(fcb->vcb, fcb, off, Irp->MdlAddress, wlen, 0);
+        NTSTATUS rst = collect_write_runs(fcb->vcb, fcb, off, wlen, runs, E4_MAX_ASYNC_RUNS, &nruns);
+        if (NT_SUCCESS(rst)) {
+            e4_fcb_async_begin(fcb);
+            e4_iunlock(fcb->inode);
+            NTSTATUS ast = e4_kdev_mdl_io_async(&fcb->vcb->kdev, fcb, Irp, NULL, IRP_MJ_WRITE, runs, nruns, off, wlen,
+                                                len, 0, false, false);
+            if (ast == STATUS_PENDING)
+                return STATUS_PENDING;
+            e4_fcb_async_end(fcb);
+            *info = 0;
+            return ast;
+        }
+        NTSTATUS fst = rst == STATUS_BUFFER_OVERFLOW
+                           ? write_inplace_mdl(fcb->vcb, fcb, off, Irp->MdlAddress, wlen, 0)
+                           : rst;
         e4_iunlock(fcb->inode);
         if (fst != STATUS_NOT_SUPPORTED) {
             if (!NT_SUCCESS(fst))
@@ -276,6 +345,8 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
         if (off.QuadPart < 0)
             return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
         Status = paging_write(fcb, Irp, (uint64_t)off.QuadPart, len, &info);
+        if (Status == STATUS_PENDING)
+            return STATUS_PENDING;
         return e4_complete(Irp, Status, info);
     }
 
@@ -301,16 +372,40 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
                     }
                 }
                 unsigned io_flags = (fo->Flags & FO_WRITE_THROUGH) ? E4_IO_FUA : 0;
-                e4_ilock_shared(fcb->inode);
-                NTSTATUS fst = write_inplace_mdl(vcb, fcb, (uint64_t)foff.QuadPart, Irp->MdlAddress, len, io_flags);
-                e4_iunlock(fcb->inode);
+                NTSTATUS fst;
+                if (!(fo->Flags & FO_SYNCHRONOUS_IO)) {
+                    e4_io_run runs[E4_MAX_ASYNC_RUNS];
+                    ULONG nruns = 0;
+                    e4_ilock_shared(fcb->inode);
+                    NTSTATUS rst = collect_write_runs(vcb, fcb, (uint64_t)foff.QuadPart, len, runs, E4_MAX_ASYNC_RUNS,
+                                                      &nruns);
+                    if (NT_SUCCESS(rst)) {
+                        e4_fcb_async_begin(fcb);
+                        e4_iunlock(fcb->inode);
+                        ExReleaseResourceLite(&fcb->main);
+                        NTSTATUS ast = e4_kdev_mdl_io_async(&vcb->kdev, fcb, Irp, fo, IRP_MJ_WRITE, runs, nruns,
+                                                            (uint64_t)foff.QuadPart, len, len, io_flags, true, false);
+                        if (ast == STATUS_PENDING)
+                            return STATUS_PENDING;
+                        e4_fcb_async_end(fcb);
+                        return e4_complete(Irp, ast, 0);
+                    }
+                    fst = rst == STATUS_BUFFER_OVERFLOW
+                              ? write_inplace_mdl(vcb, fcb, (uint64_t)foff.QuadPart, Irp->MdlAddress, len, io_flags)
+                              : rst;
+                    e4_iunlock(fcb->inode);
+                } else {
+                    e4_ilock_shared(fcb->inode);
+                    fst = write_inplace_mdl(vcb, fcb, (uint64_t)foff.QuadPart, Irp->MdlAddress, len, io_flags);
+                    e4_iunlock(fcb->inode);
+                }
                 if (fst != STATUS_NOT_SUPPORTED) {
                     Status = fst;
                     info = NT_SUCCESS(Status) ? len : 0;
                     if (NT_SUCCESS(Status)) {
                         if (fo->Flags & FO_SYNCHRONOUS_IO)
                             fo->CurrentByteOffset.QuadPart = foff.QuadPart + (LONGLONG)info;
-                        fo->Flags |= FO_FILE_MODIFIED;
+                        InterlockedOr((volatile LONG*)&fo->Flags, FO_FILE_MODIFIED);
                     }
                     ExReleaseResourceLite(&fcb->main);
                     return e4_complete(Irp, Status, info);
@@ -321,6 +416,7 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
     }
 
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    e4_fcb_async_drain(fcb);
     if (to_eof)
         off = fcb->header.FileSize;
     else if (off.LowPart == FILE_USE_FILE_POINTER_POSITION && off.HighPart == -1)
@@ -509,6 +605,7 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     if (size < old)
         e4_fcb_set_size(fcb, fo, size);
     e4_ilock_excl(fcb->inode);
+    e4_fcb_async_drain(fcb);
     err = e4_truncate(fcb->inode, size);
     e4_iunlock(fcb->inode);
     if (err) {
@@ -563,9 +660,11 @@ NTSTATUS e4_flush_file(e4_fcb* fcb) {
     IO_STATUS_BLOCK iosb;
 
     iosb.Status = STATUS_SUCCESS;
-    if (fcb->sop.DataSectionObject) {
+    if (fcb->sop.DataSectionObject || !KeReadStateEvent(&fcb->async_done)) {
         ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-        CcFlushCache(&fcb->sop, NULL, 0, &iosb);
+        e4_fcb_async_drain(fcb);
+        if (fcb->sop.DataSectionObject)
+            CcFlushCache(&fcb->sop, NULL, 0, &iosb);
         ExReleaseResourceLite(&fcb->main);
     }
     return iosb.Status;
@@ -586,7 +685,8 @@ NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit) {
 
         for (le = vcb->fcbs.Flink; le != &vcb->fcbs && n < 32; le = le->Flink) {
             e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
-            if (!fcb->flush_mark && !fcb->is_volume && fcb->sop.DataSectionObject) {
+            if (!fcb->flush_mark && !fcb->is_volume &&
+                (fcb->sop.DataSectionObject || !KeReadStateEvent(&fcb->async_done))) {
                 fcb->flush_mark = true;
                 fcb->refs++;
                 batch[n++] = fcb;

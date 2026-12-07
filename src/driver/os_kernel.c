@@ -70,7 +70,7 @@ static NTSTATUS __stdcall io_done(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-#define IO_CHUNK (1024 * 1024)
+#define IO_CHUNK E4_IO_CHUNK
 
 /* one synchronous transfer of up to IO_CHUNK bytes */
 static NTSTATUS io_chunk(e4_kdev* d, UCHAR major, uint64_t off, void* buf, ULONG len, unsigned flags) {
@@ -196,6 +196,152 @@ NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, UL
         len -= n;
     }
     return STATUS_SUCCESS;
+}
+
+typedef struct e4_async_ctx {
+    e4_kdev* kdev;
+    e4_fcb* fcb;
+    PIRP orig_irp;
+    PFILE_OBJECT fo;
+    uint64_t file_off;
+    ULONG total_len;
+    ULONG_PTR success_info;
+    volatile LONG remaining;
+    volatile LONG status;
+    UCHAR major;
+    bool mark_modified;
+    bool update_pos;
+} e4_async_ctx;
+
+static NTSTATUS __stdcall async_io_done(PDEVICE_OBJECT dev, PIRP sub_irp, PVOID Context) {
+    e4_async_ctx* ctx = Context;
+    PMDL pmdl = sub_irp->MdlAddress;
+    ULONG expected = pmdl ? MmGetMdlByteCount(pmdl) : 0;
+    NTSTATUS st = sub_irp->IoStatus.Status;
+
+    UNREFERENCED_PARAMETER(dev);
+    if (NT_SUCCESS(st) && sub_irp->IoStatus.Information != expected)
+        st = STATUS_UNEXPECTED_IO_ERROR;
+    if (!NT_SUCCESS(st)) {
+        InterlockedIncrement(&ctx->kdev->io_errors);
+        InterlockedIncrement64(&g_e4.io_errors);
+        InterlockedCompareExchange(&ctx->status, st, STATUS_SUCCESS);
+    }
+    if (pmdl)
+        IoFreeMdl(pmdl);
+    IoFreeIrp(sub_irp);
+
+    if (InterlockedDecrement(&ctx->remaining) == 0) {
+        NTSTATUS final_st = (NTSTATUS)ctx->status;
+        PIRP orig_irp = ctx->orig_irp;
+        e4_fcb* fcb = ctx->fcb;
+        PFILE_OBJECT fo = ctx->fo;
+        ULONG_PTR info = NT_SUCCESS(final_st) ? ctx->success_info : 0;
+
+        if (NT_SUCCESS(final_st)) {
+            if (ctx->update_pos && fo)
+                fo->CurrentByteOffset.QuadPart = (LONGLONG)ctx->file_off + (LONGLONG)info;
+            if (ctx->mark_modified && fo)
+                InterlockedOr((volatile LONG*)&fo->Flags, FO_FILE_MODIFIED);
+        } else {
+            ERR("async %s of %lu bytes failed: 0x%08lx", ctx->major == IRP_MJ_READ ? "read" : "write",
+                ctx->total_len, final_st);
+        }
+        e4_free(ctx);
+        e4_fcb_async_end(fcb);
+        orig_irp->IoStatus.Status = final_st;
+        orig_irp->IoStatus.Information = info;
+        IoCompleteRequest(orig_irp, NT_SUCCESS(final_st) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);
+    }
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* Asynchronous zero-relock MDL transfer across 1..E4_MAX_ASYNC_RUNS runs.
+ * Caller must have called e4_fcb_async_begin(fcb) and released FCB/inode locks.
+ * Returns STATUS_PENDING on dispatch (orig_irp will be completed asynchronously);
+ * on allocation failure returns STATUS_INSUFFICIENT_RESOURCES without touching orig_irp
+ * (caller must call e4_fcb_async_end(fcb)). */
+NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJECT fo, UCHAR major,
+                              const e4_io_run* runs, ULONG nruns, uint64_t file_off, ULONG total_len,
+                              ULONG_PTR success_info, unsigned flags, bool mark_modified, bool update_pos) {
+    PMDL orig_mdl = orig_irp->MdlAddress;
+    PUCHAR base = (PUCHAR)MmGetMdlVirtualAddress(orig_mdl);
+    PDEVICE_OBJECT target = d->target;
+    PIRP sub_irps[E4_MAX_ASYNC_RUNS];
+    PMDL sub_mdls[E4_MAX_ASYNC_RUNS];
+    e4_async_ctx* ctx;
+    ULONG i;
+
+    if (nruns == 0 || nruns > E4_MAX_ASYNC_RUNS)
+        return STATUS_INVALID_PARAMETER;
+
+    ctx = e4_alloc(NonPagedPoolNx, sizeof(*ctx));
+    if (!ctx)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    for (i = 0; i < nruns; i++) {
+        sub_irps[i] = IoAllocateIrp(target->StackSize, FALSE);
+        if (!sub_irps[i])
+            goto fail;
+        sub_mdls[i] = IoAllocateMdl(base + runs[i].mdl_off, runs[i].len, FALSE, FALSE, NULL);
+        if (!sub_mdls[i]) {
+            IoFreeIrp(sub_irps[i]);
+            goto fail;
+        }
+        IoBuildPartialMdl(orig_mdl, sub_mdls[i], base + runs[i].mdl_off, runs[i].len);
+    }
+
+    ctx->kdev = d;
+    ctx->fcb = fcb;
+    ctx->orig_irp = orig_irp;
+    ctx->fo = fo;
+    ctx->file_off = file_off;
+    ctx->total_len = total_len;
+    ctx->success_info = success_info;
+    ctx->remaining = (LONG)nruns;
+    ctx->status = STATUS_SUCCESS;
+    ctx->major = major;
+    ctx->mark_modified = mark_modified;
+    ctx->update_pos = update_pos;
+
+    for (i = 0; i < nruns; i++) {
+        PIRP irp = sub_irps[i];
+        PIO_STACK_LOCATION sp;
+
+        irp->MdlAddress = sub_mdls[i];
+        irp->Flags = IRP_NOCACHE;
+        irp->RequestorMode = KernelMode;
+        irp->Tail.Overlay.Thread = orig_irp->Tail.Overlay.Thread;
+        irp->Tail.Overlay.OriginalFileObject = d->fo;
+        sp = IoGetNextIrpStackLocation(irp);
+        sp->MajorFunction = major;
+        sp->FileObject = d->fo;
+        if (major == IRP_MJ_READ) {
+            sp->Parameters.Read.Length = runs[i].len;
+            sp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)runs[i].disk_off;
+        } else {
+            sp->Parameters.Write.Length = runs[i].len;
+            sp->Parameters.Write.ByteOffset.QuadPart = (LONGLONG)runs[i].disk_off;
+            if (flags & E4_IO_FUA)
+                sp->Flags |= SL_WRITE_THROUGH;
+        }
+        if (d->override_verify)
+            sp->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+        IoSetCompletionRoutine(irp, async_io_done, ctx, TRUE, TRUE, TRUE);
+    }
+
+    IoMarkIrpPending(orig_irp);
+    for (i = 0; i < nruns; i++)
+        (void)IoCallDriver(target, sub_irps[i]);
+    return STATUS_PENDING;
+
+fail:
+    while (i--) {
+        IoFreeMdl(sub_mdls[i]);
+        IoFreeIrp(sub_irps[i]);
+    }
+    e4_free(ctx);
+    return STATUS_INSUFFICIENT_RESOURCES;
 }
 
 static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsigned flags) {
