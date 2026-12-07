@@ -95,6 +95,7 @@ void e4_unlock_global(void);
 void e4_sleep_ms(ULONG ms);
 NTSTATUS e4_dev_ioctl(PDEVICE_OBJECT dev, PFILE_OBJECT fo, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen,
                       ULONG_PTR* ret_len);
+NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, ULONG mdl_off, ULONG len, unsigned flags);
 
 /* every device extension starts with its type */
 #define E4_NODE_VCB     0x34564358  /* file system volume device (the mounted ext4) */
@@ -187,6 +188,13 @@ typedef struct e4_vcb {
     LIST_ENTRY list;                    /* g_e4.vcbs */
 } e4_vcb;
 
+static inline uint32_t e4_block_bits(const e4_vcb* vcb) {
+    uint32_t b = 9;
+    while ((1u << b) < vcb->block_size)
+        b++;
+    return b;
+}
+
 typedef struct e4_fcb {
     FSRTL_ADVANCED_FCB_HEADER header;   /* first: the cache manager and FsRtl look at it */
     FAST_MUTEX header_mutex;
@@ -207,6 +215,7 @@ typedef struct e4_fcb {
     bool is_dir, is_volume;
     bool sparse;                        /* FSCTL_SET_SPARSE or holes on disk */
     uint64_t prealloc_end;              /* preallocated tail end (freed on final cleanup) */
+    uint64_t alloc_valid_end;           /* [0, alloc_valid_end) has no holes (main held excl to update) */
     bool delete_pending;                /* the name below goes with the last handle */
     bool deleted;                       /* the name is gone */
     bool purge_mark, flush_mark;        /* lock/dismount/flush zero-alloc batch walk */

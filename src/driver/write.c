@@ -44,25 +44,36 @@ static bool has_holes(struct e4_inode* in, uint32_t bbits, uint64_t off, uint64_
     return false;
 }
 
-static uint32_t block_bits(e4_vcb* vcb) {
-    uint32_t b = 9;
-    while ((1u << b) < vcb->block_size)
-        b++;
-    return b;
-}
-
 /* allocates the holes of a cached write as unwritten extents */
 static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
     struct e4_inode* in = fcb->inode;
+    uint64_t end = off + len;
+    uint32_t bbits = e4_block_bits(fcb->vcb);
     NTSTATUS Status = STATUS_SUCCESS;
     int err;
 
+    if (end <= fcb->alloc_valid_end)
+        return STATUS_SUCCESS;
+
+    e4_ilock_shared(in);
+    bool holes = has_holes(in, bbits, off, len);
+    e4_iunlock(in);
+    if (!holes) {
+        if (off <= fcb->alloc_valid_end && end > fcb->alloc_valid_end)
+            fcb->alloc_valid_end = end;
+        return STATUS_SUCCESS;
+    }
+
     e4_ilock_excl(in);
-    if (has_holes(in, block_bits(fcb->vcb), off, len)) {
+    if (has_holes(in, bbits, off, len)) {
         err = e4_fallocate(in, off, len, E4_FALLOC_KEEP_SIZE);
         /* block maps can't hold unwritten blocks: the paging write allocates */
         if (err && err != E4_ERR_UNSUPP)
             Status = core_status(err);
+        else if (!err && off <= fcb->alloc_valid_end && end > fcb->alloc_valid_end)
+            fcb->alloc_valid_end = end;
+    } else if (off <= fcb->alloc_valid_end && end > fcb->alloc_valid_end) {
+        fcb->alloc_valid_end = end;
     }
     e4_iunlock(in);
     return Status;
@@ -117,7 +128,74 @@ static void init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
     sizes.FileSize = fcb->header.FileSize;
     sizes.ValidDataLength = fcb->header.ValidDataLength;
     CcInitializeCacheMap(fo, &sizes, FALSE, &g_e4.cc_callbacks, fcb);
-    CcSetReadAheadGranularity(fo, 64 * 1024);
+    CcSetReadAheadGranularity(fo, 256 * 1024);
+}
+
+/* Zero-relock MDL in-place overwrite of already-allocated E4_MAP_DATA blocks within the
+ * inode's on-disk size. Caller holds e4_ilock_shared(fcb->inode). Returns STATUS_NOT_SUPPORTED
+ * if any block is not E4_MAP_DATA or extends past on-disk size (caller falls back to e4_write). */
+static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL mdl, ULONG len, unsigned io_flags) {
+    uint32_t bs = vcb->block_size;
+    uint32_t bbits = e4_block_bits(vcb);
+    struct e4_attr attr;
+    struct e4_map first;
+    uint32_t total_blocks = len >> bbits;
+    uint32_t lblk = (uint32_t)(off >> bbits);
+    int err;
+
+    if ((off & (bs - 1)) || (len & (bs - 1)) || !total_blocks)
+        return STATUS_NOT_SUPPORTED;
+    e4_getattr(fcb->inode, &attr);
+    if ((attr.flags & (E4_INLINE_DATA_FL | E4_APPEND_FL | E4_IMMUTABLE_FL | E4_VERITY_FL)) || attr.encrypted ||
+        off > attr.size || len > attr.size - off)
+        return STATUS_NOT_SUPPORTED;
+
+    err = e4_bmap(fcb->inode, lblk, total_blocks, &first);
+    if (err)
+        return core_status(err);
+    if (first.kind != E4_MAP_DATA || first.len == 0)
+        return STATUS_NOT_SUPPORTED;
+
+    /* Common case: single contiguous extent covers the whole write. */
+    if (first.len >= total_blocks)
+        return e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, first.pblk << bbits, mdl, 0, len, io_flags);
+
+    /* Multi-extent: verify remaining extents are all E4_MAP_DATA before writing. */
+    uint32_t cur = lblk + first.len;
+    uint32_t rem = total_blocks - first.len;
+    while (rem) {
+        struct e4_map m;
+        err = e4_bmap(fcb->inode, cur, rem, &m);
+        if (err)
+            return core_status(err);
+        if (m.kind != E4_MAP_DATA || m.len == 0)
+            return STATUS_NOT_SUPPORTED;
+        uint32_t step = min(m.len, rem);
+        cur += step;
+        rem -= step;
+    }
+
+    NTSTATUS st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, first.pblk << bbits, mdl, 0, first.len << bbits, io_flags);
+    if (!NT_SUCCESS(st))
+        return st;
+    ULONG pos = first.len << bbits;
+    cur = lblk + first.len;
+    rem = total_blocks - first.len;
+    while (rem) {
+        struct e4_map m;
+        err = e4_bmap(fcb->inode, cur, rem, &m);
+        if (err)
+            return core_status(err);
+        uint32_t step = min(m.len, rem);
+        ULONG bytes = step << bbits;
+        st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, m.pblk << bbits, mdl, pos, bytes, io_flags);
+        if (!NT_SUCCESS(st))
+            return st;
+        pos += bytes;
+        cur += step;
+        rem -= step;
+    }
+    return STATUS_SUCCESS;
 }
 
 /* paging writes: the cache manager's and the memory manager's (whole pages, the last
@@ -133,11 +211,24 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
         return STATUS_SUCCESS;  /* deleted or the tail of the last page */
     if (!Irp->MdlAddress)
         return STATUS_INVALID_PARAMETER;
+
+    ULONG wlen = (ULONG)min((uint64_t)len, size - off);
+    if (((off | wlen) & (fcb->vcb->block_size - 1)) == 0) {
+        e4_ilock_shared(fcb->inode);
+        NTSTATUS fst = write_inplace_mdl(fcb->vcb, fcb, off, Irp->MdlAddress, wlen, 0);
+        e4_iunlock(fcb->inode);
+        if (fst != STATUS_NOT_SUPPORTED) {
+            if (!NT_SUCCESS(fst))
+                *info = 0;
+            return fst;
+        }
+    }
+
     buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
     if (!buf)
         return STATUS_INSUFFICIENT_RESOURCES;
     e4_ilock_excl(fcb->inode);
-    err = e4_write(fcb->inode, off, buf, (size_t)min((uint64_t)len, size - off), &done);
+    err = e4_write(fcb->inode, off, buf, wlen, &done);
     e4_iunlock(fcb->inode);
     if (err) {
         ERR("writing inode %u at %llu failed: %s\n", fcb->ino, (unsigned long long)off, e4_strerror(err));
@@ -192,7 +283,7 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, STATUS_FILE_LOCK_CONFLICT, 0);
 
     /* Concurrent direct I/O fast path: non-cached, block-aligned, non-extending overwrite
-     * of an uncached file runs under shared locks with FUA writes (no journal commit). */
+     * of an uncached file runs under shared locks with zero-relock MDL I/O (no journal commit). */
     if (nocache && !to_eof && !(fcb->attr.flags & E4_APPEND_FL) && Irp->MdlAddress) {
         LARGE_INTEGER foff = off;
         if (foff.LowPart == FILE_USE_FILE_POINTER_POSITION && foff.HighPart == -1)
@@ -202,11 +293,6 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
             if (!fcb->sop.DataSectionObject && !(fcb->attr.flags & E4_INLINE_DATA_FL) &&
                 (uint64_t)foff.QuadPart <= (uint64_t)fcb->header.FileSize.QuadPart &&
                 (uint64_t)len <= (uint64_t)fcb->header.FileSize.QuadPart - (uint64_t)foff.QuadPart) {
-                uint8_t* buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
-                if (!buf) {
-                    ExReleaseResourceLite(&fcb->main);
-                    return e4_complete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
-                }
                 if ((fo->Flags & FO_WRITE_THROUGH) && e4_commit_pending(vcb->fs)) {
                     int cerr = e4_commit(vcb->fs);
                     if (cerr) {
@@ -214,14 +300,13 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
                         return e4_complete(Irp, core_status(cerr), 0);
                     }
                 }
-                size_t done = 0;
                 unsigned io_flags = (fo->Flags & FO_WRITE_THROUGH) ? E4_IO_FUA : 0;
                 e4_ilock_shared(fcb->inode);
-                int err = e4_write_inplace(fcb->inode, (uint64_t)foff.QuadPart, buf, len, io_flags, &done);
+                NTSTATUS fst = write_inplace_mdl(vcb, fcb, (uint64_t)foff.QuadPart, Irp->MdlAddress, len, io_flags);
                 e4_iunlock(fcb->inode);
-                if (err != E4_ERR_UNSUPP) {
-                    Status = err ? core_status(err) : STATUS_SUCCESS;
-                    info = err ? 0 : done;
+                if (fst != STATUS_NOT_SUPPORTED) {
+                    Status = fst;
+                    info = NT_SUCCESS(Status) ? len : 0;
                     if (NT_SUCCESS(Status)) {
                         if (fo->Flags & FO_SYNCHRONOUS_IO)
                             fo->CurrentByteOffset.QuadPart = foff.QuadPart + (LONGLONG)info;
@@ -437,8 +522,11 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
         zero_cached_tail(fcb, fo, old, size);
     /* shrinking: nothing past the new end stays in memory (the cache map's purge doesn't
      * reach a data section without one), and its page is read anew with zeros past it */
-    if (NT_SUCCESS(Status) && size < old)
+    if (NT_SUCCESS(Status) && size < old) {
+        if (fcb->alloc_valid_end > size)
+            fcb->alloc_valid_end = size;
         drop_eof_page(fcb, size, true);
+    }
     e4_fcb_refresh(fcb);
     return Status;
 }

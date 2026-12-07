@@ -62,7 +62,7 @@ NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write) {
 
 /* non-cached and paging reads */
 static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, bool paging, ULONG_PTR* info) {
-    uint8_t* buf;
+    uint8_t* buf = NULL;
     size_t done = 0;
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
     ULONG n;
@@ -74,9 +74,6 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         return STATUS_END_OF_FILE;
     if (!Irp->MdlAddress)
         return STATUS_INVALID_PARAMETER;
-    buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
-    if (!buf)
-        return STATUS_INSUFFICIENT_RESOURCES;
 
     n = (ULONG)min((uint64_t)len, size - off);
     /* a non-cached reader sees what cached writers wrote: that goes to disk first */
@@ -89,6 +86,83 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         if (!NT_SUCCESS(iosb.Status))
             return iosb.Status;
     }
+
+    /* Fast zero-relock MDL path: block-aligned reads of regular non-inline data without
+     * read-only journal overlay pass the caller's locked MDL directly via IoBuildPartialMdl
+     * (no MmGetSystemAddressForMdlSafe, no MmProbeAndLockPages/MmUnlockPages). */
+    uint32_t bs = vcb->block_size;
+    if (!e4_read_needs_core(fcb->inode) && (off & (bs - 1)) == 0 && n >= bs) {
+        struct e4_attr attr;
+        e4_ilock_shared(fcb->inode);
+        e4_getattr(fcb->inode, &attr);
+        uint64_t disk_avail = off < attr.size ? min((uint64_t)n, attr.size - off) : 0;
+        ULONG whole = (ULONG)(disk_avail & ~(uint64_t)(bs - 1));
+        if (whole >= bs) {
+            uint32_t bbits = e4_block_bits(vcb);
+            ULONG pos = 0;
+            NTSTATUS st = STATUS_SUCCESS;
+            while (pos < whole) {
+                struct e4_map m;
+                uint32_t lb = (uint32_t)((off + pos) >> bbits);
+                uint32_t want = (whole - pos) >> bbits;
+                err = e4_bmap(fcb->inode, lb, want, &m);
+                if (err) {
+                    st = e4_status(err);
+                    break;
+                }
+                ULONG step = min(m.len, want) << bbits;
+                if (m.kind == E4_MAP_DATA) {
+                    st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_READ, m.pblk << bbits, Irp->MdlAddress, pos, step, 0);
+                    if (!NT_SUCCESS(st))
+                        break;
+                } else {
+                    if (!buf) {
+                        buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+                        if (!buf) {
+                            st = STATUS_INSUFFICIENT_RESOURCES;
+                            break;
+                        }
+                    }
+                    RtlZeroMemory(buf + pos, step);
+                }
+                pos += step;
+            }
+            if (NT_SUCCESS(st) && pos < n) {
+                /* read the remaining partial tail block (if any) via e4_read */
+                if (!buf)
+                    buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+                if (!buf)
+                    st = STATUS_INSUFFICIENT_RESOURCES;
+                else {
+                    size_t tail_done = 0;
+                    err = e4_read(fcb->inode, off + pos, buf + pos, n - pos, &tail_done);
+                    if (err)
+                        st = e4_status(err);
+                    else
+                        pos += (ULONG)tail_done;
+                }
+            }
+            e4_iunlock(fcb->inode);
+            if (!NT_SUCCESS(st))
+                return st;
+            if (pos < len) {
+                if (!buf) {
+                    buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+                    if (!buf)
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                RtlZeroMemory(buf + pos, len - pos);
+            }
+            *info = paging ? len : n;
+            return STATUS_SUCCESS;
+        }
+        e4_iunlock(fcb->inode);
+    }
+
+    buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+    if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
     e4_ilock_shared(fcb->inode);
     err = e4_read(fcb->inode, off, buf, n, &done);
     e4_iunlock(fcb->inode);
@@ -160,7 +234,7 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
             sizes.FileSize = fcb->header.FileSize;
             sizes.ValidDataLength = fcb->header.ValidDataLength;
             CcInitializeCacheMap(fo, &sizes, FALSE, &g_e4.cc_callbacks, fcb);
-            CcSetReadAheadGranularity(fo, 64 * 1024);
+            CcSetReadAheadGranularity(fo, 256 * 1024);
         }
         /* the cache manager raises (a bad buffer, an in-page error): the lock must go */
         __try {

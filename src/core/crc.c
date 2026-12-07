@@ -9,6 +9,15 @@
 static uint32_t crc32c_table[8][256];
 static uint16_t crc16_table[256];
 static volatile int tables_ready;
+static int have_hw_crc32c;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static int detect_sse42(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    return (ecx & (1u << 20)) != 0;
+}
+#endif
 
 void e4_crc_init(void) {
     if (tables_ready)
@@ -27,12 +36,41 @@ void e4_crc_init(void) {
     for (uint32_t i = 0; i < 256; i++)
         for (int t = 1; t < 8; t++)
             crc32c_table[t][i] = (crc32c_table[t - 1][i] >> 8) ^ crc32c_table[0][crc32c_table[t - 1][i] & 0xff];
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    have_hw_crc32c = detect_sse42();
+#endif
     tables_ready = 1;
 }
 
-/* Linux's crc32c_le(): no pre- or post-inversion here; callers seed with ~0 as ext4 does. */
+/* Linux's crc32c_le(): no pre- or post-inversion here; callers seed with ~0 as ext4 does.
+ * Uses hardware SSE4.2 CRC32 (general-purpose integer registers only, safe in kernel mode
+ * without saving FPU/XMM state) when available, falling back to slicing-by-8. */
 uint32_t e4_crc32c(uint32_t crc, const void* data, size_t len) {
     const uint8_t* p = data;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (have_hw_crc32c) {
+        while (len && ((uintptr_t)p & 7)) {
+            __asm__("crc32b %1, %0" : "+r"(crc) : "rm"(*p));
+            p++;
+            len--;
+        }
+        uint64_t c64 = crc;
+        while (len >= 8) {
+            uint64_t v;
+            __builtin_memcpy(&v, p, 8);
+            __asm__("crc32q %1, %0" : "+r"(c64) : "r"(v));
+            p += 8;
+            len -= 8;
+        }
+        crc = (uint32_t)c64;
+        while (len--) {
+            __asm__("crc32b %1, %0" : "+r"(crc) : "rm"(*p));
+            p++;
+        }
+        return crc;
+    }
+#endif
 
     while (len && ((uintptr_t)p & 7)) {
         crc = crc32c_table[0][(crc ^ *p++) & 0xff] ^ (crc >> 8);

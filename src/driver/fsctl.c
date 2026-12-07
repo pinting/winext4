@@ -237,6 +237,8 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
             e4_ilock_excl(fcb->inode);
             err = e4_fallocate(fcb->inode, start, end - start, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
             e4_iunlock(fcb->inode);
+            if (fcb->alloc_valid_end > start)
+                fcb->alloc_valid_end = start;
             if (err)
                 Status = err == E4_ERR_NOSPC ? STATUS_DISK_FULL : e4_status(err);
         }

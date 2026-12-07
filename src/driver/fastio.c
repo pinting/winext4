@@ -24,9 +24,17 @@ static BOOLEAN __stdcall fast_io_check_if_possible(PFILE_OBJECT fo, PLARGE_INTEG
     UNREFERENCED_PARAMETER(wait);
     UNREFERENCED_PARAMETER(iosb);
     UNREFERENCED_PARAMETER(dev);
-    if (!fcb || !fcb->inode || fcb->is_dir || !read)
+    if (!fcb || !fcb->inode || fcb->is_dir)
         return FALSE;
-    return FsRtlFastCheckLockForRead(&fcb->lock, off, &(LARGE_INTEGER){ .QuadPart = len }, key, fo, PsGetCurrentProcess());
+    if (read)
+        return FsRtlFastCheckLockForRead(&fcb->lock, off, &(LARGE_INTEGER){ .QuadPart = len }, key, fo, PsGetCurrentProcess());
+    if ((fcb->vcb->flags & VCB_READONLY) || (fo->Flags & FO_WRITE_THROUGH) || fcb->sparse || fcb->attr.encrypted ||
+        (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL | E4_APPEND_FL | E4_INLINE_DATA_FL)))
+        return FALSE;
+    if (off->QuadPart < 0 || (uint64_t)off->QuadPart + len > (uint64_t)fcb->header.FileSize.QuadPart ||
+        (uint64_t)off->QuadPart + len > fcb->alloc_valid_end)
+        return FALSE;
+    return FsRtlFastCheckLockForWrite(&fcb->lock, off, &(LARGE_INTEGER){ .QuadPart = len }, key, fo, PsGetCurrentProcess());
 }
 
 static BOOLEAN __stdcall fast_query_basic(PFILE_OBJECT fo, BOOLEAN wait, PFILE_BASIC_INFORMATION b, PIO_STATUS_BLOCK iosb,
@@ -99,6 +107,21 @@ static BOOLEAN __stdcall fast_read(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG le
     if (!fcb || !fcb->inode || fcb->is_dir || fcb->attr.encrypted)
         return FALSE;
     return FsRtlCopyRead(fo, off, len, wait, key, buf, iosb, dev);
+}
+
+static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG len, BOOLEAN wait, ULONG key, PVOID buf,
+                                    PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
+    e4_fcb* fcb = fast_fcb(fo);
+
+    if (!fcb || !fcb->inode || fcb->is_dir || fcb->sparse || (fcb->vcb->flags & VCB_READONLY) ||
+        (fo->Flags & FO_WRITE_THROUGH) || fcb->attr.encrypted ||
+        (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL | E4_APPEND_FL | E4_INLINE_DATA_FL)))
+        return FALSE;
+    if (off->QuadPart < 0 || (off->LowPart == FILE_WRITE_TO_END_OF_FILE && off->HighPart == -1) ||
+        (uint64_t)off->QuadPart + len > (uint64_t)fcb->header.FileSize.QuadPart ||
+        (uint64_t)off->QuadPart + len > fcb->alloc_valid_end)
+        return FALSE;
+    return FsRtlCopyWrite(fo, off, len, wait, key, buf, iosb, dev);
 }
 
 static BOOLEAN __stdcall fast_lock(PFILE_OBJECT fo, PLARGE_INTEGER off, PLARGE_INTEGER len, PEPROCESS proc, ULONG key,
@@ -177,6 +200,7 @@ void e4_fastio_init(void) {
     f->SizeOfFastIoDispatch = sizeof(*f);
     f->FastIoCheckIfPossible = fast_io_check_if_possible;
     f->FastIoRead = fast_read;
+    f->FastIoWrite = fast_write;
     f->FastIoQueryBasicInfo = fast_query_basic;
     f->FastIoQueryStandardInfo = fast_query_standard;
     f->FastIoQueryNetworkOpenInfo = fast_query_network_open;

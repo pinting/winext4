@@ -265,6 +265,8 @@ static NTSTATUS set_allocation(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t alloc) {
                 e4_ilock_excl(fcb->inode);
                 err = e4_fallocate(fcb->inode, from, cur_alloc - from, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
                 e4_iunlock(fcb->inode);
+                if (fcb->alloc_valid_end > from)
+                    fcb->alloc_valid_end = from;
                 if (err && err != E4_ERR_UNSUPP)
                     Status = core_status(err);
                 else if (!err && fcb->prealloc_end > from)

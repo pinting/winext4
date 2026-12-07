@@ -134,6 +134,70 @@ static NTSTATUS io_chunk(e4_kdev* d, UCHAR major, uint64_t off, void* buf, ULONG
     return st;
 }
 
+/* Zero-relock MDL transfer using a caller-owned locked MDL (IoBuildPartialMdl, no
+ * MmProbeAndLockPages / MmUnlockPages / MmGetSystemAddressForMdlSafe). */
+NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, ULONG mdl_off, ULONG len, unsigned flags) {
+    PUCHAR base = (PUCHAR)MmGetMdlVirtualAddress(orig_mdl);
+
+    while (len) {
+        ULONG n = min(len, (ULONG)IO_CHUNK);
+        PIRP irp = IoAllocateIrp(d->target->StackSize, FALSE);
+        PMDL pmdl;
+        KEVENT ev;
+        NTSTATUS st;
+        PIO_STACK_LOCATION sp;
+
+        if (!irp)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        pmdl = IoAllocateMdl(base + mdl_off, n, FALSE, FALSE, NULL);
+        if (!pmdl) {
+            IoFreeIrp(irp);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        IoBuildPartialMdl(orig_mdl, pmdl, base + mdl_off, n);
+        irp->MdlAddress = pmdl;
+        irp->Flags = IRP_NOCACHE;
+        irp->RequestorMode = KernelMode;
+        irp->Tail.Overlay.Thread = PsGetCurrentThread();
+        irp->Tail.Overlay.OriginalFileObject = d->fo;
+        sp = IoGetNextIrpStackLocation(irp);
+        sp->MajorFunction = major;
+        sp->FileObject = d->fo;
+        if (major == IRP_MJ_READ) {
+            sp->Parameters.Read.Length = n;
+            sp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)off;
+        } else {
+            sp->Parameters.Write.Length = n;
+            sp->Parameters.Write.ByteOffset.QuadPart = (LONGLONG)off;
+            if (flags & E4_IO_FUA)
+                sp->Flags |= SL_WRITE_THROUGH;
+        }
+        if (d->override_verify)
+            sp->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+        KeInitializeEvent(&ev, NotificationEvent, FALSE);
+        IoSetCompletionRoutine(irp, io_done, &ev, TRUE, TRUE, TRUE);
+        st = IoCallDriver(d->target, irp);
+        if (st == STATUS_PENDING)
+            KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+        st = irp->IoStatus.Status;
+        if (NT_SUCCESS(st) && irp->IoStatus.Information != n)
+            st = STATUS_UNEXPECTED_IO_ERROR;
+        IoFreeMdl(pmdl);
+        IoFreeIrp(irp);
+        if (!NT_SUCCESS(st)) {
+            InterlockedIncrement(&d->io_errors);
+            InterlockedIncrement64(&g_e4.io_errors);
+            ERR("%s of %lu bytes at %llu failed: 0x%08lx", major == IRP_MJ_READ ? "read" : "write", n,
+                (unsigned long long)off, st);
+            return st;
+        }
+        mdl_off += n;
+        off += n;
+        len -= n;
+    }
+    return STATUS_SUCCESS;
+}
+
 static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsigned flags) {
     uint8_t* p = buf;
     while (len) {

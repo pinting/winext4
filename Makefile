@@ -28,8 +28,8 @@ all:
 	rm -f dist/winext4.sys
 	osslsigncode sign -certs $(CERT).crt -key $(CERT).key -n WinExt4 -h sha256 -ph \
 		-in $(BUILD)/winext4.sys -out dist/winext4.sys >/dev/null
-	cp src/inf/winext4.inf dist/
-	cd dist && sha256sum winext4.sys winext4.inf
+	cp src/inf/winext4.inf scripts/install.bat scripts/uninstall.bat dist/
+	cd dist && sha256sum winext4.sys winext4.inf install.bat uninstall.bat
 
 clean:
 	rm -rf build dist

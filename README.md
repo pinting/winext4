@@ -91,8 +91,8 @@ enabled (`bcdedit /set testsigning on`) to load a test-signed driver.
 
 ## Installing
 
-Copy `winext4.sys` and `winext4.inf` from `dist/` into one folder on the Windows machine
-(for example `C:\winext4`).
+Copy the contents of `dist/` (`winext4.sys`, `winext4.inf`, `install.bat`, `uninstall.bat`)
+into one folder on the Windows machine (for example `C:\winext4`).
 
 1. Back up the disks you want to use. To try the driver without writing anything, set the
    `ReadOnly` parameter to 1 after installing (see Configuration above) and restart.
@@ -107,29 +107,31 @@ Copy `winext4.sys` and `winext4.inf` from `dist/` into one folder on the Windows
    shutdown /r /t 0
    ```
 
-5. Optionally exclude the folder and the installed driver from Microsoft Defender so it
+5. Optionally exclude the install folder and the installed driver from Microsoft Defender so it
    doesn't quarantine the freshly built binary (PowerShell):
-   `Add-MpPreference -ExclusionPath C:\winext4,C:\Windows\System32\drivers\winext4.sys`
-6. Right-click `winext4.inf` and choose Install or run this from an elevated prompt:
+   `Add-MpPreference -ExclusionPath C:\opt\bin,C:\Windows\System32\drivers\winext4.sys`
+6. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
+   automatically requests Administrator privileges via UAC):
 
    ```
-   rundll32 setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 132 C:\winext4\winext4.inf
+   install.bat
    ```
 
-   This copies `winext4.sys` to `C:\Windows\System32\drivers`, registers it as a file
-   system driver that starts at boot and starts it right away.
-7. Restart anyway, so the driver comes up the way it will on every later boot (the test
+   This copies `winext4.sys`, `winext4.inf`, and `uninstall-winext4.bat` to `C:\opt\bin`,
+   adds `C:\opt\bin` to the system `PATH` if not already present, and installs `winext4.inf`
+   (copying `winext4.sys` to `C:\Windows\System32\drivers` and registering the boot-start
+   file system driver).
+7. Restart Windows so the driver comes up the way it will on every later boot (the test
    suite does the same). After the restart, `sc query winext4` shows the driver as `RUNNING`
    and ext4 partitions get drive letters when they are attached.
 
 For ext4 inside a LUKS container, also install [WinLUKS](https://github.com/pinting/winluks)
-and open the container with `winluks open`; WinExt4 then mounts the decrypted volume and
-gives it a drive letter.
+and open the container with `winluks open` (or the WinLUKS tray icon); WinExt4 then mounts
+the decrypted volume and gives it a drive letter.
 
-To uninstall it, run
-`rundll32 setupapi.dll,InstallHinfSection DefaultUninstall.NTamd64 132 C:\winext4\winext4.inf`
-and restart. Turn test signing off again with `bcdedit /set testsigning off` once no
-test-signed driver is installed.
+To uninstall, run `C:\opt\bin\uninstall-winext4.bat` (or `uninstall.bat` from `dist/` — it
+also auto-elevates via UAC) and restart. Turn test signing off again with
+`bcdedit /set testsigning off` once no test-signed driver is installed.
 
 ## Licence
 

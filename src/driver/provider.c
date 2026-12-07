@@ -1044,17 +1044,6 @@ static NTSTATUS vd_ioctl(e4_voldev* vd, PIRP Irp) {
             return e4_complete(Irp, Status, 0);
         *(BOOLEAN*)buf = FALSE;
         return e4_complete(Irp, STATUS_SUCCESS, sizeof(BOOLEAN));
-    case IOCTL_STORAGE_GET_HOTPLUG_INFO: {
-        STORAGE_HOTPLUG_INFO* h = buf;
-
-        if (!NT_SUCCESS(Status = out_check(sl, sizeof(*h))))
-            return e4_complete(Irp, Status, 0);
-        RtlZeroMemory(h, sizeof(*h));
-        h->Size = sizeof(*h);
-        h->MediaRemovable = vd->removable;
-        h->DeviceHotplug = TRUE;
-        return e4_complete(Irp, STATUS_SUCCESS, sizeof(*h));
-    }
     case IOCTL_DISK_GET_DRIVE_LAYOUT:
     case IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
     case IOCTL_DISK_SET_DRIVE_LAYOUT:

@@ -413,12 +413,14 @@ static uint32_t tags_per_desc(struct e4_fs *fs) {
     return room / jw->tag_bytes;
 }
 
-/* writes the log: descriptor blocks, the copies, then (after a flush) the commit block */
+/* writes the log: descriptor blocks, the copies (coalesced into contiguous runs), then
+ * (after a flush) the commit block */
 static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t tid) {
     struct e4_jwriter *jw = fs->jw;
     uint32_t bs = fs->block_size, per = tags_per_desc(fs);
     uint32_t ndesc = (n + per - 1) / per;
-    uint8_t *desc = NULL, *data = NULL;
+    uint32_t max_run = e4_max(1u, (256u << 10) >> fs->block_bits);
+    uint8_t *desc = NULL, *data = NULL, *run = NULL;
     int err = 0;
 
     uint32_t need = n + ndesc + 1;
@@ -430,6 +432,8 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
         err = E4_ERR_NOMEM;
         goto out;
     }
+    /* best-effort contiguous staging buffer; falls back to per-block writes under low memory */
+    run = e4_os_alloc((size_t)max_run * bs);
     /* after the last transaction (still the one replayed until the superblock moves past
      * it, so it must stay intact); at the start when it doesn't fit */
     uint32_t pos = jw->live ? jw->tend : jw->first;
@@ -451,7 +455,7 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
         h->h_blocktype = be32(JBD2_DESCRIPTOR_BLOCK);
         h->h_sequence = be32(tid);
         uint32_t off = sizeof(*h);
-        uint32_t desc_pos = pos++;
+        uint32_t desc_pos = pos;
         for (uint32_t k = 0; k < cnt; k++) {
             struct frozen *f = &fr[i + k];
             const uint8_t *src = f->data;
@@ -492,18 +496,42 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
                 e4_memcpy(desc + off, ((struct jbd2_super *)jw->sb)->s_uuid, 16);
                 off += 16;
             }
-            err = e4_dev_write(fs, jw->map[pos++], 1, src, 0);
-            if (err)
-                goto out;
         }
         if (jw->csum2 || jw->csum3) {
             struct jbd2_block_tail *t = (void *)(desc + bs - sizeof(*t));
             t->t_checksum = 0;
             t->t_checksum = be32(e4_crc32c(jw->csum_seed, desc, bs));
         }
-        err = e4_dev_write(fs, jw->map[desc_pos], 1, desc, 0);
-        if (err)
-            goto out;
+        /* Write descriptor + cnt data blocks in contiguous physical runs. */
+        uint32_t total = 1 + cnt;
+        for (uint32_t j = 0; j < total;) {
+            uint64_t pblk = jw->map[desc_pos + j];
+            uint32_t r = 1;
+            while (run && j + r < total && r < max_run && jw->map[desc_pos + j + r] == pblk + r)
+                r++;
+            if (r == 1) {
+                const uint8_t *src = j == 0 ? desc : fr[i + j - 1].data;
+                if (j > 0 && be32(e4_le32(src)) == JBD2_MAGIC) {
+                    e4_memcpy(data, src, bs);
+                    e4_memset(data, 0, 4);
+                    src = data;
+                }
+                err = e4_dev_write(fs, pblk, 1, src, 0);
+            } else {
+                for (uint32_t m = 0; m < r; m++) {
+                    uint8_t *dst = run + (size_t)m * bs;
+                    const uint8_t *src = (j + m) == 0 ? desc : fr[i + j + m - 1].data;
+                    e4_memcpy(dst, src, bs);
+                    if ((j + m) > 0 && be32(e4_le32(src)) == JBD2_MAGIC)
+                        e4_memset(dst, 0, 4);
+                }
+                err = e4_dev_write(fs, pblk, r, run, 0);
+            }
+            if (err)
+                goto out;
+            j += r;
+        }
+        pos += total;
         i += cnt;
     }
     /* the journal superblock points at the transaction; everything before the commit
@@ -534,6 +562,7 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
         jw->tend = pos + 1;
     }
 out:
+    e4_os_free(run);
     e4_os_free(desc);
     e4_os_free(data);
     return err;
@@ -621,6 +650,7 @@ static int super_to_buffer(struct e4_fs *fs, struct e4_tx *h) {
 int e4_commit(struct e4_fs *fs) {
     struct e4_txn *t, *next;
     struct frozen *fr = NULL;
+    uint8_t *slab = NULL;
     uint32_t n = 0;
     int err = 0;
 
@@ -661,8 +691,9 @@ int e4_commit(struct e4_fs *fs) {
             err = E4_ERR_NOMEM;
     }
     if (!err) {
+        slab = e4_os_alloc((size_t)t->nbufs * fs->block_size);
         for (struct e4_buf *b = t->head; b; b = b->tx_next) {
-            fr[n].data = e4_os_alloc(fs->block_size);
+            fr[n].data = slab ? (slab + (size_t)n * fs->block_size) : e4_os_alloc(fs->block_size);
             if (!fr[n].data) {
                 err = E4_ERR_NOMEM;
                 break;
@@ -677,8 +708,11 @@ int e4_commit(struct e4_fs *fs) {
         /* nothing was written: the transaction stays open */
         e4_os_unlock(fs->tx_lock);
         e4_os_unlock(fs->commit_lock);
-        for (uint32_t i = 0; i < n; i++)
-            e4_os_free(fr[i].data);
+        if (slab)
+            e4_os_free(slab);
+        else
+            for (uint32_t i = 0; i < n; i++)
+                e4_os_free(fr[i].data);
         e4_os_free(fr);
         e4_os_free(next);
         return err;
@@ -740,9 +774,11 @@ int e4_commit(struct e4_fs *fs) {
         release_pending(fs, done);
     e4_os_unlock(fs->txlist_lock);
     for (uint32_t i = 0; i < n; i++) {
-        e4_os_free(fr[i].data);
+        if (!slab)
+            e4_os_free(fr[i].data);
         e4_brelse(fr[i].buf);
     }
+    e4_os_free(slab);
     e4_os_free(fr);
     if (done) {
         e4_os_free(done->pend_groups);

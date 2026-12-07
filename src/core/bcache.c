@@ -48,7 +48,6 @@ int e4_bc_init(struct e4_fs *fs, uint32_t max_buffers) {
 }
 
 static void buf_free(struct e4_buf *b) {
-    e4_os_free(b->data);
     e4_os_free(b);
 }
 
@@ -139,15 +138,13 @@ static int lookup(struct e4_fs *fs, uint64_t blk, struct e4_buf **out) {
             return 0;
         }
         e4_os_unlock(bc->lock);
-        /* allocate outside the lock, then look again */
-        nb = e4_os_zalloc(sizeof(*nb));
+        /* allocate buffer header + block payload together outside the lock, then look again */
+        size_t hdr = (sizeof(*nb) + 15u) & ~(size_t)15u;
+        nb = e4_os_alloc(hdr + fs->block_size);
         if (!nb)
             return E4_ERR_NOMEM;
-        nb->data = e4_os_alloc(fs->block_size);
-        if (!nb->data) {
-            e4_os_free(nb);
-            return E4_ERR_NOMEM;
-        }
+        e4_memset(nb, 0, sizeof(*nb));
+        nb->data = (uint8_t *)nb + hdr;
         nb->blk = blk;
         nb->refs = 1;
         nb->fs = fs;
