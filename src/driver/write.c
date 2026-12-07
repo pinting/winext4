@@ -512,14 +512,30 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
         /* cached copies of the range go to disk first, then away */
         bool purged = true;
         if (fcb->sop.DataSectionObject) {
-            CcFlushCache(&fcb->sop, &off, len, &iosb);
-            if (!NT_SUCCESS(iosb.Status)) {
-                Status = iosb.Status;
-                goto out;
+            if (fcb->handles == 1 && !fo->PrivateCacheMap) {
+                /* Sole handle is non-cached: flush, purge, and close any idle standby
+                 * section (e.g., left by a prior scanner) so subsequent non-cached writes
+                 * can use the concurrent async direct path. */
+                CcFlushCache(&fcb->sop, NULL, 0, &iosb);
+                if (!NT_SUCCESS(iosb.Status)) {
+                    Status = iosb.Status;
+                    goto out;
+                }
+                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+                purged = CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE) != FALSE;
+                ExReleaseResourceLite(&fcb->paging);
+                if (purged)
+                    MmForceSectionClosed(&fcb->sop, TRUE);
+            } else {
+                CcFlushCache(&fcb->sop, &off, len, &iosb);
+                if (!NT_SUCCESS(iosb.Status)) {
+                    Status = iosb.Status;
+                    goto out;
+                }
+                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+                purged = CcPurgeCacheSection(&fcb->sop, &off, len, FALSE) != FALSE;
+                ExReleaseResourceLite(&fcb->paging);
             }
-            ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-            purged = CcPurgeCacheSection(&fcb->sop, &off, len, FALSE) != FALSE;
-            ExReleaseResourceLite(&fcb->paging);
         }
         buf = Irp->MdlAddress ? MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute)
                               : NULL;

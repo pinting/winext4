@@ -307,24 +307,72 @@ static void charge(struct e4_inode *in, int64_t clusters) {
  * extended up to want; skips clusters freed by uncommitted transactions */
 static bool find_run(struct e4_fs *fs, uint32_t group, const uint8_t *bm, uint32_t n, uint32_t start, uint32_t want,
                      uint32_t *first, uint32_t *len) {
-    for (uint32_t pass = 0; pass < 2; pass++) {
+    const uint8_t *p0 = NULL, *p1 = NULL, *p2 = NULL;
+    bool has_pend = false;
+
+    if (fs->pend[0]) {
+        e4_os_lock_shared(fs->txlist_lock);
+        p0 = fs->pend[0][group];
+        p1 = fs->pend[1][group];
+        p2 = fs->pend[2][group];
+        has_pend = p0 || p1 || p2;
+    }
+
+    bool found = false;
+    for (uint32_t pass = 0; pass < 2 && !found; pass++) {
         uint32_t lo = pass ? 0 : start, hi = pass ? start : n;
         for (uint32_t i = lo; i < hi; i++) {
-            if (!(i & 7) && i + 8 <= hi && bm[i >> 3] == 0xFF) {
-                i += 7;
-                continue;
+            if (!(i & 7) && i + 8 <= hi) {
+                uint8_t used = bm[i >> 3];
+                if (has_pend) {
+                    if (p0) used |= p0[i >> 3];
+                    if (p1) used |= p1[i >> 3];
+                    if (p2) used |= p2[i >> 3];
+                }
+                if (used == 0xFF) {
+                    if (!(i & 63) && i + 64 <= hi) {
+                        uint64_t u64;
+                        e4_memcpy(&u64, bm + (i >> 3), 8);
+                        if (has_pend) {
+                            uint64_t t;
+                            if (p0) { e4_memcpy(&t, p0 + (i >> 3), 8); u64 |= t; }
+                            if (p1) { e4_memcpy(&t, p1 + (i >> 3), 8); u64 |= t; }
+                            if (p2) { e4_memcpy(&t, p2 + (i >> 3), 8); u64 |= t; }
+                        }
+                        if (u64 == ~0ULL) {
+                            i += 63;
+                            continue;
+                        }
+                    }
+                    i += 7;
+                    continue;
+                }
             }
-            if (bm_test(bm, i) || e4_tx_is_pending(fs, group, i))
+            uint32_t byte = i >> 3;
+            uint8_t mask = (uint8_t)(1u << (i & 7));
+            if ((bm[byte] & mask) ||
+                (has_pend && ((p0 && (p0[byte] & mask)) || (p1 && (p1[byte] & mask)) || (p2 && (p2[byte] & mask)))))
                 continue;
             uint32_t k = 1;
-            while (k < want && i + k < n && !bm_test(bm, i + k) && !e4_tx_is_pending(fs, group, i + k))
+            while (k < want && i + k < n) {
+                uint32_t j = i + k;
+                uint32_t jb = j >> 3;
+                uint8_t jm = (uint8_t)(1u << (j & 7));
+                if ((bm[jb] & jm) ||
+                    (has_pend && ((p0 && (p0[jb] & jm)) || (p1 && (p1[jb] & jm)) || (p2 && (p2[jb] & jm)))))
+                    break;
                 k++;
+            }
             *first = i;
             *len = k;
-            return true;
+            found = true;
+            break;
         }
     }
-    return false;
+
+    if (fs->pend[0])
+        e4_os_unlock(fs->txlist_lock);
+    return found;
 }
 
 static uint32_t block_group(struct e4_fs *fs, uint64_t blk) {
