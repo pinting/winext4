@@ -91,6 +91,8 @@ static e4_fcb* fcb_alloc(e4_vcb* vcb) {
     FsRtlSetupAdvancedHeader(&fcb->header, &fcb->header_mutex);
     FsRtlInitializeFileLock(&fcb->lock, NULL, NULL);
     FsRtlInitializeOplock(&fcb->oplock);
+    InitializeListHead(&fcb->list);
+    InitializeListHead(&fcb->hash_list);
     return fcb;
 }
 
@@ -145,10 +147,12 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out) {
     LIST_ENTRY* le;
     int err;
 
+    LIST_ENTRY* bucket = &vcb->fcb_hash[ino & (E4_FCB_BUCKETS - 1)];
+
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink) {
-        fcb = CONTAINING_RECORD(le, e4_fcb, list);
-        if (!fcb->is_volume && fcb->inode && fcb->ino == ino) {
+    for (le = bucket->Flink; le != bucket; le = le->Flink) {
+        fcb = CONTAINING_RECORD(le, e4_fcb, hash_list);
+        if (fcb->inode && fcb->ino == ino) {
             fcb->refs++;
             ExReleaseResourceLite(&vcb->resource);
             *out = fcb;
@@ -173,6 +177,7 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out) {
         fcb->sparse = true;
     e4_fcb_set_size(fcb, NULL, fcb->attr.size);
     InsertTailList(&vcb->fcbs, &fcb->list);
+    InsertHeadList(bucket, &fcb->hash_list);
     ExReleaseResourceLite(&vcb->resource);
     *out = fcb;
     return STATUS_SUCCESS;
@@ -181,14 +186,15 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out) {
 /* the size Windows sees of an open file (its cached data may not be on disk yet);
  * false if the inode has no FCB */
 bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size) {
+    LIST_ENTRY* bucket = &vcb->fcb_hash[ino & (E4_FCB_BUCKETS - 1)];
     LIST_ENTRY* le;
     bool found = false;
 
     /* FCBs are freed under the resource held exclusively: shared is enough to look */
     ExAcquireResourceSharedLite(&vcb->resource, TRUE);
-    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink) {
-        e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
-        if (!fcb->is_volume && fcb->inode && fcb->ino == ino) {
+    for (le = bucket->Flink; le != bucket; le = le->Flink) {
+        e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, hash_list);
+        if (fcb->inode && fcb->ino == ino) {
             *size = (uint64_t)fcb->header.FileSize.QuadPart;
             found = !fcb->is_dir;
             break;
@@ -200,13 +206,14 @@ bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size) {
 
 /* the FCB of an inode if one exists (referenced), else NULL */
 e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino) {
+    LIST_ENTRY* bucket = &vcb->fcb_hash[ino & (E4_FCB_BUCKETS - 1)];
     LIST_ENTRY* le;
     e4_fcb* found = NULL;
 
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink) {
-        e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
-        if (!fcb->is_volume && fcb->inode && fcb->ino == ino) {
+    for (le = bucket->Flink; le != bucket; le = le->Flink) {
+        e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, hash_list);
+        if (fcb->inode && fcb->ino == ino) {
             fcb->refs++;
             found = fcb;
             break;
@@ -242,8 +249,10 @@ void e4_fcb_put(e4_fcb* fcb) {
 
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     last = --fcb->refs == 0;
-    if (last)
+    if (last) {
         RemoveEntryList(&fcb->list);
+        RemoveEntryList(&fcb->hash_list);
+    }
     ExReleaseResourceLite(&vcb->resource);
     if (last)
         fcb_free(fcb);

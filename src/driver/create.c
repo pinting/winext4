@@ -16,66 +16,6 @@
 #define MAX_NAME_UNITS 256
 
 /* ------------------------------------------------------------------------
- * Case-insensitive lookup
- * ------------------------------------------------------------------------ */
-
-struct ci_ctx {
-    PCUNICODE_STRING want;
-    WCHAR* buf;             /* MAX_NAME_UNITS */
-    uint32_t ino;
-    unsigned type;
-    unsigned matches;
-    WCHAR* found;           /* MAX_NAME_UNITS: the matching on-disk name */
-    USHORT found_len;
-};
-
-static int ci_fill(void* ctx, const char* name, unsigned len, uint32_t ino, unsigned type, uint64_t next) {
-    struct ci_ctx* c = ctx;
-    UNICODE_STRING us;
-    int n;
-
-    UNREFERENCED_PARAMETER(next);
-    if ((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.'))
-        return 0;
-    n = e4_name_to_utf16(name, len, (uint16_t*)c->buf, MAX_NAME_UNITS);
-    if (n <= 0 || (USHORT)(n * sizeof(WCHAR)) != c->want->Length)
-        return 0;
-    us.Buffer = c->buf;
-    us.Length = us.MaximumLength = (USHORT)(n * sizeof(WCHAR));
-    if (!RtlEqualUnicodeString(&us, c->want, TRUE))
-        return 0;
-    if (++c->matches == 1) {
-        c->ino = ino;
-        c->type = type;
-        RtlCopyMemory(c->found, c->buf, us.Length);
-        c->found_len = us.Length;
-    }
-    return 0;
-}
-
-/* dir locked shared */
-int e4_ci_lookup(struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, unsigned* type, WCHAR* found) {
-    struct ci_ctx c;
-    int err;
-
-    RtlZeroMemory(&c, sizeof(c));
-    c.want = want;
-    c.found = found;
-    c.buf = e4_alloc(PagedPool, MAX_NAME_UNITS * sizeof(WCHAR));
-    if (!c.buf)
-        return E4_ERR_NOMEM;
-    err = e4_readdir(dir, 0, ci_fill, &c);
-    e4_free(c.buf);
-    if (err)
-        return err;
-    if (c.matches != 1)
-        return E4_ERR_NOENT;
-    *ino = c.ino;
-    *type = c.type;
-    return 0;
-}
-
-/* ------------------------------------------------------------------------
  * The open
  * ------------------------------------------------------------------------ */
 
@@ -310,6 +250,7 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     WCHAR* found = NULL;
     char* u8 = NULL;
     char* name8 = NULL;
+    void* scratch = NULL;
     int name8_len = 0;
     uint32_t parent = 0;
     ACCESS_MASK granted;
@@ -421,13 +362,14 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
 
     path.max = (USHORT)min(0xFFF0, (related ? rel_ccb->name.Length : 0) + name.Length + 2 * sizeof(WCHAR));
     path.buf = e4_alloc(PagedPool, path.max);
-    found = e4_alloc(PagedPool, MAX_NAME_UNITS * sizeof(WCHAR));
-    u8 = e4_alloc(PagedPool, 256);
-    name8 = e4_alloc(PagedPool, 256);
-    if (!path.buf || !found || !u8 || !name8) {
+    scratch = e4_alloc(PagedPool, MAX_NAME_UNITS * sizeof(WCHAR) + 256 + 256);
+    if (!path.buf || !scratch) {
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
+    found = (WCHAR*)scratch;
+    u8 = (char*)scratch + MAX_NAME_UNITS * sizeof(WCHAR);
+    name8 = u8 + 256;
     if (related) {
         if (rel_ccb->name.Length > path.max) {
             Status = STATUS_OBJECT_NAME_INVALID;
@@ -497,7 +439,7 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
         if (err == 0)
             RtlCopyMemory(found, comp.Buffer, comp.Length);
         else if (err == E4_ERR_NOENT && r.ci)
-            err = e4_ci_lookup(cur, &comp, &ino, &type, found);
+            err = e4_ci_lookup(vcb, cur, &comp, &ino, &type, found);
         e4_iunlock(cur);
 
         if (last && target_dir) {
@@ -738,6 +680,8 @@ create_new:
         ExAcquireResourceSharedLite(&vcb->ns, TRUE);
         e4_ilock_excl(cur);
         err = e4_create(cur, u8, (unsigned)len, &ca, &in);
+        if (!err)
+            e4_ci_cache_add(vcb, e4_ino(cur), comp.Buffer, comp.Length / sizeof(WCHAR));
         e4_iunlock(cur);
         ExReleaseResourceLite(&vcb->ns);
         if (err) {
@@ -746,10 +690,10 @@ create_new:
         }
         parent = e4_ino(cur);
         ino = e4_ino(in);
-        e4_iput(in);
         Status = path_append(&path, comp.Buffer, comp.Length);
         if (NT_SUCCESS(Status))
             Status = e4_fcb_get(vcb, ino, &fcb);
+        e4_iput(in);
         if (!NT_SUCCESS(Status))
             goto undo_create;
         if (!mkdir && Irp->Overlay.AllocationSize.QuadPart > 0) {
@@ -808,7 +752,8 @@ create_new:
                 ExAcquireResourceSharedLite(&vcb->ns, TRUE);
                 e4_ilock_excl(cur);
                 e4_ilock_excl(gone);
-                e4_unlink(cur, u8, (unsigned)len, gone);
+                if (!e4_unlink(cur, u8, (unsigned)len, gone))
+                    e4_ci_cache_del_utf8(vcb, e4_ino(cur), u8, (unsigned)len);
                 e4_iunlock(gone);
                 e4_iunlock(cur);
                 ExReleaseResourceLite(&vcb->ns);
@@ -859,8 +804,6 @@ out:
     if (cur)
         e4_iput(cur);
     e4_free(path.buf);
-    e4_free(found);
-    e4_free(u8);
-    e4_free(name8);
+    e4_free(scratch);
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? Irp->IoStatus.Information : (Status == STATUS_REPARSE ? Irp->IoStatus.Information : 0));
 }

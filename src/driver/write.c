@@ -55,6 +55,19 @@ static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
     if (end <= fcb->alloc_valid_end)
         return STATUS_SUCCESS;
 
+    /* Fast path: extending past known on-disk size and prealloc tail always allocates. */
+    uint64_t known_end = max(fcb->attr.size, fcb->prealloc_end);
+    if (off >= known_end) {
+        e4_ilock_excl(in);
+        err = e4_fallocate(in, off, len, E4_FALLOC_KEEP_SIZE);
+        if (err && err != E4_ERR_UNSUPP)
+            Status = core_status(err);
+        else if (!err && off <= fcb->alloc_valid_end && end > fcb->alloc_valid_end)
+            fcb->alloc_valid_end = end;
+        e4_iunlock(in);
+        return Status;
+    }
+
     e4_ilock_shared(in);
     bool holes = has_holes(in, bbits, off, len);
     e4_iunlock(in);
@@ -641,6 +654,11 @@ NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* n
         e4_ilock_excl(dir);
         e4_ilock_excl(fcb->inode);
         err = e4_unlink(dir, name, len, fcb->inode);
+        if (!err) {
+            e4_ci_cache_del_utf8(vcb, parent, name, len);
+            if (fcb->is_dir)
+                e4_ci_cache_invalidate(vcb, fcb->ino);
+        }
         e4_iunlock(fcb->inode);
         e4_iunlock(dir);
         e4_iput(dir);

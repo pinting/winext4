@@ -178,7 +178,11 @@ static NTSTATUS mount_volume(PIRP Irp) {
     vcb->kdev.override_verify = TRUE;
     ExInitializeResourceLite(&vcb->resource);
     ExInitializeResourceLite(&vcb->ns);
+    ExInitializeResourceLite(&vcb->ci_lock);
+    InitializeListHead(&vcb->ci_dirs);
     InitializeListHead(&vcb->fcbs);
+    for (ULONG i = 0; i < E4_FCB_BUCKETS; i++)
+        InitializeListHead(&vcb->fcb_hash[i]);
     InitializeListHead(&vcb->ccbs);
     InitializeListHead(&vcb->notify_list);
     FsRtlNotifyInitializeSync(&vcb->notify_sync);
@@ -249,7 +253,9 @@ fail:
         e4_fcb_put(vcb->volume_fcb);
     if (vcb->fs)
         e4_unmount(vcb->fs);
+    e4_ci_cache_free(vcb);
     FsRtlNotifyUninitializeSync(&vcb->notify_sync);
+    ExDeleteResourceLite(&vcb->ci_lock);
     ExDeleteResourceLite(&vcb->resource);
     ExDeleteResourceLite(&vcb->ns);
     IoDeleteDevice(vdo);
@@ -444,7 +450,9 @@ bool e4_vcb_check_free(e4_vcb* vcb) {
     if (free_vpb)
         ExFreePool(vpb);
 
+    e4_ci_cache_free(vcb);
     FsRtlNotifyUninitializeSync(&vcb->notify_sync);
+    ExDeleteResourceLite(&vcb->ci_lock);
     ExDeleteResourceLite(&vcb->resource);
     ExDeleteResourceLite(&vcb->ns);
     InterlockedDecrement(&g_e4.mounted);

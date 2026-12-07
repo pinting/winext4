@@ -509,7 +509,7 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
     err = e4_lookup(ndir, n8, (unsigned)n8len, &vino, &vtype);
     exact = err == 0;
     if (err == E4_ERR_NOENT && !ccb->case_sensitive) {
-        err = e4_ci_lookup(ndir, &nname, &vino, &vtype, found);
+        err = e4_ci_lookup(vcb, ndir, &nname, &vino, &vtype, found);
         if (!err) {
             v8len = e4_name_from_utf16((const uint16_t*)found, nname.Length / sizeof(WCHAR), v8, 256);
             if (v8len < 0)
@@ -582,14 +582,25 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
     }
     err = 0;
     /* a victim with another spelling goes first (not atomic, but it's only the spelling) */
-    if (victim && (!exact || link))
+    if (victim && (!exact || link)) {
         err = e4_unlink(ndir, v8, (unsigned)v8len, victim);
+        if (!err)
+            e4_ci_cache_del_utf8(vcb, e4_ino(ndir), v8, (unsigned)v8len);
+    }
     if (!err) {
-        if (link)
+        if (link) {
             err = e4_link(ndir, n8, (unsigned)n8len, fcb->inode);
-        else
+            if (!err)
+                e4_ci_cache_add(vcb, e4_ino(ndir), nname.Buffer, nname.Length / sizeof(WCHAR));
+        } else {
             err = e4_rename(odir, ccb->name8, ccb->name8_len, fcb->inode, ndir, n8, (unsigned)n8len,
                             (victim && exact) ? victim : NULL, 0);
+            if (!err) {
+                e4_ci_cache_del_utf8(vcb, e4_ino(odir), ccb->name8, ccb->name8_len);
+                if (!(victim && exact))
+                    e4_ci_cache_add(vcb, e4_ino(ndir), nname.Buffer, nname.Length / sizeof(WCHAR));
+            }
+        }
     }
     unlock_inodes(locks, nlocked);
     if (err) {

@@ -34,6 +34,7 @@ add_library(winext4 SHARED
     driver/mount.c
     driver/fsd.c
     driver/fcb.c
+    driver/dirci.c
     driver/create.c
     driver/cleanup.c
     driver/read.c

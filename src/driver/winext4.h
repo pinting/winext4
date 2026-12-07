@@ -170,6 +170,8 @@ enum { VD_ACTIVE = 0, VD_CLOSING = 1, VD_DEAD = 2 };
 #define VCB_REMOVABLE   0x08
 #define VCB_SHUTDOWN    0x10
 
+#define E4_FCB_BUCKETS  256
+
 struct e4_fcb;
 
 typedef struct e4_vcb {
@@ -182,7 +184,12 @@ typedef struct e4_vcb {
     struct e4_fs* fs;
     ERESOURCE resource;                 /* FCB table, CCB list, state */
     ERESOURCE ns;                       /* the namespace: shared by changes, exclusive by renames */
+    ERESOURCE ci_lock;                  /* per-directory CI name-hash cache */
+    LIST_ENTRY ci_dirs;                 /* LRU of e4_ci_dir */
+    ULONG ci_dir_count;
+    SIZE_T ci_bytes;
     LIST_ENTRY fcbs;
+    LIST_ENTRY fcb_hash[E4_FCB_BUCKETS];
     LIST_ENTRY ccbs;                    /* every open file object's CCB (resource) */
     bool quick_removal;                 /* a hotplug disk without a write cache policy: the
                                          * last handle of a changed file writes everything */
@@ -240,6 +247,7 @@ typedef struct e4_fcb {
     UCHAR del_len;
     char del_name[256];
     LIST_ENTRY list;                    /* vcb->fcbs */
+    LIST_ENTRY hash_list;               /* vcb->fcb_hash[ino & (E4_FCB_BUCKETS - 1)] */
 } e4_fcb;
 
 typedef struct e4_ccb {
@@ -314,8 +322,12 @@ uint64_t e4_fcb_alloc_size(e4_fcb* fcb);
 NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir);
 e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino);
 bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size);
-/* the unique case-insensitive match of a name (found: its spelling, 256 units) */
-int e4_ci_lookup(struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, unsigned* type, WCHAR* found);
+/* dirci.c: case-insensitive lookup + bounded per-directory hash cache */
+int e4_ci_lookup(e4_vcb* vcb, struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, unsigned* type, WCHAR* found);
+void e4_ci_cache_add(e4_vcb* vcb, uint32_t dir_ino, const WCHAR* name, USHORT chars);
+void e4_ci_cache_del_utf8(e4_vcb* vcb, uint32_t dir_ino, const char* name, unsigned len);
+void e4_ci_cache_invalidate(e4_vcb* vcb, uint32_t dir_ino);
+void e4_ci_cache_free(e4_vcb* vcb);
 
 /* changes (write.c, fileinfo.c) */
 NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
