@@ -111,7 +111,9 @@ static void gdt_release(struct e4_fs *fs) {
     if (fs->gdt) {
         for (uint32_t i = 0; i < fs->gdt_blocks; i++)
             if (fs->gdt[i]) {
-                __atomic_and_fetch(&fs->gdt[i]->flags, ~E4_BUF_PINNED, __ATOMIC_RELAXED);
+                /* a block replayed into memory stays pinned until the cache goes */
+                if (!(fs->gdt[i]->flags & E4_BUF_OVERLAY))
+                    __atomic_and_fetch(&fs->gdt[i]->flags, ~E4_BUF_PINNED, __ATOMIC_RELAXED);
                 e4_brelse(fs->gdt[i]);
             }
         e4_os_free(fs->gdt);

@@ -5,7 +5,9 @@
  * a scan pass finds the last complete transaction, a revoke pass collects revoke
  * records, a replay pass writes the logged blocks home. Checksums v2/v3 are verified.
  * A read-only mount replays into pinned cache buffers (the overlay) instead of the disk.
- * The fast-commit area isn't replayed. */
+ * The fast-commit area isn't replayed: if it holds fast commits of the transaction that was
+ * running at the crash (changes Linux acknowledged to fsync), the volume is mounted
+ * read-only and recovered in memory only, so that Linux or e2fsck can still replay them. */
 
 #include "e4_int.h"
 
@@ -20,6 +22,7 @@ struct jrec {
     struct e4_inode *jinode;
     struct jbd2_super jsb;
     uint32_t first, last;   /* log area [first, last) */
+    uint32_t fc_end;        /* fast-commit area [last, fc_end); fc_end == last: none */
     uint32_t bs;
     bool csum2, csum3, is64;
     uint32_t csum_seed;
@@ -380,6 +383,7 @@ static int load_jsb(struct jrec *j, char *why, size_t why_len) {
     uint32_t maxlen = be32(s->s_maxlen);
     j->first = be32(s->s_first);
     j->last = maxlen;
+    j->fc_end = maxlen;
     if (incompat & JBD2_FEATURE_INCOMPAT_FAST_COMMIT) {
         uint32_t fc = be32(s->s_num_fc_blks) ? be32(s->s_num_fc_blks) : JBD2_MIN_FC_BLOCKS;
         if (fc >= maxlen) {
@@ -398,6 +402,47 @@ static int load_jsb(struct jrec *j, char *why, size_t why_len) {
         return e4_corrupt(fs, "journal start", start);
     }
     return 0;
+}
+
+/* ext4 fast-commit tags (Linux fs/ext4/fast_commit.h): a tag and its length, packed in the
+ * fast-commit blocks, which start with a head and end each commit with a tail */
+#define EXT4_FC_TAG_PAD     7
+#define EXT4_FC_TAG_TAIL    8
+#define EXT4_FC_TAG_HEAD    9
+
+/* whether the fast-commit area holds a complete fast commit of transaction tid (the one
+ * running at the crash: Linux replays those after the full commits). Checksums aren't
+ * checked, so a damaged one counts too: it only costs a read-only mount. */
+static bool fc_pending(struct jrec *j, uint32_t tid) {
+    bool head = false;
+
+    for (uint32_t b = j->last; b < j->fc_end; b++) {
+        struct e4_map m;
+        if (e4_bmap(j->jinode, b, 1, &m) || m.kind != E4_MAP_DATA ||
+            e4_dev_read(j->fs, m.pblk + (b - m.lblk), 1, j->data))
+            return false;
+        for (uint32_t off = 0; off + 4 <= j->bs;) {
+            uint16_t tag = e4_le16(j->data + off), len = e4_le16(j->data + off + 2);
+            const uint8_t *v = j->data + off + 4;
+            if (off + 4 + len > j->bs)
+                return false;
+            if (!head) {
+                /* the first tag of the area is the head, of this transaction or stale */
+                if (tag != EXT4_FC_TAG_HEAD || len < 8 || e4_le32(v + 4) != tid)
+                    return false;
+                head = true;
+            } else if (tag == EXT4_FC_TAG_TAIL) {
+                if (len < 8)
+                    return false;
+                return e4_le32(v) == tid;
+            } else if (tag == 0 || tag > EXT4_FC_TAG_HEAD)
+                return false;
+            off += 4 + len;
+            if (tag == EXT4_FC_TAG_PAD)
+                break;  /* the rest of the block */
+        }
+    }
+    return false;
 }
 
 int e4_journal_recover(struct e4_fs *fs, char *why, size_t why_len) {
@@ -431,6 +476,14 @@ int e4_journal_recover(struct e4_fs *fs, char *why, size_t why_len) {
         goto done;
     }
     err = one_pass(&j, PASS_SCAN);
+    if (!err && !j.overlay && j.fc_end > j.last && fc_pending(&j, j.end_tid)) {
+        E4_WARN("journal: fast commits of transaction %u are waiting to be replayed: mounted read-only", j.end_tid);
+        j.overlay = true;
+        fs->readonly = true;
+        fs->discard = false;
+        e4_strlcpy(fs->ro_reason, "the journal holds fast commits: mount it in Linux or run e2fsck first",
+                   sizeof(fs->ro_reason));
+    }
     if (!err)
         err = one_pass(&j, PASS_REVOKE);
     if (!err)

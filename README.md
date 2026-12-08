@@ -70,8 +70,11 @@ lists every author and project WinExt4 draws on.
 
 ## Limitations
 
-* Fast commits (`fast_commit`) are not replayed; after an unclean Linux shutdown with fast
-  commits, recovery falls back to the last full journal commit.
+* Fast commits (`fast_commit`) are not replayed. A volume whose journal holds fast commits
+  of the transaction Linux was running when it went down (changes it confirmed to `fsync`
+  after its last full commit) is recovered in memory only and mounted read-only, so that
+  nothing is lost: mount it in Linux once, or run `e2fsck` on it (WSL works), and it mounts
+  read-write again. Stale fast commits, of older transactions, are ignored, as Linux does.
 * ext4 POSIX ACLs are not mapped to Windows ACLs. Volumes present a fixed security
   descriptor and map the read-only attribute to POSIX write permission bits.
 * fscrypt-encrypted (`encrypt`) files and directories are listed by name in unencrypted
