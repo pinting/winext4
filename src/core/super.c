@@ -397,9 +397,22 @@ static void fs_free(struct e4_fs *fs) {
     e4_tx_free(fs);
     e4_alloc_free(fs);
     gdt_release(fs);
+    /* the inodes left in the table: cached ones without references (and any a failed
+     * mount or an unmount with open files left behind) */
+    for (uint32_t i = 0; fs->ihash && i <= fs->ihash_mask; i++) {
+        struct e4_inode *in = fs->ihash[i];
+        while (in) {
+            struct e4_inode *n = in->hnext;
+            e4_os_lock_free(in->lock);
+            e4_os_free(in->raw);
+            e4_os_free(in);
+            in = n;
+        }
+        fs->ihash[i] = NULL;
+    }
     e4_bc_free(fs);
     if (fs->icache_lock)
-        e4_os_lock_free(fs->icache_lock);
+        e4_os_mutex_free(fs->icache_lock);
     e4_os_free(fs->ihash);
     if (fs->sb_lock)
         e4_os_lock_free(fs->sb_lock);
@@ -506,8 +519,9 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
     fs->dev_size = dev_size;
     fs->sector_size = sector_size ? sector_size : 512;
     fs->sb_lock = e4_os_lock_new();
-    fs->icache_lock = e4_os_lock_new();
-    fs->ihash_mask = 1023;
+    fs->icache_lock = e4_os_mutex_new();
+    fs->ihash_mask = 4095;
+    fs->lru_max = 4096;
     fs->ihash = e4_os_zalloc((fs->ihash_mask + 1) * sizeof(*fs->ihash));
     if (!fs->sb_lock || !fs->icache_lock || !fs->ihash) {
         err = E4_ERR_NOMEM;
@@ -685,22 +699,8 @@ int e4_unmount(struct e4_fs *fs) {
     e4_orphan_free(fs);
     e4_jw_free(fs);
     e4_quota_free(fs);
-    if (fs->icount)
-        E4_WARN("unmount with %u inodes still referenced", fs->icount);
-    /* inodes still cached without references */
-    e4_os_lock_excl(fs->icache_lock);
-    for (uint32_t i = 0; i <= fs->ihash_mask; i++) {
-        struct e4_inode *in = fs->ihash[i];
-        while (in) {
-            struct e4_inode *n = in->hnext;
-            e4_os_lock_free(in->lock);
-            e4_os_free(in->raw);
-            e4_os_free(in);
-            in = n;
-        }
-        fs->ihash[i] = NULL;
-    }
-    e4_os_unlock(fs->icache_lock);
+    if (fs->icount > fs->lru_count)
+        E4_WARN("unmount with %u inodes still referenced", fs->icount - fs->lru_count);
     fs_free(fs);
     return err;
 }

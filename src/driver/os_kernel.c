@@ -63,6 +63,31 @@ void e4_os_unlock(e4_lock* l) {
     KeLeaveCriticalRegion();
 }
 
+/* push locks: an interlocked operation when uncontended (an ERESOURCE costs several);
+ * normal kernel APCs stay off while one is held, as for the resources */
+struct e4_mutex {
+    EX_PUSH_LOCK pl;
+};
+
+e4_mutex* e4_os_mutex_new(void) {
+    e4_mutex* m = e4_alloc(NonPagedPoolNx, sizeof(*m));
+    if (m)
+        m->pl = 0;  /* ExInitializePushLock */
+    return m;
+}
+
+void e4_os_mutex_free(e4_mutex* m) { e4_free(m); }
+
+void e4_os_mutex_lock(e4_mutex* m) {
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusiveEx(&m->pl, 0);
+}
+
+void e4_os_mutex_unlock(e4_mutex* m) {
+    ExReleasePushLockExclusiveEx(&m->pl, 0);
+    KeLeaveCriticalRegion();
+}
+
 static NTSTATUS __stdcall io_done(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
     UNREFERENCED_PARAMETER(dev);
     UNREFERENCED_PARAMETER(irp);
@@ -346,6 +371,10 @@ fail:
 
 static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsigned flags) {
     uint8_t* p = buf;
+    LONG64 t0 = e4_perf_now();
+    int k = major == IRP_MJ_READ ? 0 : 1;
+
+    InterlockedAdd64(&g_e4.dev_bytes[k], (LONG64)len);
     while (len) {
         ULONG n = (ULONG)min(len, (size_t)IO_CHUNK);
         NTSTATUS st = io_chunk(d, major, off, p, n, flags);
@@ -363,6 +392,7 @@ static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsi
         off += n;
         len -= n;
     }
+    e4_perf_add(&g_e4.dev_count[k], &g_e4.dev_ticks[k], t0);
     return 0;
 }
 
@@ -380,6 +410,7 @@ int e4_os_flush(void* dev) {
     KEVENT ev;
     NTSTATUS st;
     PIO_STACK_LOCATION sp;
+    LONG64 t0 = e4_perf_now();
 
     irp = IoAllocateIrp(d->target->StackSize, FALSE);
     if (!irp)
@@ -397,6 +428,7 @@ int e4_os_flush(void* dev) {
         KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
     st = irp->IoStatus.Status;
     IoFreeIrp(irp);
+    e4_perf_add(&g_e4.dev_count[2], &g_e4.dev_ticks[2], t0);
     /* devices without a cache may not implement flushing */
     if (!NT_SUCCESS(st) && st != STATUS_INVALID_DEVICE_REQUEST && st != STATUS_NOT_SUPPORTED) {
         ERR("flush failed: 0x%08lx", st);

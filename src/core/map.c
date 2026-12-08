@@ -648,3 +648,34 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
     e4_os_free(zero);
     return err;
 }
+
+int e4_mark_written(struct e4_inode *in, uint64_t off, uint64_t len) {
+    struct e4_fs *fs = in->fs;
+    uint32_t mask = fs->block_size - 1;
+    uint64_t lb = off >> fs->block_bits, le = (off + len + mask) >> fs->block_bits;
+    int err = check_data_write(in);
+
+    while (!err && lb < le) {
+        struct e4_map m;
+        uint32_t want = (uint32_t)e4_min(le - lb, (uint64_t)CHUNK_BLOCKS);
+        err = e4_bmap(in, (uint32_t)lb, want, &m);
+        if (err)
+            break;
+        uint32_t n = e4_max(e4_min(m.len, want), 1u);
+        if (m.kind == E4_MAP_UNWRITTEN) {
+            struct e4_tx h;
+            err = e4_tx_begin(fs, CHUNK_CREDITS, &h);
+            if (err)
+                break;
+            err = e4_map_alloc(&h, in, (uint32_t)lb, n, false, &m);
+            if (!err)
+                n = e4_max(m.len, 1u);
+            int e1 = err ? 0 : e4_inode_write(&h, in);
+            int e2 = e4_tx_end(&h);
+            if (!err)
+                err = e1 ? e1 : e2;
+        }
+        lb += n;
+    }
+    return err;
+}

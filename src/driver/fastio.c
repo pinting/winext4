@@ -104,9 +104,14 @@ static BOOLEAN __stdcall fast_read(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG le
                                    PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
     e4_fcb* fcb = fast_fcb(fo);
 
+    LONG64 t0 = e4_perf_now();
+    BOOLEAN r;
+
     if (!fcb || !fcb->inode || fcb->is_dir || fcb->attr.encrypted)
         return FALSE;
-    return FsRtlCopyRead(fo, off, len, wait, key, buf, iosb, dev);
+    r = FsRtlCopyRead(fo, off, len, wait, key, buf, iosb, dev);
+    e4_perf_add(&g_e4.fast_count[0], &g_e4.fast_ticks[0], t0);
+    return r;
 }
 
 static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG len, BOOLEAN wait, ULONG key, PVOID buf,
@@ -121,7 +126,12 @@ static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG l
         (uint64_t)off->QuadPart + len > (uint64_t)fcb->header.FileSize.QuadPart ||
         (uint64_t)off->QuadPart + len > fcb->alloc_valid_end)
         return FALSE;
-    return FsRtlCopyWrite(fo, off, len, wait, key, buf, iosb, dev);
+    {
+        LONG64 t0 = e4_perf_now();
+        BOOLEAN r = FsRtlCopyWrite(fo, off, len, wait, key, buf, iosb, dev);
+        e4_perf_add(&g_e4.fast_count[1], &g_e4.fast_ticks[1], t0);
+        return r;
+    }
 }
 
 static BOOLEAN __stdcall fast_lock(PFILE_OBJECT fo, PLARGE_INTEGER off, PLARGE_INTEGER len, PEPROCESS proc, ULONG key,
@@ -204,6 +214,7 @@ void e4_fastio_init(void) {
     f->FastIoQueryBasicInfo = fast_query_basic;
     f->FastIoQueryStandardInfo = fast_query_standard;
     f->FastIoQueryNetworkOpenInfo = fast_query_network_open;
+    f->FastIoQueryOpen = e4_fast_query_open;
     f->FastIoLock = fast_lock;
     f->FastIoUnlockSingle = fast_unlock_single;
     f->FastIoUnlockAll = fast_unlock_all;

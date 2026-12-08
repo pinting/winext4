@@ -228,6 +228,10 @@ int e4_truncate(struct e4_inode *inode, uint64_t size);
 #define E4_FALLOC_PUNCH     2   /* free the range (keeps the size) */
 #define E4_FALLOC_ZERO      4   /* the range reads as zeros afterwards */
 int e4_fallocate(struct e4_inode *inode, uint64_t off, uint64_t len, unsigned mode);
+/* After a direct write into unwritten extents (which fallocate made, and which read as
+ * zeros meanwhile) has reached the disk: [off, off+len) holds data now. Blocks of the
+ * range that are holes or data already stay as they are. */
+int e4_mark_written(struct e4_inode *inode, uint64_t off, uint64_t len);
 
 struct e4_setattr {
     unsigned mask;
@@ -277,6 +281,7 @@ bool e4_dir_casefolded(struct e4_inode *dir);
 
 /* index: E4_XATTR_INDEX_*; name without the prefix */
 typedef int (*e4_xattr_cb)(void *ctx, int index, const char *name, unsigned len, uint32_t value_size);
+bool e4_xattr_none(struct e4_inode *in);
 int e4_xattr_list(struct e4_inode *inode, e4_xattr_cb cb, void *ctx);
 /* E4_ERR_NODATA if missing; E4_ERR_RANGE (with *vlen) if size is too small; buf may be
  * NULL with size 0 to ask the size */

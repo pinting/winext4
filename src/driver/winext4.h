@@ -23,6 +23,14 @@
 #define E4_TAG 'x4tE'
 
 /* driver-wide state */
+/* push locks (Windows 8 and later export them; MinGW's headers lack the declarations) */
+NTKERNELAPI VOID FASTCALL ExAcquirePushLockExclusiveEx(PEX_PUSH_LOCK PushLock, ULONG Flags);
+/* tells the file system filters that a dismount is complete (ntifs.h, Windows 8 on) */
+NTKERNELAPI NTSTATUS FsRtlDismountComplete(PDEVICE_OBJECT DeviceObject, NTSTATUS DismountStatus);
+NTKERNELAPI VOID FASTCALL ExReleasePushLockExclusiveEx(PEX_PUSH_LOCK PushLock, ULONG Flags);
+NTKERNELAPI VOID FASTCALL ExAcquirePushLockSharedEx(PEX_PUSH_LOCK PushLock, ULONG Flags);
+NTKERNELAPI VOID FASTCALL ExReleasePushLockSharedEx(PEX_PUSH_LOCK PushLock, ULONG Flags);
+
 typedef struct {
     PDRIVER_OBJECT drvobj;
     PDEVICE_OBJECT ctldev;          /* \Device\WinExt4: control device and file system device */
@@ -46,7 +54,21 @@ typedef struct {
     CACHE_MANAGER_CALLBACKS cc_callbacks;
     FAST_IO_DISPATCH fast_io;
     bool shutting_down;
+    /* winext4_stats version 2 counters */
+    volatile LONG64 irp_count[WINEXT4_PERF_MAJORS], irp_ticks[WINEXT4_PERF_MAJORS];
+    volatile LONG64 fast_count[4], fast_ticks[4];
+    volatile LONG64 dev_count[3], dev_ticks[3], dev_bytes[2];
+    volatile LONG64 probe_count[8], probe_ticks[8];
 } e4_driver;
+
+/* profiling probes: E4_PROBE_BEGIN(t); ...; E4_PROBE_END(n, t) times a section into probe n */
+#define E4_PROBE_BEGIN(t) LONG64 t = e4_perf_now()
+#define E4_PROBE_END(n, t) e4_perf_add(&g_e4.probe_count[n], &g_e4.probe_ticks[n], t)
+static inline LONG64 e4_perf_now(void) { return KeQueryPerformanceCounter(NULL).QuadPart; }
+static inline void e4_perf_add(volatile LONG64* count, volatile LONG64* ticks, LONG64 t0) {
+    InterlockedIncrement64(count);
+    InterlockedAdd64(ticks, e4_perf_now() - t0);
+}
 
 extern e4_driver g_e4;
 
@@ -93,6 +115,10 @@ void e4_lock_global_excl(void);
 void e4_lock_global_shared(void);
 void e4_unlock_global(void);
 void e4_sleep_ms(ULONG ms);
+/* The cache and memory managers can raise STATUS_CANT_WAIT out of a waiting copy (seen
+ * under memory pressure, write-through writes): the request runs again with every lock let
+ * go first, as FAT and NTFS post it. True (after a pause) while a retry is due. */
+bool e4_cant_wait_retry(NTSTATUS Status, ULONG* tries, ULONG ino, const char* what);
 NTSTATUS e4_dev_ioctl(PDEVICE_OBJECT dev, PFILE_OBJECT fo, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen,
                       ULONG_PTR* ret_len);
 #define E4_MAX_ASYNC_RUNS 32
@@ -170,7 +196,7 @@ enum { VD_ACTIVE = 0, VD_CLOSING = 1, VD_DEAD = 2 };
 #define VCB_REMOVABLE   0x08
 #define VCB_SHUTDOWN    0x10
 
-#define E4_FCB_BUCKETS  256
+#define E4_FCB_BUCKETS  1024
 
 struct e4_fcb;
 
@@ -190,6 +216,8 @@ typedef struct e4_vcb {
     SIZE_T ci_bytes;
     LIST_ENTRY fcbs;
     LIST_ENTRY fcb_hash[E4_FCB_BUCKETS];
+    EX_PUSH_LOCK fcb_hash_lock;         /* changes take it exclusive (with resource): a
+                                         * look takes it shared instead of the resource */
     LIST_ENTRY ccbs;                    /* every open file object's CCB (resource) */
     bool quick_removal;                 /* a hotplug disk without a write cache policy: the
                                          * last handle of a changed file writes everything */
@@ -321,7 +349,7 @@ ULONG e4_ea_size_inode(struct e4_inode* in, bool encrypted, bool locked);
 uint64_t e4_fcb_alloc_size(e4_fcb* fcb);
 NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir);
 e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino);
-bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size);
+bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size, LONG* handles);
 /* dirci.c: case-insensitive lookup + bounded per-directory hash cache */
 int e4_ci_lookup(e4_vcb* vcb, struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, unsigned* type, WCHAR* found);
 void e4_ci_cache_add(e4_vcb* vcb, uint32_t dir_ino, const WCHAR* name, USHORT chars);
@@ -365,6 +393,7 @@ NTSTATUS e4_fsd_pnp(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_get_reparse(e4_fcb* fcb, PIRP Irp, void* out, ULONG outlen, ULONG_PTR* written);
 NTSTATUS e4_build_symlink_reparse(e4_fcb* fcb, void** out, ULONG* outlen);
 void e4_fastio_init(void);
+BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni, PDEVICE_OBJECT dev);
 void* e4_user_buffer(PIRP Irp);
 NTSTATUS e4_cc_init(void);
 

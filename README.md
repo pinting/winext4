@@ -76,6 +76,11 @@ lists every author and project WinExt4 draws on.
   when clean and online resize is not supported.
 * Windows does not unload registered file system drivers, so replacing or uninstalling
   `winext4.sys` requires a reboot.
+* Every mount on a volume of another driver (WinLUKS) leaves that volume's device object
+  referenced by Windows' file system filter stack until the next boot, so the other driver
+  can't be unloaded meanwhile (`sc stop winluks` says STOPPED, but the image stays and a
+  new start fails). NTFS and exFAT mounts don't do this; WinExt4's own references are all
+  released.
 
 ## Building
 

@@ -42,7 +42,7 @@ struct e4_buf {
 #define E4_BC_SHARDS 32
 
 struct e4_bcache {
-    e4_lock *lock;
+    e4_mutex *lock;
     struct e4_buf **hash;
     uint32_t hash_mask;
     uint32_t count, max;
@@ -121,10 +121,14 @@ struct e4_fs {
 
     struct e4_bcache bc;
 
-    e4_lock *icache_lock;
+    e4_mutex *icache_lock;
     struct e4_inode **ihash;
     uint32_t ihash_mask;
-    uint32_t icount;
+    uint32_t icount;            /* inodes in the table, referenced or cached */
+    /* unreferenced inodes kept for the next iget (a directory listing, a stat), least
+     * recently used first; at most lru_max (0: none kept) */
+    struct e4_inode *lru_first, *lru_last;
+    uint32_t lru_count, lru_max;
 
     struct e4_journal *journal;
     uint32_t overlay_count;     /* replayed blocks kept in memory */
@@ -237,6 +241,8 @@ struct e4_inode {
     uint32_t ino;
     volatile long refs;
     struct e4_inode *hnext;
+    struct e4_inode *lru_prev, *lru_next;  /* on fs's LRU list while unreferenced */
+    bool on_lru;
     e4_lock *lock;
 
     uint8_t *raw;               /* the on-disk inode (fs->inode_size bytes) */
@@ -263,6 +269,8 @@ static inline bool e4_is_lnk(const struct e4_inode *i) { return (i->mode & E4_S_
 
 /* iget that also loads deleted inodes (orphans) */
 int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode **out);
+/* drops the cached (unreferenced) inode ino, if there is one */
+void e4_icache_forget(struct e4_fs *fs, uint32_t ino);
 /* the inode's block and byte offset in it */
 int e4_inode_loc(struct e4_fs *fs, uint32_t ino, uint64_t *blk, uint32_t *off);
 uint32_t e4_inode_blocks_used(struct e4_inode *inode); /* i_block blocks of non-extent maps */

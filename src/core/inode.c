@@ -130,6 +130,68 @@ fail:
     return err;
 }
 
+/* the LRU list of unreferenced inodes; icache_lock held */
+static void lru_del(struct e4_fs *fs, struct e4_inode *in) {
+    if (!in->on_lru)
+        return;
+    if (in->lru_prev)
+        in->lru_prev->lru_next = in->lru_next;
+    else
+        fs->lru_first = in->lru_next;
+    if (in->lru_next)
+        in->lru_next->lru_prev = in->lru_prev;
+    else
+        fs->lru_last = in->lru_prev;
+    in->lru_prev = in->lru_next = NULL;
+    in->on_lru = false;
+    fs->lru_count--;
+}
+
+static void lru_add(struct e4_fs *fs, struct e4_inode *in) {
+    in->lru_next = NULL;
+    in->lru_prev = fs->lru_last;
+    if (fs->lru_last)
+        fs->lru_last->lru_next = in;
+    else
+        fs->lru_first = in;
+    fs->lru_last = in;
+    in->on_lru = true;
+    fs->lru_count++;
+}
+
+static void unhash(struct e4_fs *fs, struct e4_inode *in) {
+    struct e4_inode **pp = &fs->ihash[ihash(fs, in->ino)];
+    while (*pp && *pp != in)
+        pp = &(*pp)->hnext;
+    if (*pp)
+        *pp = in->hnext;
+    fs->icount--;
+}
+
+static void inode_free(struct e4_inode *in) {
+    e4_os_lock_free(in->lock);
+    e4_os_free(in->raw);
+    e4_os_free(in);
+}
+
+/* drops the cached (unreferenced) inode ino, if there is one */
+void e4_icache_forget(struct e4_fs *fs, uint32_t ino) {
+    struct e4_inode *in;
+    e4_os_mutex_lock(fs->icache_lock);
+    for (in = fs->ihash[ihash(fs, ino)]; in; in = in->hnext)
+        if (in->ino == ino)
+            break;
+    if (in && in->on_lru) {
+        E4_WARN("inode %u: allocated while cached", ino);
+        lru_del(fs, in);
+        unhash(fs, in);
+    } else
+        in = NULL;
+    e4_os_mutex_unlock(fs->icache_lock);
+    if (in)
+        inode_free(in);
+}
+
 int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) { return e4_iget_flags(fs, ino, false, out); }
 
 int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode **out) {
@@ -137,12 +199,12 @@ int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode *
     int err;
 
     for (;;) {
-        e4_os_lock_excl(fs->icache_lock);
+        e4_os_mutex_lock(fs->icache_lock);
         for (in = fs->ihash[ihash(fs, ino)]; in; in = in->hnext)
             if (in->ino == ino)
                 break;
         if (in && in->dying) {
-            e4_os_unlock(fs->icache_lock);
+            e4_os_mutex_unlock(fs->icache_lock);
             if (nin) {
                 e4_os_lock_free(nin->lock);
                 e4_os_free(nin->raw);
@@ -151,8 +213,9 @@ int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode *
             return E4_ERR_NOENT;
         }
         if (in) {
-            in->refs++;
-            e4_os_unlock(fs->icache_lock);
+            if (in->refs++ == 0)
+                lru_del(fs, in);
+            e4_os_mutex_unlock(fs->icache_lock);
             if (nin) {
                 e4_os_lock_free(nin->lock);
                 e4_os_free(nin->raw);
@@ -166,11 +229,11 @@ int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode *
             nin->hnext = fs->ihash[h];
             fs->ihash[h] = nin;
             fs->icount++;
-            e4_os_unlock(fs->icache_lock);
+            e4_os_mutex_unlock(fs->icache_lock);
             *out = nin;
             return 0;
         }
-        e4_os_unlock(fs->icache_lock);
+        e4_os_mutex_unlock(fs->icache_lock);
         err = load(fs, ino, orphan, &nin);
         if (err)
             return err;
@@ -178,9 +241,9 @@ int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode *
 }
 
 void e4_iref(struct e4_inode *in) {
-    e4_os_lock_excl(in->fs->icache_lock);
+    e4_os_mutex_lock(in->fs->icache_lock);
     in->refs++;
-    e4_os_unlock(in->fs->icache_lock);
+    e4_os_mutex_unlock(in->fs->icache_lock);
 }
 
 void e4_iput(struct e4_inode *in) {
@@ -189,9 +252,9 @@ void e4_iput(struct e4_inode *in) {
     if (!in)
         return;
     fs = in->fs;
-    e4_os_lock_excl(fs->icache_lock);
+    e4_os_mutex_lock(fs->icache_lock);
     if (--in->refs > 0) {
-        e4_os_unlock(fs->icache_lock);
+        e4_os_mutex_unlock(fs->icache_lock);
         return;
     }
     if (e4_raw(in)->i_links_count == 0 && in->ino >= fs->first_ino && !in->dying && !in->bad && !fs->readonly &&
@@ -199,23 +262,30 @@ void e4_iput(struct e4_inode *in) {
         /* the last reference to a deleted inode: free it (no handle may be held here) */
         in->dying = true;
         in->refs = 1;
-        e4_os_unlock(fs->icache_lock);
+        e4_os_mutex_unlock(fs->icache_lock);
         int err = e4_inode_evict(in);
         if (err)
             E4_WARN("inode %u: can't free it (%s); it stays an orphan", in->ino, e4_strerror(err));
-        e4_os_lock_excl(fs->icache_lock);
+        e4_os_mutex_lock(fs->icache_lock);
         in->refs--;
     }
-    struct e4_inode **pp = &fs->ihash[ihash(fs, in->ino)];
-    while (*pp && *pp != in)
-        pp = &(*pp)->hnext;
-    if (*pp)
-        *pp = in->hnext;
-    fs->icount--;
-    e4_os_unlock(fs->icache_lock);
-    e4_os_lock_free(in->lock);
-    e4_os_free(in->raw);
-    e4_os_free(in);
+    if (in->refs == 0 && !in->dying && !in->bad && e4_raw(in)->i_links_count != 0 && fs->lru_max) {
+        /* kept for the next iget; the oldest goes if there are too many */
+        struct e4_inode *victim = NULL;
+        lru_add(fs, in);
+        if (fs->lru_count > fs->lru_max) {
+            victim = fs->lru_first;
+            lru_del(fs, victim);
+            unhash(fs, victim);
+        }
+        e4_os_mutex_unlock(fs->icache_lock);
+        if (victim)
+            inode_free(victim);
+        return;
+    }
+    unhash(fs, in);
+    e4_os_mutex_unlock(fs->icache_lock);
+    inode_free(in);
 }
 
 uint32_t e4_ino(struct e4_inode *in) { return in->ino; }

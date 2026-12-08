@@ -24,6 +24,14 @@ bool e4_os_try_shared(e4_lock *l);
 bool e4_os_try_excl(e4_lock *l);
 void e4_os_unlock(e4_lock *l);
 
+/* A mutex for short sections that never block on I/O or take another lock of its kind
+ * (table lookups): cheaper than e4_lock. Not recursive. */
+typedef struct e4_mutex e4_mutex;
+e4_mutex *e4_os_mutex_new(void);
+void e4_os_mutex_free(e4_mutex *m);
+void e4_os_mutex_lock(e4_mutex *m);
+void e4_os_mutex_unlock(e4_mutex *m);
+
 /* Block I/O on the volume: byte offsets and lengths are multiples of the device's sector
  * size and buffers are 8-byte aligned. Returns 0 or a negative E4_ERR_*. */
 #define E4_IO_FUA   0x1     /* write through the device cache */

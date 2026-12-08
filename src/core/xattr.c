@@ -134,6 +134,14 @@ static int list_one(void *ctx, struct e4_inode *in, const struct xregion *r, con
     return lc->cb(lc->ctx, e->e_name_index, e->e_name, e->e_name_len, e->e_value_size);
 }
 
+/* true if the inode certainly has no extended attributes: no xattr block and no entry in
+ * the inode body. Needs no lock (a racing setxattr may or may not be seen, as with any
+ * query that ran a moment earlier): listings use it to skip the locked walk. */
+bool e4_xattr_none(struct e4_inode *in) {
+    struct xregion r;
+    return !in->file_acl && (!ibody(in, &r) || r.first + 4 > r.end || e4_le32(r.first) == 0);
+}
+
 int e4_xattr_list(struct e4_inode *in, e4_xattr_cb cb, void *ctx) {
     struct list_ctx lc = {cb, ctx};
     int err = walk(in, list_one, &lc);

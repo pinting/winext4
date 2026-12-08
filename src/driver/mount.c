@@ -183,6 +183,7 @@ static NTSTATUS mount_volume(PIRP Irp) {
     InitializeListHead(&vcb->fcbs);
     for (ULONG i = 0; i < E4_FCB_BUCKETS; i++)
         InitializeListHead(&vcb->fcb_hash[i]);
+    vcb->fcb_hash_lock = 0;
     InitializeListHead(&vcb->ccbs);
     InitializeListHead(&vcb->notify_list);
     FsRtlNotifyInitializeSync(&vcb->notify_sync);
@@ -588,6 +589,8 @@ NTSTATUS e4_volume_fsctl(e4_vcb* vcb, PIRP Irp, ULONG code, bool* handled) {
             return STATUS_INVALID_PARAMETER;
         FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_DISMOUNT);
         Status = e4_dismount(vcb, true);
+        /* tells the file system filters the dismount is over, as FAT does */
+        FsRtlDismountComplete(vcb->target, Status);
         if (!NT_SUCCESS(Status))
             FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_DISMOUNT_FAILED);
         return Status;

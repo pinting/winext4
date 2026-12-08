@@ -119,6 +119,15 @@ void e4_sleep_ms(ULONG ms) {
     KeDelayExecutionThread(KernelMode, FALSE, &t);
 }
 
+bool e4_cant_wait_retry(NTSTATUS Status, ULONG* tries, ULONG ino, const char* what) {
+    if (Status != STATUS_CANT_WAIT || *tries >= 50)
+        return false;
+    if (!(*tries)++)
+        WARN("%s inode %u: the cache manager couldn't wait; trying again\n", what, ino);
+    e4_sleep_ms(min(*tries, 20UL));
+    return true;
+}
+
 NTSTATUS e4_dev_ioctl(PDEVICE_OBJECT dev, PFILE_OBJECT fo, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen,
                       ULONG_PTR* ret_len) {
     KEVENT event;
@@ -163,6 +172,30 @@ static NTSTATUS control_ioctl(PIRP Irp) {
         st->corruption_errors = (uint64_t)g_e4.corruption_errors;
         st->io_errors = (uint64_t)g_e4.io_errors;
         RtlStringCbCopyA(st->version_string, sizeof(st->version_string), WINEXT4_VERSION);
+        {
+            LARGE_INTEGER f;
+            KeQueryPerformanceCounter(&f);
+            st->perf_freq = (uint64_t)f.QuadPart;
+        }
+        for (int i = 0; i < WINEXT4_PERF_MAJORS; i++) {
+            st->irp_count[i] = (uint64_t)g_e4.irp_count[i];
+            st->irp_ticks[i] = (uint64_t)g_e4.irp_ticks[i];
+        }
+        for (int i = 0; i < 4; i++) {
+            st->fast_count[i] = (uint64_t)g_e4.fast_count[i];
+            st->fast_ticks[i] = (uint64_t)g_e4.fast_ticks[i];
+        }
+        for (int i = 0; i < 3; i++) {
+            st->dev_count[i] = (uint64_t)g_e4.dev_count[i];
+            st->dev_ticks[i] = (uint64_t)g_e4.dev_ticks[i];
+        }
+        for (int i = 0; i < 8; i++) {
+            st->probe_count[i] = (uint64_t)g_e4.probe_count[i];
+            st->probe_ticks[i] = (uint64_t)g_e4.probe_ticks[i];
+        }
+        st->dev_bytes[0] = (uint64_t)g_e4.dev_bytes[0];
+        st->dev_bytes[1] = (uint64_t)g_e4.dev_bytes[1];
+
         return complete(Irp, STATUS_SUCCESS, sizeof(winext4_stats));
     }
     case IOCTL_WINEXT4_READ_LOG: {

@@ -85,7 +85,11 @@ NTSTATUS e4_fsd_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     }
 
     __try {
+        LONG64 t0 = e4_perf_now();
+        UCHAR major = sl->MajorFunction;
         Status = route(vcb, Irp);
+        if (major < WINEXT4_PERF_MAJORS)
+            e4_perf_add(&g_e4.irp_count[major], &g_e4.irp_ticks[major], t0);
     } __except (filter(GetExceptionCode())) {
         Status = GetExceptionCode();
         DBG("exception %08lx in major %u\n", Status, sl->MajorFunction);

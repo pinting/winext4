@@ -118,7 +118,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
             e4_iput(in);
             if ((a.mode & E4_S_IFMT) == E4_S_IFREG) {
                 uint64_t open_size;
-                if (e4_fcb_open_size(c->vcb, ino, &open_size) && open_size != a.size) {
+                if (e4_fcb_open_size(c->vcb, ino, &open_size, NULL) && open_size != a.size) {
                     uint64_t bs = c->vcb->block_size;
                     uint64_t alloc = (open_size + bs - 1) & ~(bs - 1);
                     a.size = open_size;

@@ -2,3 +2,8 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
 KeQuerySystemTimePrecise
+ExAcquirePushLockExclusiveEx
+ExReleasePushLockExclusiveEx
+ExAcquirePushLockSharedEx
+ExReleasePushLockSharedEx
+FsRtlDismountComplete

@@ -248,6 +248,7 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
     ULONG_PTR info = 0;
     NTSTATUS Status;
     bool locked = false;
+    ULONG tries = 0;
 
     if (sl->MinorFunction & IRP_MN_COMPLETE) {
         CcMdlReadComplete(fo, Irp->MdlAddress);
@@ -274,6 +275,7 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
     if (!paging && !FsRtlCheckLockForReadAccess(&fcb->lock, Irp))
         return e4_complete(Irp, STATUS_FILE_LOCK_CONFLICT, 0);
 
+again:
     if (!paging) {
         ExAcquireResourceSharedLite(&fcb->main, TRUE);
         locked = true;
@@ -335,6 +337,11 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
 out:
     if (locked)
         ExReleaseResourceLite(&fcb->main);
+    if (!paging && e4_cant_wait_retry(Status, &tries, fcb->ino, "reading")) {
+        locked = false;
+        info = 0;
+        goto again;
+    }
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? info : 0);
 }
 

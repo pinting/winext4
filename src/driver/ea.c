@@ -77,7 +77,7 @@ static int sum_ea_size(void* ctx, int index, const char* name, unsigned len, uin
 ULONG e4_ea_size_inode(struct e4_inode* in, bool encrypted, bool locked) {
     struct ea_size_ctx s = { 0 };
 
-    if (!in || encrypted)
+    if (!in || encrypted || e4_xattr_none(in))
         return 0;
     if (!locked)
         e4_ilock_shared(in);

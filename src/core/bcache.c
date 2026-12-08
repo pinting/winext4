@@ -35,7 +35,7 @@ int e4_bc_init(struct e4_fs *fs, uint32_t max_buffers) {
     while (size < max_buffers)
         size <<= 1;
     bc->hash = e4_os_zalloc(size * sizeof(*bc->hash));
-    bc->lock = e4_os_lock_new();
+    bc->lock = e4_os_mutex_new();
     if (!bc->hash || !bc->lock)
         return E4_ERR_NOMEM;
     for (int i = 0; i < E4_BC_SHARDS; i++)
@@ -83,7 +83,7 @@ void e4_bc_free(struct e4_fs *fs) {
             bc->shard[i] = NULL;
         }
     if (bc->lock) {
-        e4_os_lock_free(bc->lock);
+        e4_os_mutex_free(bc->lock);
         bc->lock = NULL;
     }
 }
@@ -101,9 +101,9 @@ static void evict_locked(struct e4_bcache *bc, bool all) {
 }
 
 void e4_bc_shrink(struct e4_fs *fs, bool all) {
-    e4_os_lock_excl(fs->bc.lock);
+    e4_os_mutex_lock(fs->bc.lock);
     evict_locked(&fs->bc, all);
-    e4_os_unlock(fs->bc.lock);
+    e4_os_mutex_unlock(fs->bc.lock);
 }
 
 /* finds or creates the buffer, referenced */
@@ -114,14 +114,14 @@ static int lookup(struct e4_fs *fs, uint64_t blk, struct e4_buf **out) {
     if (blk >= fs->blocks)
         return e4_corrupt(fs, "block number beyond the end of the file system", blk);
     for (;;) {
-        e4_os_lock_excl(bc->lock);
+        e4_os_mutex_lock(bc->lock);
         for (b = bc->hash[bhash(bc, blk)]; b; b = b->hnext)
             if (b->blk == blk)
                 break;
         if (b) {
             if (b->refs++ == 0)
                 lru_del(b);
-            e4_os_unlock(bc->lock);
+            e4_os_mutex_unlock(bc->lock);
             if (nb)
                 buf_free(nb);
             *out = b;
@@ -133,11 +133,11 @@ static int lookup(struct e4_fs *fs, uint64_t blk, struct e4_buf **out) {
             bc->hash[h] = nb;
             bc->count++;
             evict_locked(bc, false);
-            e4_os_unlock(bc->lock);
+            e4_os_mutex_unlock(bc->lock);
             *out = nb;
             return 0;
         }
-        e4_os_unlock(bc->lock);
+        e4_os_mutex_unlock(bc->lock);
         /* allocate buffer header + block payload together outside the lock, then look again */
         size_t hdr = (sizeof(*nb) + 15u) & ~(size_t)15u;
         nb = e4_os_alloc(hdr + fs->block_size);
@@ -189,19 +189,19 @@ void e4_brelse(struct e4_buf *b) {
     if (!b)
         return;
     bc = &b->fs->bc;
-    e4_os_lock_excl(bc->lock);
+    e4_os_mutex_lock(bc->lock);
     if (--b->refs == 0) {
         if (!(b->flags & E4_BUF_UPTODATE)) {
             /* a failed read: forget it */
             unhash(bc, b);
-            e4_os_unlock(bc->lock);
+            e4_os_mutex_unlock(bc->lock);
             buf_free(b);
             return;
         }
         if (!(b->flags & (E4_BUF_PINNED | E4_BUF_DIRTY)))
             lru_add_tail(bc, b);
     }
-    e4_os_unlock(bc->lock);
+    e4_os_mutex_unlock(bc->lock);
 }
 
 int e4_bnew(struct e4_fs *fs, uint64_t blk, struct e4_buf **out) {
@@ -222,7 +222,7 @@ e4_lock *e4_bc_shard(struct e4_fs *fs, uint64_t blk) { return fs->bc.shard[blk %
 
 void e4_bforget(struct e4_fs *fs, uint64_t blk, uint64_t count) {
     struct e4_bcache *bc = &fs->bc;
-    e4_os_lock_excl(bc->lock);
+    e4_os_mutex_lock(bc->lock);
     if (count > bc->count) {
         /* fewer cached buffers than blocks: walk the table */
         for (uint32_t i = 0; i <= bc->hash_mask; i++) {
@@ -253,7 +253,7 @@ void e4_bforget(struct e4_fs *fs, uint64_t blk, uint64_t count) {
             }
         }
     }
-    e4_os_unlock(bc->lock);
+    e4_os_mutex_unlock(bc->lock);
 }
 
 struct e4_buf *e4_bc_overlay(struct e4_fs *fs, uint64_t blk) {
@@ -262,7 +262,7 @@ struct e4_buf *e4_bc_overlay(struct e4_fs *fs, uint64_t blk) {
 
     if (!fs->overlay_count)
         return NULL;
-    e4_os_lock_excl(bc->lock);
+    e4_os_mutex_lock(bc->lock);
     for (b = bc->hash[bhash(bc, blk)]; b; b = b->hnext)
         if (b->blk == blk)
             break;
@@ -270,7 +270,7 @@ struct e4_buf *e4_bc_overlay(struct e4_fs *fs, uint64_t blk) {
         b->refs++;
     else
         b = NULL;
-    e4_os_unlock(bc->lock);
+    e4_os_mutex_unlock(bc->lock);
     return b;
 }
 

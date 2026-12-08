@@ -172,9 +172,9 @@ int e4_tx_dirty(struct e4_tx *h, struct e4_buf *b) {
     struct e4_txn *t = fs->running;
     if (b->tx_tid != t->tid) {
         /* referenced while on the list */
-        e4_os_lock_excl(fs->bc.lock);
+        e4_os_mutex_lock(fs->bc.lock);
         b->refs++;
-        e4_os_unlock(fs->bc.lock);
+        e4_os_mutex_unlock(fs->bc.lock);
         b->tx_tid = t->tid;
         b->tx_next = t->head;
         t->head = b;

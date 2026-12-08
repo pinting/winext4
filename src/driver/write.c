@@ -149,7 +149,7 @@ static void init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
  * Returns STATUS_SUCCESS with *out_nruns, STATUS_BUFFER_OVERFLOW if > max_runs (fall back
  * to sync write_inplace_mdl), STATUS_NOT_SUPPORTED if not pure E4_MAP_DATA, or error. */
 static NTSTATUS collect_write_runs(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, ULONG len, e4_io_run* runs, ULONG max_runs,
-                                   ULONG* out_nruns) {
+                                   ULONG* out_nruns, bool allow_unwritten, bool* unwritten) {
     uint32_t bs = vcb->block_size;
     uint32_t bbits = e4_block_bits(vcb);
     struct e4_attr attr;
@@ -171,8 +171,13 @@ static NTSTATUS collect_write_runs(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, ULONG
         err = e4_bmap(fcb->inode, cur, rem, &m);
         if (err)
             return core_status(err);
-        if (m.kind != E4_MAP_DATA || m.len == 0)
-            return STATUS_NOT_SUPPORTED;
+        if (m.kind == E4_MAP_UNWRITTEN && allow_unwritten && m.len) {
+            *unwritten = true;
+        } else if (m.kind != E4_MAP_DATA || m.len == 0) {
+            /* blocks to allocate first (fill_direct), in extent-mapped files */
+            return (attr.flags & E4_EXTENTS_FL) && m.kind != E4_MAP_DATA ? STATUS_MORE_PROCESSING_REQUIRED
+                                                                         : STATUS_NOT_SUPPORTED;
+        }
         uint32_t step = min(m.len, rem);
         ULONG bytes = step << bbits;
         uint64_t doff = m.pblk << bbits;
@@ -283,7 +288,9 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
         e4_io_run runs[E4_MAX_ASYNC_RUNS];
         ULONG nruns = 0;
         e4_ilock_shared(fcb->inode);
-        NTSTATUS rst = collect_write_runs(fcb->vcb, fcb, off, wlen, runs, E4_MAX_ASYNC_RUNS, &nruns);
+        NTSTATUS rst = collect_write_runs(fcb->vcb, fcb, off, wlen, runs, E4_MAX_ASYNC_RUNS, &nruns, false, NULL);
+        if (rst == STATUS_MORE_PROCESSING_REQUIRED)
+            rst = STATUS_NOT_SUPPORTED;
         if (NT_SUCCESS(rst)) {
             e4_fcb_async_begin(fcb);
             e4_iunlock(fcb->inode);
@@ -320,7 +327,122 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
     return STATUS_SUCCESS;
 }
 
-NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
+/* A non-cached write over blocks still to allocate (a file sized with SetEndOfFile and then
+ * written unbuffered, as CopyFile does with large files) runs in a worker thread, so that the
+ * caller's next overlapped writes go out meanwhile instead of waiting behind it. The blocks
+ * are allocated unwritten (they read as zeros until the data is down), written without the
+ * inode lock, then marked written; the FCB stays locked shared all along, which keeps out
+ * truncation, cleanup and the cached paths. STATUS_NOT_SUPPORTED: the ordinary path, which
+ * also reports errors such as a full disk. */
+static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len) {
+    PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
+    unsigned io_flags = (fo->Flags & FO_WRITE_THROUGH) ? E4_IO_FUA : 0;
+    e4_io_run runs[E4_MAX_ASYNC_RUNS];
+    ULONG nruns = 0, i;
+    bool unwritten = false;
+    NTSTATUS st = STATUS_NOT_SUPPORTED;
+    int err;
+
+    ExAcquireResourceSharedLite(&fcb->main, TRUE);
+    if (!fcb->inode || fcb->sop.DataSectionObject || off > (uint64_t)fcb->header.FileSize.QuadPart ||
+        len > (uint64_t)fcb->header.FileSize.QuadPart - off)
+        goto out;
+    e4_ilock_excl(fcb->inode);
+    err = e4_fallocate(fcb->inode, off, len, E4_FALLOC_KEEP_SIZE);
+    e4_iunlock(fcb->inode);
+    if (err)
+        goto out;
+    e4_ilock_shared(fcb->inode);
+    st = collect_write_runs(vcb, fcb, off, len, runs, E4_MAX_ASYNC_RUNS, &nruns, true, &unwritten);
+    e4_iunlock(fcb->inode);
+    if (!NT_SUCCESS(st)) {
+        st = STATUS_NOT_SUPPORTED;
+        goto out;
+    }
+    for (i = 0; i < nruns && NT_SUCCESS(st); i++)
+        st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, runs[i].disk_off, Irp->MdlAddress, runs[i].mdl_off, runs[i].len,
+                            io_flags);
+    if (NT_SUCCESS(st) && unwritten) {
+        e4_ilock_excl(fcb->inode);
+        err = e4_mark_written(fcb->inode, off, len);
+        e4_iunlock(fcb->inode);
+        if (err)
+            st = core_status(err);
+    }
+    if (fcb->sop.DataSectionObject) {
+        /* a cached read opened the cache meanwhile (it does that under a shared lock too) and
+         * may hold the zeros the unwritten extents read as */
+        LARGE_INTEGER loff;
+        loff.QuadPart = (LONGLONG)off;
+        ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+        (void)CcPurgeCacheSection(&fcb->sop, &loff, len, FALSE);
+        ExReleaseResourceLite(&fcb->paging);
+    }
+    if (NT_SUCCESS(st) && (fo->Flags & FO_WRITE_THROUGH)) {
+        err = e4_commit_pending(vcb->fs) ? e4_commit(vcb->fs) : e4_os_flush(&vcb->kdev);
+        if (err)
+            st = core_status(err);
+    }
+    if (NT_SUCCESS(st))
+        InterlockedOr((volatile LONG*)&fo->Flags, FO_FILE_MODIFIED);
+out:
+    ExReleaseResourceLite(&fcb->main);
+    return st;
+}
+
+struct fill_req {
+    PIO_WORKITEM wi;
+    e4_vcb* vcb;
+    e4_fcb* fcb;
+    PIRP Irp;
+    uint64_t off;
+    ULONG len;
+};
+
+static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post);
+
+static void __stdcall fill_work(PDEVICE_OBJECT dev, PVOID ctx) {
+    struct fill_req* q = ctx;
+    NTSTATUS st;
+
+    UNREFERENCED_PARAMETER(dev);
+    FsRtlEnterFileSystem();
+    IoSetTopLevelIrp(q->Irp);
+    st = fill_direct(q->vcb, q->fcb, q->Irp, q->off, q->len);
+    if (st == STATUS_NOT_SUPPORTED)
+        (void)write_irp(q->vcb, q->Irp, false);
+    else
+        e4_complete(q->Irp, st, NT_SUCCESS(st) ? q->len : 0);
+    IoSetTopLevelIrp(NULL);
+    FsRtlExitFileSystem();
+    IoFreeWorkItem(q->wi);
+    e4_free(q);
+}
+
+/* hands the write to fill_work; false if it couldn't */
+static bool post_fill(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len) {
+    struct fill_req* q = e4_alloc(NonPagedPoolNx, sizeof(*q));
+
+    if (!q)
+        return false;
+    q->wi = IoAllocateWorkItem(vcb->vdo);
+    if (!q->wi) {
+        e4_free(q);
+        return false;
+    }
+    q->vcb = vcb;
+    q->fcb = fcb;
+    q->Irp = Irp;
+    q->off = off;
+    q->len = len;
+    IoMarkIrpPending(Irp);
+    IoQueueWorkItem(q->wi, fill_work, DelayedWorkQueue, q);
+    return true;
+}
+
+NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) { return write_irp(vcb, Irp, true); }
+
+static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
     e4_fcb* fcb = fo ? fo->FsContext : NULL;
@@ -333,6 +455,7 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
     ULONG_PTR info = 0;
     NTSTATUS Status = STATUS_SUCCESS;
     uint64_t end;
+    ULONG tries = 0;
 
     if (sl->MinorFunction & IRP_MN_COMPLETE) {
         CcMdlWriteComplete(fo, &sl->Parameters.Write.ByteOffset, Irp->MdlAddress);
@@ -391,7 +514,14 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
                     ULONG nruns = 0;
                     e4_ilock_shared(fcb->inode);
                     NTSTATUS rst = collect_write_runs(vcb, fcb, (uint64_t)foff.QuadPart, len, runs, E4_MAX_ASYNC_RUNS,
-                                                      &nruns);
+                                                      &nruns, false, NULL);
+                    if (rst == STATUS_MORE_PROCESSING_REQUIRED) {
+                        e4_iunlock(fcb->inode);
+                        ExReleaseResourceLite(&fcb->main);
+                        if (may_post && post_fill(vcb, fcb, Irp, (uint64_t)foff.QuadPart, len))
+                            return STATUS_PENDING;
+                        goto generic;
+                    }
                     if (NT_SUCCESS(rst)) {
                         e4_fcb_async_begin(fcb);
                         e4_iunlock(fcb->inode);
@@ -428,11 +558,15 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
         }
     }
 
+generic:
+again:
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     e4_fcb_async_drain(fcb);
-    if (to_eof)
+    /* resolved once: a retry writes at the same place (an append mustn't land twice) */
+    if (to_eof) {
         off = fcb->header.FileSize;
-    else if (off.LowPart == FILE_USE_FILE_POINTER_POSITION && off.HighPart == -1)
+        to_eof = false;
+    } else if (off.LowPart == FILE_USE_FILE_POINTER_POSITION && off.HighPart == -1)
         off = fo->CurrentByteOffset;
     if (off.QuadPart < 0) {
         Status = STATUS_INVALID_PARAMETER;
@@ -606,6 +740,11 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
 out:
     e4_fcb_refresh(fcb);
     ExReleaseResourceLite(&fcb->main);
+    if (e4_cant_wait_retry(Status, &tries, fcb->ino, "writing")) {
+        Status = STATUS_SUCCESS;
+        info = 0;
+        goto again;
+    }
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? info : 0);
 }
 

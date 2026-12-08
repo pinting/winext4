@@ -89,8 +89,23 @@ static unsigned entry_name_len(struct e4_fs *fs, const struct e4_dirent *d) {
 
 /* compares an entry's name with the query (casefolded when the query has a folded form,
  * like Linux's ext4_match: names that aren't valid UTF-8 compare as bytes) */
+/* the same bytes: a lookup compares against every entry of a leaf, and names of one
+ * directory often share a prefix (file0001, file0002), so the tails are compared first,
+ * inline, before the full comparison */
+static inline bool same_name(const char *a, const char *b, unsigned len) {
+    if (len >= 8) {
+        uint64_t x, y;
+        e4_memcpy(&x, a + len - 8, 8);
+        e4_memcpy(&y, b + len - 8, 8);
+        if (x != y)
+            return false;
+    } else if (len && a[len - 1] != b[len - 1])
+        return false;
+    return !e4_memcmp(a, b, len);
+}
+
 static bool name_match(struct e4_fs *fs, const char *ename, unsigned elen, const struct e4_qname *q) {
-    if (elen == q->len && !e4_memcmp(ename, q->name, elen))
+    if (elen == q->len && same_name(ename, q->name, elen))
         return true;
     if (q->folded && q->flen >= 0) {
         int n = e4_casefold(fs, ename, elen, q->scratch, E4_CF_MAX);

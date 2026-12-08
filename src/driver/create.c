@@ -807,3 +807,133 @@ out:
     e4_free(scratch);
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? Irp->IoStatus.Information : (Status == STATUS_REPARSE ? Irp->IoStatus.Information : 0));
 }
+
+/* ------------------------------------------------------------------------
+ * FastIoQueryOpen: a file's attributes by name without opening it (GetFileAttributesEx,
+ * NtQueryFullAttributesFile), which spares the file object, its create, cleanup and close,
+ * and their trips through the filter stack. Only for what needs nothing else: an absolute
+ * name without streams, links or other reparse points on the way, of a file or directory
+ * nobody has open (an FCB can hold sizes and times the inode doesn't have yet). FALSE
+ * sends the create instead, which also gives every error its proper status.
+ * ------------------------------------------------------------------------ */
+
+BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni, PDEVICE_OBJECT dev) {
+    e4_vcb* vcb = dev->DeviceExtension;
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fo = sl->FileObject;
+    UNICODE_STRING name, comp = { 0 };
+    struct e4_inode* cur = NULL;
+    struct e4_attr a;
+    WCHAR* found;
+    char* u8;
+    ULONG options;
+    USHORT pos, n, i;
+    uint32_t ino;
+    uint64_t open_size;
+    LONG handles = 0;
+    unsigned type;
+    int err, len;
+    BOOLEAN done = FALSE;
+    LONG64 t0 = e4_perf_now();
+
+    if (!vcb || vcb->type != E4_NODE_VCB || (vcb->flags & (VCB_DISMOUNTED | VCB_LOCKED)) || !vcb->fs)
+        return FALSE;
+    if (sl->MajorFunction != IRP_MJ_CREATE || !fo || fo->RelatedFileObject || (sl->Flags & SL_OPEN_TARGET_DIRECTORY))
+        return FALSE;
+    options = sl->Parameters.Create.Options & FILE_VALID_OPTION_FLAGS;
+    if (options & FILE_OPEN_BY_FILE_ID)
+        return FALSE;
+    name = fo->FileName;
+    n = name.Length / sizeof(WCHAR);
+    if (n < 2 || name.Buffer[0] != L'\\' || name.Buffer[n - 1] == L'\\')
+        return FALSE;
+    for (i = 0; i < n; i++)
+        if (name.Buffer[i] == L':')
+            return FALSE;
+
+    found = e4_alloc(PagedPool, MAX_NAME_UNITS * sizeof(WCHAR) + 256);
+    if (!found)
+        return FALSE;
+    u8 = (char*)found + MAX_NAME_UNITS * sizeof(WCHAR);
+
+    FsRtlEnterFileSystem();
+    if (e4_iget(vcb->fs, E4_ROOT_INO, &cur))
+        goto out;
+    for (pos = 1; pos < n;) {
+        USHORT end = pos;
+        struct e4_inode* next;
+
+        while (end < n && name.Buffer[end] != L'\\')
+            end++;
+        comp.Buffer = name.Buffer + pos;
+        comp.Length = comp.MaximumLength = (USHORT)((end - pos) * sizeof(WCHAR));
+        if (!comp.Length || comp.Length > MAX_NAME_UNITS * sizeof(WCHAR) ||
+            (comp.Length == sizeof(WCHAR) && comp.Buffer[0] == L'.') ||
+            (comp.Length == 2 * sizeof(WCHAR) && comp.Buffer[0] == L'.' && comp.Buffer[1] == L'.'))
+            goto out;
+        e4_getattr(cur, &a);
+        if ((a.mode & E4_S_IFMT) != E4_S_IFDIR || a.encrypted)
+            goto out;
+        len = e4_name_from_utf16((const uint16_t*)comp.Buffer, comp.Length / sizeof(WCHAR), u8, 256);
+        if (len < 0)
+            goto out;
+        e4_ilock_shared(cur);
+        err = e4_lookup(cur, u8, (unsigned)len, &ino, &type);
+        if (err == E4_ERR_NOENT && !(sl->Flags & SL_CASE_SENSITIVE))
+            err = e4_ci_lookup(vcb, cur, &comp, &ino, &type, found);
+        e4_iunlock(cur);
+        if (err || e4_iget(vcb->fs, ino, &next))
+            goto out;
+        e4_iput(cur);
+        cur = next;
+        e4_getattr(cur, &a);
+        if (e4_reparse_tag(a.mode))
+            goto out;
+        pos = end + 1;
+    }
+
+    type = a.mode & E4_S_IFMT;
+    if ((type != E4_S_IFREG && type != E4_S_IFDIR) || e4_ino(cur) == E4_ROOT_INO)
+        goto out;
+    if (((options & FILE_DIRECTORY_FILE) && type != E4_S_IFDIR) || ((options & FILE_NON_DIRECTORY_FILE) && type == E4_S_IFDIR))
+        goto out;
+    if (type == E4_S_IFREG && e4_fcb_open_size(vcb, e4_ino(cur), &open_size, &handles)) {
+        /* open: its FCB has the say; closed, but still cached: as a listing shows it */
+        if (handles)
+            goto out;
+        if (open_size != a.size) {
+            uint64_t bs = vcb->block_size, alloc = (open_size + bs - 1) & ~(bs - 1);
+            a.size = open_size;
+            if (alloc > a.alloc_bytes)
+                a.alloc_bytes = alloc;
+        }
+    }
+
+    RtlZeroMemory(ni, sizeof(*ni));
+    ni->CreationTime.QuadPart = e4_nt_time(a.has_crtime ? &a.crtime : &a.mtime);
+    ni->LastAccessTime.QuadPart = e4_nt_time(&a.atime);
+    ni->LastWriteTime.QuadPart = e4_nt_time(&a.mtime);
+    ni->ChangeTime.QuadPart = e4_nt_time(&a.ctime);
+    if (type == E4_S_IFREG) {
+        /* as an open file reports them (e4_fcb_alloc_size) */
+        uint64_t bs = vcb->block_size, rounded = (a.size + bs - 1) & ~(bs - 1);
+        bool sparse = a.alloc_bytes < a.size;
+        ni->EndOfFile.QuadPart = (LONGLONG)a.size;
+        ni->AllocationSize.QuadPart =
+            (LONGLONG)(sparse || ((a.flags & E4_EXTENTS_FL) && a.alloc_bytes < a.size) ? a.alloc_bytes
+                                                                                        : max(a.alloc_bytes, rounded));
+    }
+    ni->FileAttributes = e4_file_attributes(&a, &comp, (vcb->flags & VCB_READONLY) != 0);
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = sizeof(*ni);
+    done = TRUE;
+
+out:
+    if (cur)
+        e4_iput(cur);
+    FsRtlExitFileSystem();
+    e4_free(found);
+    if (done)
+        e4_perf_add(&g_e4.fast_count[2], &g_e4.fast_ticks[2], t0);
+    return done;
+}

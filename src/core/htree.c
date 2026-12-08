@@ -131,11 +131,9 @@ static int read_root(struct e4_inode *dir, struct dx_path *p, unsigned *indirect
 }
 
 /* walks from the root to the leaf for hash h (Linux: dx_probe) */
-static int probe(struct e4_inode *dir, uint32_t h, struct dx_path *p, uint32_t *leaf) {
-    unsigned indirect;
-    int err = read_root(dir, p, &indirect);
-    if (err)
-        return err;
+/* from the root just read (path p) down to the leaf for hash h */
+static int descend(struct e4_inode *dir, uint32_t h, struct dx_path *p, unsigned indirect, uint32_t *leaf) {
+    int err;
     for (unsigned level = 0;; level++) {
         struct dx_frame *f = &p->f[level];
         f->at = search(f, h);
@@ -150,6 +148,14 @@ static int probe(struct e4_inode *dir, uint32_t h, struct dx_path *p, uint32_t *
         }
         p->levels++;
     }
+}
+
+static int probe(struct e4_inode *dir, uint32_t h, struct dx_path *p, uint32_t *leaf) {
+    unsigned indirect;
+    int err = read_root(dir, p, &indirect);
+    if (err)
+        return err;
+    return descend(dir, h, p, indirect, leaf);
 }
 
 /* the next leaf in hash order (Linux: ext4_htree_next_block); returns 1 at the end. With
@@ -197,22 +203,26 @@ int e4_dx_lookup(struct e4_inode *dir, const struct e4_qname *q, uint32_t *ino, 
     if (dir->flags & E4_ENCRYPT_FL)
         return E4_ERR_UNSUPP; /* hashes of encrypted names: let the linear scan compare bytes */
     {
+        /* the root gives the hash version, then the descent starts from it */
         unsigned indirect;
         err = read_root(dir, &p, &indirect);
         if (err)
             return err;
         int v = p.version;
-        path_release(&p);
-        if (v == E4_HASH_SIPHASH)
+        if (v == E4_HASH_SIPHASH) {
+            path_release(&p);
             return E4_ERR_UNSUPP;
+        }
         err = q->flen >= 0 ? e4_dirhash_raw(v, fs->hash_seed, q->folded, (unsigned)q->flen, &h.hash, &h.minor)
                            : e4_dirhash_raw(v, fs->hash_seed, q->name, q->len, &h.hash, &h.minor);
-        if (err)
+        if (err) {
+            path_release(&p);
             return E4_ERR_UNSUPP;
+        }
+        err = descend(dir, h.hash, &p, indirect, &leaf);
+        if (err)
+            return err;
     }
-    err = probe(dir, h.hash, &p, &leaf);
-    if (err)
-        return err;
     for (;;) {
         struct e4_buf *b;
         err = read_leaf(dir, leaf, &b);

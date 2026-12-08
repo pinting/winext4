@@ -177,30 +177,40 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out) {
         fcb->sparse = true;
     e4_fcb_set_size(fcb, NULL, fcb->attr.size);
     InsertTailList(&vcb->fcbs, &fcb->list);
+    ExAcquirePushLockExclusiveEx(&vcb->fcb_hash_lock, 0);
     InsertHeadList(bucket, &fcb->hash_list);
+    ExReleasePushLockExclusiveEx(&vcb->fcb_hash_lock, 0);
     ExReleaseResourceLite(&vcb->resource);
     *out = fcb;
     return STATUS_SUCCESS;
 }
 
-/* the size Windows sees of an open file (its cached data may not be on disk yet);
- * false if the inode has no FCB */
-bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size) {
+/* the size Windows sees of an open file (its cached data may not be on disk yet) and its
+ * handles (may be NULL); false if the inode has no FCB, or is a directory */
+bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size, LONG* handles) {
     LIST_ENTRY* bucket = &vcb->fcb_hash[ino & (E4_FCB_BUCKETS - 1)];
     LIST_ENTRY* le;
     bool found = false;
 
-    /* FCBs are freed under the resource held exclusively: shared is enough to look */
-    ExAcquireResourceSharedLite(&vcb->resource, TRUE);
+    /* most buckets are empty (a listing asks for every entry): a racing insert is no
+     * different from an FCB made just after the look, and the read dereferences nothing */
+    if (*(LIST_ENTRY* volatile*)&bucket->Flink == bucket)
+        return false;
+    /* an FCB leaves the table under the lock before it is freed: shared is enough to look */
+    KeEnterCriticalRegion();
+    ExAcquirePushLockSharedEx(&vcb->fcb_hash_lock, 0);
     for (le = bucket->Flink; le != bucket; le = le->Flink) {
         e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, hash_list);
         if (fcb->inode && fcb->ino == ino) {
             *size = (uint64_t)fcb->header.FileSize.QuadPart;
+            if (handles)
+                *handles = fcb->handles;
             found = !fcb->is_dir;
             break;
         }
     }
-    ExReleaseResourceLite(&vcb->resource);
+    ExReleasePushLockSharedEx(&vcb->fcb_hash_lock, 0);
+    KeLeaveCriticalRegion();
     return found;
 }
 
@@ -251,7 +261,9 @@ void e4_fcb_put(e4_fcb* fcb) {
     last = --fcb->refs == 0;
     if (last) {
         RemoveEntryList(&fcb->list);
+        ExAcquirePushLockExclusiveEx(&vcb->fcb_hash_lock, 0);
         RemoveEntryList(&fcb->hash_list);
+        ExReleasePushLockExclusiveEx(&vcb->fcb_hash_lock, 0);
     }
     ExReleaseResourceLite(&vcb->resource);
     if (last)

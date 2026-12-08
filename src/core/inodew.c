@@ -205,12 +205,14 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     in->csum_seed = fs->csum ? e4_inode_seed(fs, ino, r->i_generation) : 0;
     e4_inode_touch(in, E4_T_ATIME | E4_T_MTIME | E4_T_CTIME | E4_T_CRTIME);
 
-    /* into the icache: a cached inode with this number is a stale reference */
-    e4_os_lock_excl(fs->icache_lock);
+    /* into the icache: a referenced inode with this number is a stale reference (an
+     * unreferenced cached one can't be: freed inodes aren't kept, but don't trust it) */
+    e4_icache_forget(fs, ino);
+    e4_os_mutex_lock(fs->icache_lock);
     uint32_t hh = (ino * 0x9E3779B1u >> 16) & fs->ihash_mask;
     for (struct e4_inode *o = fs->ihash[hh]; o; o = o->hnext)
         if (o->ino == ino) {
-            e4_os_unlock(fs->icache_lock);
+            e4_os_mutex_unlock(fs->icache_lock);
             e4_os_lock_free(in->lock);
             e4_os_free(in->raw);
             e4_os_free(in);
@@ -219,7 +221,7 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     in->hnext = fs->ihash[hh];
     fs->ihash[hh] = in;
     fs->icount++;
-    e4_os_unlock(fs->icache_lock);
+    e4_os_mutex_unlock(fs->icache_lock);
 
     /* (e4_inode_discard takes the charge back) */
     err = e4_quota_check(in, 0, 1);

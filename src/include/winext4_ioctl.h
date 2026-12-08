@@ -16,7 +16,8 @@
 /* The debug log since the last read (out: text; STATUS_BUFFER_OVERFLOW if more is pending). */
 #define IOCTL_WINEXT4_READ_LOG  WINEXT4_IOCTL(2, FILE_READ_ACCESS)
 
-#define WINEXT4_STATS_VERSION 1
+#define WINEXT4_STATS_VERSION 2
+#define WINEXT4_PERF_MAJORS 28   /* IRP_MJ_CREATE .. IRP_MJ_PNP */
 
 typedef struct {
     uint32_t version;            /* WINEXT4_STATS_VERSION */
@@ -28,6 +29,17 @@ typedef struct {
     uint64_t corruption_errors;  /* corrupt structures found since load */
     uint64_t io_errors;          /* failed device I/O since load */
     char     version_string[32];
+    /* version 2: where the time goes (since load; QueryPerformanceCounter ticks at perf_freq) */
+    uint64_t perf_freq;
+    uint64_t irp_count[WINEXT4_PERF_MAJORS];  /* IRPs dispatched to mounted volumes, by major */
+    uint64_t irp_ticks[WINEXT4_PERF_MAJORS];  /* time in the dispatch routine (not async completion) */
+    uint64_t fast_count[4];                   /* fast I/O: read, write, query, other */
+    uint64_t fast_ticks[4];
+    uint64_t dev_count[3];                    /* synchronous device I/O of the core: read, write, flush */
+    uint64_t dev_ticks[3];
+    uint64_t dev_bytes[2];
+    uint64_t probe_count[8];                  /* code sections being profiled (driver/winext4.h) */
+    uint64_t probe_ticks[8];
 } winext4_stats;
 
 #endif
