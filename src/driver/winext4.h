@@ -312,6 +312,11 @@ NTSTATUS e4_fcb_volume(e4_vcb* vcb, e4_fcb** out);
 void e4_fcb_ref(e4_fcb* fcb);
 void e4_fcb_put(e4_fcb* fcb);
 
+/* read.c: runs fn(vcb, Irp) in a worker thread if the IRP is overlapped non-cached I/O of a
+ * file with direct I/O in flight (the IRP is then pending); false if it isn't, or can't be */
+typedef NTSTATUS (*e4_direct_fn)(e4_vcb* vcb, PIRP Irp);
+bool e4_post_direct(e4_vcb* vcb, PIRP Irp, e4_direct_fn fn);
+
 static inline void e4_fcb_async_begin(e4_fcb* fcb) {
     KIRQL irql;
     KeAcquireSpinLock(&fcb->async_lock, &irql);

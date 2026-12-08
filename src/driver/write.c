@@ -440,7 +440,16 @@ static bool post_fill(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG le
     return true;
 }
 
-NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) { return write_irp(vcb, Irp, true); }
+static NTSTATUS write_posted(e4_vcb* vcb, PIRP Irp) { return write_irp(vcb, Irp, true); }
+
+/* as e4_fsd_read: requests that find others in flight go down from worker threads */
+NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+
+    if (!(sl->MinorFunction & IRP_MN_COMPLETE) && e4_post_direct(vcb, Irp, write_posted))
+        return STATUS_PENDING;
+    return write_irp(vcb, Irp, true);
+}
 
 static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);

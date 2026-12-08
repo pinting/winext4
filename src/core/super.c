@@ -411,6 +411,9 @@ static void fs_free(struct e4_fs *fs) {
         fs->ihash[i] = NULL;
     }
     e4_bc_free(fs);
+    e4_dxc_free(fs);
+    if (fs->dxc_lock)
+        e4_os_mutex_free(fs->dxc_lock);
     if (fs->icache_lock)
         e4_os_mutex_free(fs->icache_lock);
     e4_os_free(fs->ihash);
@@ -520,10 +523,11 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
     fs->sector_size = sector_size ? sector_size : 512;
     fs->sb_lock = e4_os_lock_new();
     fs->icache_lock = e4_os_mutex_new();
+    fs->dxc_lock = e4_os_mutex_new();
     fs->ihash_mask = 4095;
     fs->lru_max = 4096;
     fs->ihash = e4_os_zalloc((fs->ihash_mask + 1) * sizeof(*fs->ihash));
-    if (!fs->sb_lock || !fs->icache_lock || !fs->ihash) {
+    if (!fs->sb_lock || !fs->icache_lock || !fs->dxc_lock || !fs->ihash) {
         err = E4_ERR_NOMEM;
         goto fail;
     }

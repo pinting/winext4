@@ -237,7 +237,65 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
     return STATUS_SUCCESS;
 }
 
+struct direct_req {
+    PIO_WORKITEM wi;
+    e4_vcb* vcb;
+    PIRP Irp;
+    e4_direct_fn fn;
+};
+
+static void __stdcall direct_work(PDEVICE_OBJECT dev, PVOID ctx) {
+    struct direct_req* q = ctx;
+
+    UNREFERENCED_PARAMETER(dev);
+    FsRtlEnterFileSystem();
+    IoSetTopLevelIrp(q->Irp);
+    (void)q->fn(q->vcb, q->Irp);
+    IoSetTopLevelIrp(NULL);
+    FsRtlExitFileSystem();
+    IoFreeWorkItem(q->wi);
+    e4_free(q);
+}
+
+bool e4_post_direct(e4_vcb* vcb, PIRP Irp, e4_direct_fn fn) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fo = sl->FileObject;
+    e4_fcb* fcb = fo ? fo->FsContext : NULL;
+    struct direct_req* q;
+
+    /* only overlapped non-cached I/O of a file with direct I/O in flight: a queue of requests */
+    if (!fcb || fcb->type != E4_NODE_FCB || fcb->is_volume || !(Irp->Flags & IRP_NOCACHE) ||
+        (Irp->Flags & IRP_PAGING_IO) || (fo->Flags & FO_SYNCHRONOUS_IO) || (sl->MinorFunction & IRP_MN_MDL) ||
+        !Irp->MdlAddress || fcb->async_io == 0)
+        return false;
+    q = e4_alloc(NonPagedPoolNx, sizeof(*q));
+    if (!q)
+        return false;
+    q->wi = IoAllocateWorkItem(vcb->vdo);
+    if (!q->wi) {
+        e4_free(q);
+        return false;
+    }
+    q->vcb = vcb;
+    q->Irp = Irp;
+    q->fn = fn;
+    IoMarkIrpPending(Irp);
+    IoQueueWorkItem(q->wi, direct_work, DelayedWorkQueue, q);
+    return true;
+}
+
+static NTSTATUS read_irp(e4_vcb* vcb, PIRP Irp);
+
+/* Sending a request to the disk and taking its completion costs the CPU that sends it: a
+ * program keeping many unbuffered requests in flight from one thread would pay it all on one
+ * CPU, so requests that find others in flight go down from worker threads. */
 NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
+    if (e4_post_direct(vcb, Irp, read_irp))
+        return STATUS_PENDING;
+    return read_irp(vcb, Irp);
+}
+
+static NTSTATUS read_irp(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
     e4_fcb* fcb = fo ? fo->FsContext : NULL;

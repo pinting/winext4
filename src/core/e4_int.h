@@ -130,6 +130,10 @@ struct e4_fs {
     struct e4_inode *lru_first, *lru_last;
     uint32_t lru_count, lru_max;
 
+    /* htree leaves recently listed, in hash order (htree.c) */
+    e4_mutex *dxc_lock;
+    struct e4_dxc_slot *dxc;
+
     struct e4_journal *journal;
     uint32_t overlay_count;     /* replayed blocks kept in memory */
 
@@ -262,6 +266,8 @@ struct e4_inode {
     struct e4_inode *orph_prev, *orph_next;
     int32_t orph_slot;          /* orphan file slot, -1: none */
 };
+
+void e4_dxc_free(struct e4_fs *fs);
 
 static inline struct e4_inode_raw *e4_raw(struct e4_inode *inode) { return (struct e4_inode_raw *)inode->raw; }
 static inline bool e4_is_dir(const struct e4_inode *i) { return (i->mode & E4_S_IFMT) == E4_S_IFDIR; }

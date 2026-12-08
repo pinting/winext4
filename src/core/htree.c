@@ -258,12 +258,18 @@ struct dent {
     uint32_t off;
 };
 
+/* by key, then position: a total order, so sorting a whole leaf and then skipping the entries
+ * before a cookie gives what sorting only the entries past it gives */
+static inline bool dent_gt(const struct dent *a, const struct dent *b) {
+    return a->key > b->key || (a->key == b->key && a->off > b->off);
+}
+
 static void heap_sift(struct dent *a, size_t n, size_t i) {
     for (;;) {
         size_t m = i, l = 2 * i + 1, r = l + 1;
-        if (l < n && a[l].key > a[m].key)
+        if (l < n && dent_gt(&a[l], &a[m]))
             m = l;
-        if (r < n && a[r].key > a[m].key)
+        if (r < n && dent_gt(&a[r], &a[m]))
             m = r;
         if (m == i)
             return;
@@ -283,6 +289,84 @@ static void sort_dents(struct dent *a, size_t n) {
         a[end - 1] = t;
         heap_sift(a, end - 1, 0);
     }
+}
+
+/* Hashing every name of a leaf to list it in hash order costs more than the rest of a
+ * listing. The order of recently listed leaves is kept with a copy of the leaf it came from:
+ * a later listing compares the copy with the leaf as it reads it, so a changed leaf (or
+ * another directory's in the slot) simply misses. */
+#define DXC_SLOTS 128u
+
+struct e4_dxc_slot {
+    uint32_t ino, leaf, n;
+    uint8_t version;
+    uint8_t *data;          /* the leaf, block_size bytes */
+    struct dent *ents;      /* its entries in hash order */
+};
+
+static size_t dxc_cap(struct e4_fs *fs) { return fs->block_size / E4_DIR_REC_LEN(1) + 1; }
+
+static struct e4_dxc_slot *dxc_slot(struct e4_fs *fs, uint32_t ino, uint32_t leaf) {
+    return &fs->dxc[((ino * 2654435761u) ^ (leaf * 40503u)) & (DXC_SLOTS - 1)];
+}
+
+/* the entries of the leaf in data, sorted, if the cache has them */
+static bool dxc_get(struct e4_fs *fs, uint32_t ino, uint32_t leaf, uint8_t version, const uint8_t *data,
+                    struct dent *ents, size_t *n) {
+    bool hit = false;
+
+    e4_os_mutex_lock(fs->dxc_lock);
+    if (fs->dxc) {
+        struct e4_dxc_slot *s = dxc_slot(fs, ino, leaf);
+        if (s->data && s->ino == ino && s->leaf == leaf && s->version == version &&
+            !e4_memcmp(s->data, data, fs->block_size)) {
+            e4_memcpy(ents, s->ents, s->n * sizeof(*ents));
+            *n = s->n;
+            hit = true;
+        }
+    }
+    e4_os_mutex_unlock(fs->dxc_lock);
+    return hit;
+}
+
+static void dxc_put(struct e4_fs *fs, uint32_t ino, uint32_t leaf, uint8_t version, const uint8_t *data,
+                    const struct dent *ents, size_t n) {
+    e4_os_mutex_lock(fs->dxc_lock);
+    if (!fs->dxc)
+        fs->dxc = e4_os_zalloc(DXC_SLOTS * sizeof(*fs->dxc));
+    if (fs->dxc) {
+        struct e4_dxc_slot *s = dxc_slot(fs, ino, leaf);
+        if (!s->data) {
+            s->data = e4_os_alloc(fs->block_size);
+            s->ents = e4_os_alloc(dxc_cap(fs) * sizeof(*s->ents));
+            if (!s->data || !s->ents) {
+                e4_os_free(s->data);
+                e4_os_free(s->ents);
+                s->data = NULL;
+                s->ents = NULL;
+            }
+        }
+        if (s->data) {
+            e4_memcpy(s->data, data, fs->block_size);
+            e4_memcpy(s->ents, ents, n * sizeof(*ents));
+            s->ino = ino;
+            s->leaf = leaf;
+            s->version = version;
+            s->n = (uint32_t)n;
+        }
+    }
+    e4_os_mutex_unlock(fs->dxc_lock);
+}
+
+void e4_dxc_free(struct e4_fs *fs) {
+    if (!fs->dxc)
+        return;
+    for (unsigned i = 0; i < DXC_SLOTS; i++) {
+        e4_os_free(fs->dxc[i].data);
+        e4_os_free(fs->dxc[i].ents);
+    }
+    e4_os_free(fs->dxc);
+    fs->dxc = NULL;
 }
 
 static inline uint64_t make_key(uint32_t hash, uint32_t minor) {
@@ -340,10 +424,12 @@ int e4_dx_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *
         if (err)
             break;
         uint32_t size = e4_dir_leaf_size(fs, b->data);
-        size_t n = 0;
-        for (uint32_t o = 0; o < size;) {
+        size_t n = 0, first = 0;
+        bool cached = dxc_get(fs, dir->ino, leaf, p.version, b->data, ents, &n), damaged = false;
+        for (uint32_t o = 0; !cached && o < size;) {
             if (!e4_dirent_ok(fs, b->data, o, size)) {
                 e4_corrupt(fs, "directory entry", dir->ino);
+                damaged = true;
                 break;
             }
             const struct e4_dirent *d = (const void *)(b->data + o);
@@ -365,17 +451,26 @@ int e4_dx_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *
                     else
                         e4_dirhash_raw(p.version, fs->hash_seed, d->name, d->name_len, &h, &mi);
                 }
-                uint64_t key = make_key(h, mi);
-                if (key >= cookie) {
-                    ents[n].key = key;
-                    ents[n].off = o;
-                    n++;
-                }
+                ents[n].key = make_key(h, mi);
+                ents[n].off = o;
+                n++;
             }
             o += e4_rec_len(d->rec_len, fs->block_size);
         }
-        sort_dents(ents, n);
-        for (size_t i = 0; i < n; i++) {
+        if (!cached) {
+            sort_dents(ents, n);
+            if (!damaged)
+                dxc_put(fs, dir->ino, leaf, p.version, b->data, ents, n);
+        }
+        /* the first entry at or past the cookie */
+        for (size_t hi = n; first < hi;) {
+            size_t mid = first + (hi - first) / 2;
+            if (ents[mid].key < cookie)
+                first = mid + 1;
+            else
+                hi = mid;
+        }
+        for (size_t i = first; i < n; i++) {
             const struct e4_dirent *d = (const void *)(b->data + ents[i].off);
             unsigned type = (fs->incompat & E4_INCOMPAT_FILETYPE) && d->file_type < E4_FT_MAX ? d->file_type : E4_FT_UNKNOWN;
             int r = fill(ctx, d->name, d->name_len, d->inode, type, ents[i].key + 1);
