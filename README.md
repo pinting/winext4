@@ -59,9 +59,14 @@ lists every author and project WinExt4 draws on.
   symlinks (`IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_LX_SYMLINK`), POSIX delete/rename,
   case-sensitive and case-insensitive lookups, `user.*` extended attributes and WSL `$LX*`
   attributes.
+* TRIM: clusters freed by deletes and truncation are discarded once the journal can no
+  longer bring them back (as Linux's `discard` mount option does), so SSDs, thin
+  provisioning and WinLUKS volumes opened with `--allow-discards` learn about free space.
+  Off with the `Discard` parameter set to 0, or system-wide like NTFS
+  (`fsutil behavior set DisableDeleteNotify 1`).
 * Configuration (`HKLM\SYSTEM\CurrentControlSet\Services\winext4\Parameters`, DWORDs):
   `AutoMount`, `DefaultUid`, `DefaultGid`, `DefaultUmask`, `ReadOnly`,
-  `SystemVolumeInformation`.
+  `SystemVolumeInformation`, `Discard`.
 
 ## Limitations
 

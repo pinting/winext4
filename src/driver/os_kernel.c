@@ -437,6 +437,59 @@ int e4_os_flush(void* dev) {
     return 0;
 }
 
+/* TRIM through the storage stack (partition manager, WinLUKS, the disk), as NTFS sends it */
+int e4_os_discard(void* dev, const uint64_t* r, unsigned n) {
+    e4_kdev* d = dev;
+    ULONG off = (sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES) + 7) & ~7UL;
+    ULONG len = off + n * sizeof(DEVICE_DATA_SET_RANGE);
+    PDEVICE_MANAGE_DATA_SET_ATTRIBUTES a = e4_alloc(NonPagedPoolNx, len);
+    DEVICE_DATA_SET_RANGE* ranges;
+    IO_STATUS_BLOCK iosb;
+    KEVENT ev;
+    PIRP irp;
+    NTSTATUS st;
+
+    if (!a)
+        return 0;   /* this time only */
+    RtlZeroMemory(a, len);
+    a->Size = sizeof(*a);
+    a->Action = DeviceDsmAction_Trim;
+    /* freed clusters are never read: they needn't read back as zeros (without this, stacks
+     * that can't promise zeros refuse: STATUS_TRIM_READ_ZERO_NOT_SUPPORTED) */
+    a->Flags = 0x40000000;  /* DEVICE_DSM_FLAG_TRIM_BYPASS_RZAT */
+    a->DataSetRangesOffset = off;
+    a->DataSetRangesLength = n * sizeof(DEVICE_DATA_SET_RANGE);
+    ranges = (DEVICE_DATA_SET_RANGE*)((PUCHAR)a + off);
+    for (unsigned i = 0; i < n; i++) {
+        ranges[i].StartingOffset = (LONGLONG)r[2 * i];
+        ranges[i].LengthInBytes = r[2 * i + 1];
+    }
+    KeInitializeEvent(&ev, NotificationEvent, FALSE);
+    irp = IoBuildDeviceIoControlRequest(IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, d->target, a, len, NULL, 0, FALSE, &ev,
+                                        &iosb);
+    if (!irp) {
+        e4_free(a);
+        return 0;
+    }
+    IoGetNextIrpStackLocation(irp)->FileObject = d->fo;
+    st = IoCallDriver(d->target, irp);
+    if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+        st = iosb.Status;
+    }
+    e4_free(a);
+    if (!NT_SUCCESS(st)) {
+        LOG("TRIM of %u range(s) failed: 0x%08lx\n", n, st);
+        /* the device can't: ask no more. Anything else: only these ranges stay undiscarded */
+        return st == STATUS_NOT_SUPPORTED || st == STATUS_INVALID_DEVICE_REQUEST || st == STATUS_NOT_IMPLEMENTED ||
+                       st == (NTSTATUS)0xC0000472L /* STATUS_TRIM_READ_ZERO_NOT_SUPPORTED */
+                   ? E4_ERR_UNSUPP
+                   : 0;
+    }
+    InterlockedAdd64(&g_e4.trims, (LONG64)n);
+    return 0;
+}
+
 void e4_os_now(int64_t* sec, uint32_t* nsec) {
     LARGE_INTEGER t;
     KeQuerySystemTimePrecise(&t);

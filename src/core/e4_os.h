@@ -38,6 +38,10 @@ void e4_os_mutex_unlock(e4_mutex *m);
 int e4_os_read(void *dev, uint64_t off, void *buf, size_t len);
 int e4_os_write(void *dev, uint64_t off, const void *buf, size_t len, unsigned flags);
 int e4_os_flush(void *dev);
+/* Tells the device that n byte ranges (offset, length pairs in r, multiples of the sector
+ * size) hold nothing (TRIM). Advisory: their contents may change or stay. Nonzero: the
+ * device can't, and is asked no more. */
+int e4_os_discard(void *dev, const uint64_t *r, unsigned n);
 
 /* wall clock: seconds since 1970 (UTC) and nanoseconds */
 void e4_os_now(int64_t *sec, uint32_t *nsec);

@@ -73,6 +73,7 @@ struct e4_mount_opts {
     bool readonly;          /* the device or the user asks for read-only */
     uint32_t cache_mb;      /* metadata cache size; 0: default */
     uint32_t commit_sec;    /* commit interval; 0: default (5 s) */
+    bool nodiscard;         /* don't tell the device about freed clusters (TRIM) */
 };
 
 /* dev is passed to e4_os_read/write. why gets a reason on failure or read-only mounts. */

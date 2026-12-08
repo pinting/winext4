@@ -16,7 +16,7 @@
 /* The debug log since the last read (out: text; STATUS_BUFFER_OVERFLOW if more is pending). */
 #define IOCTL_WINEXT4_READ_LOG  WINEXT4_IOCTL(2, FILE_READ_ACCESS)
 
-#define WINEXT4_STATS_VERSION 2
+#define WINEXT4_STATS_VERSION 3
 #define WINEXT4_PERF_MAJORS 28   /* IRP_MJ_CREATE .. IRP_MJ_PNP */
 
 typedef struct {
@@ -40,6 +40,8 @@ typedef struct {
     uint64_t dev_bytes[2];
     uint64_t probe_count[8];                  /* code sections being profiled (driver/winext4.h) */
     uint64_t probe_ticks[8];
+    /* version 3 */
+    uint64_t trim_ranges;                     /* byte ranges of freed clusters TRIMmed */
 } winext4_stats;
 
 #endif

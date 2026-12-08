@@ -550,6 +550,7 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
     }
     geometry(fs);
     fs->readonly = (opts && opts->readonly) || p.verdict == E4_MOUNT_RO;
+    fs->discard = !fs->readonly && !(opts && opts->nodiscard);
     if (p.verdict == E4_MOUNT_RO)
         e4_strlcpy(fs->ro_reason, p.why, sizeof(fs->ro_reason));
     else if (fs->readonly)

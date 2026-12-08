@@ -81,6 +81,47 @@ int e4_tx_init(struct e4_fs *fs) {
     return 0;
 }
 
+/* Tells the device that the clusters t freed hold nothing, before they can be reused (TRIM,
+ * as Linux's discard mount option does): the caller holds commit_lock, so t's maps stay as
+ * they are, and allocations go on meanwhile. A device that refuses is asked no more. */
+static void discard_pending(struct e4_fs *fs, struct e4_txn *t) {
+    enum { MAXR = 64 };
+    uint64_t r[2 * MAXR];
+    unsigned n = 0;
+    uint32_t cbits = fs->cluster_bits + fs->block_bits;
+
+    if (!fs->discard || !t || !t->npend)
+        return;
+    for (uint32_t i = 0; i <= t->npend && fs->discard; i++) {
+        const uint8_t *m = i < t->npend ? fs->pend[t->pidx][t->pend_groups[i]] : NULL;
+        uint64_t base = m ? e4_group_first_block(fs, t->pend_groups[i]) << fs->block_bits : 0;
+        for (uint32_t c = 0; m && c < fs->clusters_per_group;) {
+            if (!(c & 7) && !m[c >> 3]) {
+                c += 8;
+                continue;
+            }
+            if (!(m[c >> 3] & (1u << (c & 7)))) {
+                c++;
+                continue;
+            }
+            uint32_t s = c;
+            while (c < fs->clusters_per_group && (m[c >> 3] & (1u << (c & 7))))
+                c++;
+            r[2 * n] = base + ((uint64_t)s << cbits);
+            r[2 * n + 1] = (uint64_t)(c - s) << cbits;
+            if (++n < MAXR)
+                continue;
+            if (e4_os_discard(fs->dev, r, n))
+                fs->discard = false;
+            n = 0;
+        }
+        if (i == t->npend && n && fs->discard && e4_os_discard(fs->dev, r, n))
+            fs->discard = false;
+    }
+    if (!fs->discard)
+        E4_WARN("the device doesn't take TRIM: freed clusters are no longer discarded");
+}
+
 static void release_pending(struct e4_fs *fs, struct e4_txn *t) {
     uint8_t **p = fs->pend[t->pidx];
     for (uint32_t i = 0; i < t->npend; i++) {
@@ -756,6 +797,8 @@ int e4_commit(struct e4_fs *fs) {
     fs->kbytes_written += ((uint64_t)n << fs->block_bits) >> 10;
     E4_DBG("commit %u: %u blocks in %llu ms", t->tid, n, (unsigned long long)(e4_os_ticks_ms() - t0));
 
+    if (!err)
+        discard_pending(fs, fs->jw ? fs->jw->held : t);
     e4_os_lock_excl(fs->txlist_lock);
     for (uint32_t i = 0; i < n; i++) {
         struct e4_buf *b = fr[i].buf;
@@ -813,6 +856,7 @@ int e4_checkpoint(struct e4_fs *fs) {
         return err;
     }
     jw->live = false;
+    discard_pending(fs, jw->held);
     e4_os_lock_excl(fs->txlist_lock);
     t = jw->held;
     jw->held = NULL;

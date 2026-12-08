@@ -117,6 +117,7 @@ struct e4_fs {
     uint64_t *gdt_loc;          /* their block numbers */
 
     bool readonly;
+    bool discard;               /* freed clusters are discarded when they become reusable */
     char ro_reason[96];
 
     struct e4_bcache bc;

@@ -195,6 +195,7 @@ static NTSTATUS control_ioctl(PIRP Irp) {
         }
         st->dev_bytes[0] = (uint64_t)g_e4.dev_bytes[0];
         st->dev_bytes[1] = (uint64_t)g_e4.dev_bytes[1];
+        st->trim_ranges = (uint64_t)g_e4.trims;
 
         return complete(Irp, STATUS_SUCCESS, sizeof(winext4_stats));
     }
@@ -241,9 +242,9 @@ static NTSTATUS dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     return complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
+static ULONG reg_dword_at(PCWSTR key, PCWSTR name, ULONG def);
+
 static ULONG reg_dword(PCWSTR name, ULONG def) {
-    ULONG v = def;
-    RTL_QUERY_REGISTRY_TABLE q[2];
     UNICODE_STRING path;
     WCHAR buf[300];
 
@@ -251,6 +252,13 @@ static ULONG reg_dword(PCWSTR name, ULONG def) {
     RtlAppendUnicodeStringToString(&path, &g_e4.regpath);
     RtlAppendUnicodeToString(&path, L"\\Parameters");
     buf[path.Length / sizeof(WCHAR)] = 0;
+    return reg_dword_at(buf, name, def);
+}
+
+static ULONG reg_dword_at(PCWSTR buf, PCWSTR name, ULONG def) {
+    ULONG v = def;
+    RTL_QUERY_REGISTRY_TABLE q[2];
+
     RtlZeroMemory(q, sizeof(q));
     q[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
     q[0].Name = (PWSTR)name;
@@ -364,6 +372,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_e4.default_gid = reg_dword(L"DefaultGid", 0);
     g_e4.default_umask = reg_dword(L"DefaultUmask", 022) & 0777;
     g_e4.force_readonly = reg_dword(L"ReadOnly", 0) != 0;
+    /* TRIM as NTFS does: on unless turned off here or system-wide (fsutil behavior set
+     * DisableDeleteNotify 1) */
+    g_e4.discard = reg_dword(L"Discard", 1) != 0 &&
+                   reg_dword_at(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+                                L"DisableDeleteNotification", 0) == 0;
     g_e4.allow_svi = reg_dword(L"SystemVolumeInformation", 0) != 0;
 
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)

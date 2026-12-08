@@ -50,6 +50,8 @@ typedef struct {
     bool automount;                 /* Parameters\AutoMount */
     uint32_t default_uid, default_gid, default_umask;
     bool force_readonly;            /* Parameters\ReadOnly: every volume read-only */
+    bool discard;                   /* freed clusters are TRIMmed (Parameters\Discard, DisableDeleteNotify) */
+    volatile LONG64 trims;          /* ranges TRIMmed since load */
     bool allow_svi;                 /* Parameters\SystemVolumeInformation: Windows may make it */
     CACHE_MANAGER_CALLBACKS cc_callbacks;
     FAST_IO_DISPATCH fast_io;
