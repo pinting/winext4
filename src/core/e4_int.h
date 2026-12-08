@@ -254,6 +254,7 @@ struct e4_inode {
     uint16_t extra_isize;
     uint64_t file_acl;
     bool bad;                   /* failed validation after load */
+    int64_t open_size;          /* the size the OS layer shows while it has the file open, -1: none */
 
     /* writing */
     bool dying;                 /* being deleted at its last reference: iget refuses it */

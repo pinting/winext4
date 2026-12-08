@@ -99,29 +99,36 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
             if (want_ea)
                 ea_size = e4_ea_size_inode(c->dir->inode, a.encrypted, true);
         } else {
-            err = e4_iget(c->vcb->fs, ino, &in);
-            if (err) {
-                /* a damaged entry: leave it out rather than fail the listing */
-                WARN("directory %u: entry %u: %s\n", c->dir->ino, ino, e4_strerror(err));
-                c->ccb->cookie = next;
-                return err == E4_ERR_NOMEM ? err : 0;
-            }
-            e4_getattr(in, &a);
-            if (want_ea && !e4_reparse_tag(a.mode)) {
-                if (ino > c->dir->ino)
-                    ea_size = e4_ea_size_inode(in, a.encrypted, false);
-                else if (e4_ilock_tryshared(in)) {
-                    ea_size = e4_ea_size_inode(in, a.encrypted, true);
-                    e4_iunlock(in);
+            int64_t open_size;
+            bool xattrs;
+
+            /* a cached inode without xattrs (the usual case) needs no reference */
+            if (!e4_cached_attr(c->vcb->fs, ino, &a, &open_size, &xattrs) ||
+                (xattrs && want_ea && !a.encrypted && !e4_reparse_tag(a.mode))) {
+                err = e4_iget(c->vcb->fs, ino, &in);
+                if (err) {
+                    /* a damaged entry: leave it out rather than fail the listing */
+                    WARN("directory %u: entry %u: %s\n", c->dir->ino, ino, e4_strerror(err));
+                    c->ccb->cookie = next;
+                    return err == E4_ERR_NOMEM ? err : 0;
                 }
+                e4_getattr(in, &a);
+                open_size = e4_open_size(in);
+                if (want_ea && !e4_reparse_tag(a.mode)) {
+                    if (ino > c->dir->ino)
+                        ea_size = e4_ea_size_inode(in, a.encrypted, false);
+                    else if (e4_ilock_tryshared(in)) {
+                        ea_size = e4_ea_size_inode(in, a.encrypted, true);
+                        e4_iunlock(in);
+                    }
+                }
+                e4_iput(in);
             }
-            e4_iput(in);
             if ((a.mode & E4_S_IFMT) == E4_S_IFREG) {
-                uint64_t open_size;
-                if (e4_fcb_open_size(c->vcb, ino, &open_size, NULL) && open_size != a.size) {
+                if (open_size >= 0 && (uint64_t)open_size != a.size) {
                     uint64_t bs = c->vcb->block_size;
-                    uint64_t alloc = (open_size + bs - 1) & ~(bs - 1);
-                    a.size = open_size;
+                    uint64_t alloc = ((uint64_t)open_size + bs - 1) & ~(bs - 1);
+                    a.size = (uint64_t)open_size;
                     if (alloc > a.alloc_bytes)
                         a.alloc_bytes = alloc;
                 }

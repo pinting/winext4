@@ -110,6 +110,7 @@ static int load(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode **o
     }
     in->fs = fs;
     in->ino = ino;
+    in->open_size = -1;
     in->refs = 1;
     in->orph_slot = -1;
     err = e4_bread(fs, blk, &b);
@@ -364,4 +365,26 @@ void e4_getattr(struct e4_inode *in, struct e4_attr *a) {
         }
     }
     a->encrypted = in->flags & E4_ENCRYPT_FL;
+}
+
+void e4_set_open_size(struct e4_inode *in, int64_t size) { *(volatile int64_t *)&in->open_size = size; }
+
+int64_t e4_open_size(struct e4_inode *in) { return *(volatile int64_t *)&in->open_size; }
+
+bool e4_cached_attr(struct e4_fs *fs, uint32_t ino, struct e4_attr *a, int64_t *open_size, bool *xattrs) {
+    struct e4_inode *in;
+    bool ok = false;
+
+    e4_os_mutex_lock(fs->icache_lock);
+    for (in = fs->ihash[ihash(fs, ino)]; in; in = in->hnext)
+        if (in->ino == ino)
+            break;
+    if (in && !in->dying && !in->bad) {
+        e4_getattr(in, a);
+        *open_size = in->open_size;
+        *xattrs = !e4_xattr_none(in);
+        ok = true;
+    }
+    e4_os_mutex_unlock(fs->icache_lock);
+    return ok;
 }

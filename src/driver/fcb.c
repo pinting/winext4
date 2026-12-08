@@ -101,8 +101,10 @@ static void fcb_free(e4_fcb* fcb) {
     FsRtlUninitializeFileLock(&fcb->lock);
     FsRtlUninitializeOplock(&fcb->oplock);
     FsRtlTeardownPerStreamContexts(&fcb->header);
-    if (fcb->inode)
+    if (fcb->inode) {
+        e4_set_open_size(fcb->inode, -1);
         e4_iput(fcb->inode);
+    }
     ExDeleteResourceLite(&fcb->main);
     ExDeleteResourceLite(&fcb->paging);
     e4_free(fcb);
@@ -125,6 +127,8 @@ void e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     fcb->header.AllocationSize.QuadPart = (LONGLONG)((size + bs - 1) & ~(bs - 1));
     fcb->header.FileSize.QuadPart = (LONGLONG)size;
     fcb->header.ValidDataLength.QuadPart = (LONGLONG)size;
+    if (fcb->inode)
+        e4_set_open_size(fcb->inode, (int64_t)size);
     if (fo && fcb->sop.SharedCacheMap) {
         sizes.AllocationSize = fcb->header.AllocationSize;
         sizes.FileSize = fcb->header.FileSize;

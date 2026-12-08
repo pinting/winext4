@@ -161,12 +161,14 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
             e4_fcb_async_drain(fcb);
             e4_iunlock(in);
             fcb->inode = NULL;
+            e4_set_open_size(in, -1);
             e4_iput(in);
         }
         CcUninitializeCacheMap(fo, (fcb->deleted && fcb->handles == 0) ? &zero : NULL, NULL);
     } else if (fcb->is_dir && fcb->handles == 0 && fcb->deleted && fcb->inode) {
         struct e4_inode* in = fcb->inode;
         fcb->inode = NULL;
+        e4_set_open_size(in, -1);
         e4_iput(in);
     }
     ExReleaseResourceLite(&fcb->main);

@@ -233,6 +233,17 @@ int e4_fallocate(struct e4_inode *inode, uint64_t off, uint64_t len, unsigned mo
  * range that are holes or data already stay as they are. */
 int e4_mark_written(struct e4_inode *inode, uint64_t off, uint64_t len);
 
+/* The size the OS layer shows for an inode it has open (its cache may be ahead of the inode's
+ * own size), kept here for listings, which find it through the inode they hold without
+ * looking up the open file: -1 when nothing has it open. Plain stores and loads, no lock. */
+void e4_set_open_size(struct e4_inode *inode, int64_t size);
+int64_t e4_open_size(struct e4_inode *inode);
+
+/* The attributes, open size (as e4_open_size) and whether there may be xattrs of inode ino if
+ * it is in the inode cache, under one lock and without a reference: false if it isn't there
+ * (or is bad or being deleted), and the caller takes the e4_iget way. For listings. */
+bool e4_cached_attr(struct e4_fs *fs, uint32_t ino, struct e4_attr *a, int64_t *open_size, bool *xattrs);
+
 struct e4_setattr {
     unsigned mask;
     uint16_t mode;          /* permission bits only */

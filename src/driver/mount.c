@@ -496,8 +496,10 @@ static void evict_deleted(e4_vcb* vcb) {
         }
         fcb->inode = NULL;
         ExReleaseResourceLite(&fcb->main);
-        if (in)
+        if (in) {
+            e4_set_open_size(in, -1);
             e4_iput(in);
+        }
         e4_fcb_put(fcb);
     }
     e4_free(list);
