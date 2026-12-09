@@ -173,6 +173,7 @@ struct e4_fs {
 
     /* orphans (orphan.c): the in-memory order of the on-disk list */
     struct e4_inode *orphans;
+    e4_mutex *orphan_lock;      /* an orphan file block's slots and checksum change together */
     uint8_t *orphan_used;       /* orphan file: slots in use */
     uint32_t orphan_slots, orphan_per_block;
     struct e4_inode *orphan_file;

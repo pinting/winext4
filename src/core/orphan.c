@@ -49,10 +49,15 @@ static int of_set(struct e4_tx *h, uint32_t slot, uint32_t ino) {
     int err = of_block(fs, lblk, &b);
     if (err)
         return err;
+    /* two orphans changing at once in one block (all of them share block 0 with large
+     * blocks): without the lock a checksum computed before the other's slot was written
+     * could be stored last */
+    e4_os_mutex_lock(fs->orphan_lock);
     e4_memcpy(b->data + at * 4, &ino, 4);
     struct e4_orphan_block_tail *t = (void *)(b->data + fs->block_size - sizeof(*t));
     if (fs->csum)
         t->ob_checksum = of_csum(fs, b->blk, b->data);
+    e4_os_mutex_unlock(fs->orphan_lock);
     err = e4_tx_dirty(h, b);
     e4_brelse(b);
     return err;
@@ -61,6 +66,9 @@ static int of_set(struct e4_tx *h, uint32_t slot, uint32_t ino) {
 int e4_orphan_init(struct e4_fs *fs) {
     if (!(fs->compat & E4_COMPAT_ORPHAN_FILE) || !fs->sb.s_orphan_file_inum)
         return 0;
+    fs->orphan_lock = e4_os_mutex_new();
+    if (!fs->orphan_lock)
+        return E4_ERR_NOMEM;
     int err = e4_iget(fs, fs->sb.s_orphan_file_inum, &fs->orphan_file);
     if (err)
         return err;
@@ -92,6 +100,9 @@ void e4_orphan_free(struct e4_fs *fs) {
     fs->orphan_file = NULL;
     e4_os_free(fs->orphan_used);
     fs->orphan_used = NULL;
+    if (fs->orphan_lock)
+        e4_os_mutex_free(fs->orphan_lock);
+    fs->orphan_lock = NULL;
 }
 
 /* ------------------------------------------------------------------------
