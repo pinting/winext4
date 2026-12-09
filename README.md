@@ -91,10 +91,10 @@ lists every author and project WinExt4 draws on.
   holds no keys and no handles), and `winluks install` puts an updated WinLUKS in place for
   the next restart. Measured from WinLUKS: the reference is taken in Windows' teardown of
   the dismounted volume after WinExt4's own handlers have returned; all of WinExt4's file
-  objects and volume devices are gone by then. It isn't Defender (it stays with WdFilter
-  not loaded), the minifilter instances, the lock/dismount notifications,
-  `FsRtlDismountComplete` or the VPB swap; NTFS, exFAT and RAW volumes on WinLUKS don't
-  leave it.
+  objects and volume devices are gone by then. It isn't any minifilter (UCPD, applockerfltr and bfs detached,
+  FileInfo kept from attaching, WdFilter not loaded: each alone leaves the count as it
+  was), nor the lock/dismount notifications, `FsRtlDismountComplete` or the VPB swap; NTFS,
+  exFAT and RAW volumes on WinLUKS don't leave it.
 
 ## Building
 
