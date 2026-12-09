@@ -459,7 +459,15 @@ bool e4_vcb_check_free(e4_vcb* vcb) {
     ExDeleteResourceLite(&vcb->ns);
     InterlockedDecrement(&g_e4.mounted);
     LOG("volume freed\n");
-    IoDeleteDevice(vcb->vdo);
+    {
+        /* A successful mount owns the reference the I/O manager took on the target
+         * device (IopMountVolume) before sending IRP_MN_MOUNT_VOLUME; it is released
+         * with the VCB, as NTFS and FAT do. Without this every mount left the device
+         * under us referenced for good, so its driver could never unload. */
+        PDEVICE_OBJECT target = vcb->target;
+        IoDeleteDevice(vcb->vdo);   /* vcb is the vdo's extension: gone from here */
+        ObDereferenceObject(target);
+    }
     return true;
 }
 

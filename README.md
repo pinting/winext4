@@ -84,17 +84,6 @@ lists every author and project WinExt4 draws on.
   when clean and online resize is not supported.
 * Windows does not unload registered file system drivers, so replacing or uninstalling
   `winext4.sys` requires a reboot.
-* Every dismount of an ext4 volume on a volume of another driver (WinLUKS) leaves one
-  reference on that volume's device object until the next boot, so the other driver can't
-  be unloaded meanwhile (`sc stop winluks` says STOPPED, but the image stays and a new start
-  fails). Opening and closing containers is unaffected (a closed container's device object
-  holds no keys and no handles), and `winluks install` puts an updated WinLUKS in place for
-  the next restart. Measured from WinLUKS: the reference is taken in Windows' teardown of
-  the dismounted volume after WinExt4's own handlers have returned; all of WinExt4's file
-  objects and volume devices are gone by then. It isn't any minifilter (UCPD, applockerfltr and bfs detached,
-  FileInfo kept from attaching, WdFilter not loaded: each alone leaves the count as it
-  was), nor the lock/dismount notifications, `FsRtlDismountComplete` or the VPB swap; NTFS,
-  exFAT and RAW volumes on WinLUKS don't leave it.
 
 ## Building
 
