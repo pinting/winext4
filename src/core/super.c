@@ -175,6 +175,11 @@ int e4_corrupt(struct e4_fs *fs, const char *what, uint64_t where) {
         fs->err_where = where;
         __atomic_store_n(&fs->err_pending, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELEASE);
+        /* what is freed from now on may not be free: don't let the device forget it */
+        fs->discard = false;
+        /* tune2fs -e remount-ro (or panic): stop writing */
+        if (fs->running && (fs->sb.s_errors == E4_ERRORS_RO || fs->sb.s_errors == E4_ERRORS_PANIC))
+            e4_write_failed(fs, E4_ERR_CORRUPT, "reading damaged metadata (errors=remount-ro)");
     }
     return E4_ERR_CORRUPT;
 }
@@ -416,6 +421,8 @@ static void fs_free(struct e4_fs *fs) {
     e4_dxc_free(fs);
     if (fs->dxc_lock)
         e4_os_mutex_free(fs->dxc_lock);
+    if (fs->xattr_lock)
+        e4_os_mutex_free(fs->xattr_lock);
     if (fs->icache_lock)
         e4_os_mutex_free(fs->icache_lock);
     e4_os_free(fs->ihash);
@@ -526,10 +533,11 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
     fs->sb_lock = e4_os_lock_new();
     fs->icache_lock = e4_os_mutex_new();
     fs->dxc_lock = e4_os_mutex_new();
+    fs->xattr_lock = e4_os_mutex_new();
     fs->ihash_mask = 4095;
     fs->lru_max = 4096;
     fs->ihash = e4_os_zalloc((fs->ihash_mask + 1) * sizeof(*fs->ihash));
-    if (!fs->sb_lock || !fs->icache_lock || !fs->dxc_lock || !fs->ihash) {
+    if (!fs->sb_lock || !fs->icache_lock || !fs->dxc_lock || !fs->xattr_lock || !fs->ihash) {
         err = E4_ERR_NOMEM;
         goto fail;
     }
@@ -663,9 +671,22 @@ static bool orphan_file_used(struct e4_fs *fs) {
 /* commits and leaves the volume clean (the state from before the mount, no recovery
  * needed); open-unlinked inodes stay on the orphan list for the next mount */
 static int write_clean(struct e4_fs *fs) {
-    int err = e4_commit(fs);
-    if (!err)
-        err = e4_checkpoint(fs);
+    int err = E4_ERR_BUSY;
+
+    /* (commit_lock is held once nothing is left to commit: a volume marked clean with a
+     * transaction in its log would lose it) */
+    for (int i = 0; i < 16; i++) {
+        err = e4_commit(fs);
+        if (!err)
+            err = e4_checkpoint(fs);
+        e4_os_lock_excl(fs->commit_lock);
+        if (err || fs->write_error || !e4_tx_unclean(fs))
+            break;
+        e4_os_unlock(fs->commit_lock);
+        err = E4_ERR_BUSY;
+    }
+    if (err == E4_ERR_BUSY)
+        e4_os_lock_excl(fs->commit_lock);
     if (!err && !fs->write_error) {
         e4_os_lock_excl(fs->sb_lock);
         e4_super_update(fs);
@@ -686,15 +707,20 @@ static int write_clean(struct e4_fs *fs) {
             err = e4_os_flush(fs->dev);
     }
     e4_mmp_stop(fs);
+    /* nothing is written after this: every later change fails as on a read-only volume */
+    fs->readonly = true;
+    e4_os_unlock(fs->commit_lock);
     return err;
 }
 
 int e4_shutdown(struct e4_fs *fs) {
     if (fs->readonly || !fs->tx_lock)
         return 0;
+    /* the open handles end, new ones are refused */
+    e4_os_lock_excl(fs->tx_lock);
+    fs->closing = true;
+    e4_os_unlock(fs->tx_lock);
     int err = write_clean(fs);
-    /* nothing is written after this: every later change fails as on a read-only volume */
-    fs->readonly = true;
     e4_snprintf(fs->ro_reason, sizeof(fs->ro_reason), "the system is shutting down");
     return err;
 }
@@ -757,7 +783,8 @@ void e4_statfs(struct e4_fs *fs, struct e4_statfs *st) {
     uint64_t free_clusters = 0, free_inodes = 0;
 
     e4_memset(st, 0, sizeof(*st));
-    for (uint32_t g = 0; g < fs->groups; g++) {
+    /* (a writable mount counts them, under alloc_lock) */
+    for (uint32_t g = 0; !fs->alloc_lock && g < fs->groups; g++) {
         struct e4_group_desc *gd = e4_gd(fs, g);
         free_clusters += e4_gd_free_blocks(fs, gd);
         free_inodes += e4_gd_free_inodes(fs, gd);
@@ -769,6 +796,8 @@ void e4_statfs(struct e4_fs *fs, struct e4_statfs *st) {
     if (fs->alloc_lock) {
         e4_os_lock_shared(fs->alloc_lock);
         uint64_t res = fs->reserved_clusters;
+        free_clusters = fs->free_clusters;
+        free_inodes = fs->free_inodes;
         e4_os_unlock(fs->alloc_lock);
         free_clusters = free_clusters > res ? free_clusters - res : 0;
     }

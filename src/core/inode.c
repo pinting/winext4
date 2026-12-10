@@ -162,11 +162,38 @@ static void lru_add(struct e4_fs *fs, struct e4_inode *in) {
 
 static void unhash(struct e4_fs *fs, struct e4_inode *in) {
     struct e4_inode **pp = &fs->ihash[ihash(fs, in->ino)];
+    if (in->unhashed)
+        return;
     while (*pp && *pp != in)
         pp = &(*pp)->hnext;
     if (*pp)
         *pp = in->hnext;
+    in->unhashed = true;
     fs->icount--;
+    fs->iseq[in->ino % E4_ISEQ]++;
+}
+
+/* Puts a new inode in the table. A deleted one with its number may still be there, its
+ * number freed but its memory not yet: it leaves. False if the number is in use. */
+bool e4_icache_add(struct e4_fs *fs, struct e4_inode *in) {
+    struct e4_inode *o;
+    uint32_t h = ihash(fs, in->ino);
+
+    e4_os_mutex_lock(fs->icache_lock);
+    for (o = fs->ihash[h]; o; o = o->hnext)
+        if (o->ino == in->ino)
+            break;
+    if (o && (!o->dying || o->on_orphan)) {
+        e4_os_mutex_unlock(fs->icache_lock);
+        return false;
+    }
+    if (o)
+        unhash(fs, o);
+    in->hnext = fs->ihash[h];
+    fs->ihash[h] = in;
+    fs->icount++;
+    e4_os_mutex_unlock(fs->icache_lock);
+    return true;
 }
 
 static void inode_free(struct e4_inode *in) {
@@ -197,6 +224,7 @@ int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) { return e4_i
 
 int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode **out) {
     struct e4_inode *in, *nin = NULL;
+    uint32_t seq = 0;
     int err;
 
     for (;;) {
@@ -206,26 +234,20 @@ int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode *
                 break;
         if (in && in->dying) {
             e4_os_mutex_unlock(fs->icache_lock);
-            if (nin) {
-                e4_os_lock_free(nin->lock);
-                e4_os_free(nin->raw);
-                e4_os_free(nin);
-            }
+            if (nin)
+                inode_free(nin);
             return E4_ERR_NOENT;
         }
         if (in) {
             if (in->refs++ == 0)
                 lru_del(fs, in);
             e4_os_mutex_unlock(fs->icache_lock);
-            if (nin) {
-                e4_os_lock_free(nin->lock);
-                e4_os_free(nin->raw);
-                e4_os_free(nin);
-            }
+            if (nin)
+                inode_free(nin);
             *out = in;
             return 0;
         }
-        if (nin) {
+        if (nin && seq == fs->iseq[ino % E4_ISEQ]) {
             uint32_t h = ihash(fs, ino);
             nin->hnext = fs->ihash[h];
             fs->ihash[h] = nin;
@@ -234,7 +256,14 @@ int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode *
             *out = nin;
             return 0;
         }
+        seq = fs->iseq[ino % E4_ISEQ];
         e4_os_mutex_unlock(fs->icache_lock);
+        if (nin) {
+            /* an inode left the table since nin was read: maybe this one, changed or
+             * deleted in between */
+            inode_free(nin);
+            nin = NULL;
+        }
         err = load(fs, ino, orphan, &nin);
         if (err)
             return err;
@@ -269,6 +298,14 @@ void e4_iput(struct e4_inode *in) {
             E4_WARN("inode %u: can't free it (%s); it stays an orphan", in->ino, e4_strerror(err));
         e4_os_mutex_lock(fs->icache_lock);
         in->refs--;
+    }
+    if (in->refs == 0 && in->on_orphan) {
+        /* it couldn't be freed or truncated and is still linked from other orphans: it stays
+         * in memory until the unmount (one with names left can be opened again) */
+        if (e4_raw(in)->i_links_count == 0)
+            in->dying = true;
+        e4_os_mutex_unlock(fs->icache_lock);
+        return;
     }
     if (in->refs == 0 && !in->dying && !in->bad && e4_raw(in)->i_links_count != 0 && fs->lru_max) {
         /* kept for the next iget; the oldest goes if there are too many */

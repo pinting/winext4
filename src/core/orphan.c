@@ -154,6 +154,30 @@ int e4_orphan_add(struct e4_tx *h, struct e4_inode *in) {
     return e4_inode_write(h, in);
 }
 
+/* Changes the link in another inode on the list (which its users may be changing too: only
+ * this field, under the lock e4_inode_write copies inodes under); sb_lock held, so that the
+ * list changes with it and the inode, being on it, stays in memory. */
+static int set_link(struct e4_tx *h, struct e4_inode *in, uint32_t next) {
+    struct e4_fs *fs = h->fs;
+    uint64_t blk;
+    uint32_t off;
+    struct e4_buf *b;
+    int err = e4_inode_loc(fs, in->ino, &blk, &off);
+    if (!err)
+        err = e4_bread(fs, blk, &b);
+    if (err)
+        return err;
+    e4_lock *l = e4_bc_shard(fs, blk);
+    e4_os_lock_excl(l);
+    e4_raw(in)->i_dtime = next;
+    ((struct e4_inode_raw *)(b->data + off))->i_dtime = next;
+    e4_csum_inode_set(fs, in->csum_seed, b->data + off);
+    e4_os_unlock(l);
+    err = e4_tx_dirty(h, b);
+    e4_brelse(b);
+    return err;
+}
+
 int e4_orphan_del(struct e4_tx *h, struct e4_inode *in) {
     struct e4_fs *fs = h->fs;
     int err = 0;
@@ -180,7 +204,11 @@ int e4_orphan_del(struct e4_tx *h, struct e4_inode *in) {
         fs->sb_dirty = 1;
         fs->orphans = in->orph_next;
     } else {
-        e4_raw(prev)->i_dtime = next;
+        err = set_link(h, prev, next);
+        if (err) {
+            e4_os_unlock(fs->sb_lock);
+            return err;
+        }
         prev->orph_next = in->orph_next;
     }
     if (in->orph_next)
@@ -189,11 +217,7 @@ int e4_orphan_del(struct e4_tx *h, struct e4_inode *in) {
     in->on_orphan = false;
     e4_raw(in)->i_dtime = 0;
     e4_os_unlock(fs->sb_lock);
-    if (prev)
-        err = e4_inode_write(h, prev);
-    if (!err)
-        err = e4_inode_write(h, in);
-    return err;
+    return e4_inode_write(h, in);
 }
 
 /* ------------------------------------------------------------------------

@@ -490,6 +490,13 @@ int e4_free_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t pblk, uint64_t
         if (err)
             break;
         uint32_t cleared = 0;
+        /* first what can fail: a cluster free in the bitmap but not held back here could be
+         * reused too early */
+        err = e4_tx_pending_free(h, g, i0, n);
+        if (err) {
+            e4_brelse(b);
+            break;
+        }
         for (uint32_t i = i0; i < i0 + n; i++) {
             if (!bm_test(b->data, i)) {
                 e4_corrupt(fs, "freeing a free block", e4_group_first_block(fs, g) + ((uint64_t)i << cbits));
@@ -506,8 +513,6 @@ int e4_free_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t pblk, uint64_t
         e4_brelse(b);
         if (!err)
             err = gd_dirty(h, g);
-        if (!err)
-            err = e4_tx_pending_free(h, g, i0, n);
         c0 += n;
     }
     e4_os_unlock(fs->alloc_lock);
@@ -625,7 +630,7 @@ int e4_new_inode_nr(struct e4_tx *h, struct e4_inode *dir, bool is_dir, uint32_t
         /* a group gets its block bitmap before its first inode (Linux does the same so its
          * free block count is right) */
         if (lazy_groups(fs) && (gd->bg_flags & E4_BG_BLOCK_UNINIT)) {
-            struct e4_buf *bb;
+            struct e4_buf *bb = NULL;
             err = block_bitmap(h, g, &bb);
             e4_brelse(bb);
             if (err) {

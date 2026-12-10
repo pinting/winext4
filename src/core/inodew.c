@@ -103,6 +103,16 @@ int e4_inode_write(struct e4_tx *h, struct e4_inode *in) {
     struct e4_buf *b;
     int err;
 
+    err = e4_inode_loc(fs, in->ino, &blk, &off);
+    if (err)
+        return err;
+    err = e4_bread(fs, blk, &b);
+    if (err)
+        return err;
+    /* encoded and copied under one lock: another orphan may be changing the link in i_dtime
+     * (orphan.c) */
+    e4_lock *l = e4_bc_shard(fs, blk);
+    e4_os_lock_excl(l);
     r->i_mode = in->mode;
     r->i_flags = in->flags;
     r->i_size_lo = (uint32_t)in->size;
@@ -111,14 +121,6 @@ int e4_inode_write(struct e4_tx *h, struct e4_inode *in) {
     if (fs->incompat & E4_INCOMPAT_64BIT)
         r->i_file_acl_high = (uint16_t)(in->file_acl >> 32);
     e4_csum_inode_set(fs, in->csum_seed, in->raw);
-    err = e4_inode_loc(fs, in->ino, &blk, &off);
-    if (err)
-        return err;
-    err = e4_bread(fs, blk, &b);
-    if (err)
-        return err;
-    e4_lock *l = e4_bc_shard(fs, blk);
-    e4_os_lock_excl(l);
     e4_memcpy(b->data + off, in->raw, fs->inode_size);
     e4_os_unlock(l);
     err = e4_tx_dirty(h, b);
@@ -170,6 +172,7 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     in->ino = ino;
     in->refs = 1;
     in->orph_slot = -1;
+    in->open_size = -1;
     in->mode = mode;
     struct e4_inode_raw *r = e4_raw(in);
     r->i_mode = mode;
@@ -208,20 +211,12 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     /* into the icache: a referenced inode with this number is a stale reference (an
      * unreferenced cached one can't be: freed inodes aren't kept, but don't trust it) */
     e4_icache_forget(fs, ino);
-    e4_os_mutex_lock(fs->icache_lock);
-    uint32_t hh = (ino * 0x9E3779B1u >> 16) & fs->ihash_mask;
-    for (struct e4_inode *o = fs->ihash[hh]; o; o = o->hnext)
-        if (o->ino == ino) {
-            e4_os_mutex_unlock(fs->icache_lock);
-            e4_os_lock_free(in->lock);
-            e4_os_free(in->raw);
-            e4_os_free(in);
-            return e4_corrupt(fs, "a free inode is in use", ino);
-        }
-    in->hnext = fs->ihash[hh];
-    fs->ihash[hh] = in;
-    fs->icount++;
-    e4_os_mutex_unlock(fs->icache_lock);
+    if (!e4_icache_add(fs, in)) {
+        e4_os_lock_free(in->lock);
+        e4_os_free(in->raw);
+        e4_os_free(in);
+        return e4_corrupt(fs, "a free inode is in use", ino);
+    }
 
     /* (e4_inode_discard takes the charge back) */
     err = e4_quota_check(in, 0, 1);

@@ -533,6 +533,8 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
     err = e4_free_range(in, (uint32_t)e4_min(from, (uint64_t)UINT32_MAX), UINT32_MAX);
     if (err)
         return err;
+    if (e4_inode_links(in) == 0)
+        return 0;   /* deleted but open: an orphan until it's closed */
     err = e4_tx_begin(fs, 8, &h);
     if (err)
         return err;

@@ -522,8 +522,10 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
         err = E4_ERR_NOENT;
     if (err)
         return err;
-    /* free directory blocks (or blocks fallocate left behind on regular files) */
-    err = e4_free_range(in, 0, UINT32_MAX);
+    /* what fallocate left behind on a regular file; a directory's one block goes with the
+     * change itself (a crash in between would leave a directory without blocks) */
+    if (!was_dir || in->size > fs->block_size)
+        err = e4_free_range(in, 0, UINT32_MAX);
     if (err)
         return err;
     struct e4_tx h;
@@ -531,6 +533,15 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     if (err)
         return err;
     if (was_dir) {
+        uint32_t budget = 1u << 20;
+        if (in->flags & E4_EXTENTS_FL)
+            err = e4_ext_remove(&h, in, 0, UINT32_MAX, false, &budget);
+        else
+            err = e4_ind_remove(&h, in, 0, UINT32_MAX, &budget);
+        if (err > 0)
+            err = 0;
+    }
+    if (was_dir && !err) {
         in->flags &= ~E4_INDEX_FL;
         e4_inode_set_links(in, 1);
         dir_link_dec(dir);

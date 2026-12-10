@@ -84,6 +84,8 @@ struct e4_journal;
 struct e4_txn;
 struct e4_jwriter;
 
+#define E4_ISEQ 64
+
 struct e4_fs {
     void *dev;
     uint64_t dev_size;
@@ -126,10 +128,16 @@ struct e4_fs {
     struct e4_inode **ihash;
     uint32_t ihash_mask;
     uint32_t icount;            /* inodes in the table, referenced or cached */
+    uint32_t iseq[E4_ISEQ];     /* bumped when an inode leaves the table: what an iget read
+                                 * from disk meanwhile may be out of date */
     /* unreferenced inodes kept for the next iget (a directory listing, a stat), least
      * recently used first; at most lru_max (0: none kept) */
     struct e4_inode *lru_first, *lru_last;
     uint32_t lru_count, lru_max;
+
+    /* shared xattr blocks' and EA inodes' reference counts (xattr.c). Taken inside handles,
+     * and by readers checking a block's checksum; before alloc_lock */
+    e4_mutex *xattr_lock;
 
     /* htree leaves recently listed, in hash order (htree.c) */
     e4_mutex *dxc_lock;
@@ -149,6 +157,8 @@ struct e4_fs {
     e4_lock *txlist_lock;       /* the running transaction's buffer list */
     struct e4_txn *running;
     uint32_t max_tx_bufs;       /* commit before a transaction grows past this */
+    uint32_t tx_hard;           /* never: the log would be too small for it */
+    bool closing;               /* shutting down: no new handles */
     struct e4_jwriter *jw;      /* NULL without a journal (or read-only) */
     uint32_t commit_ms;         /* commit interval */
     uint64_t last_commit_ms;
@@ -172,7 +182,7 @@ struct e4_fs {
     uint32_t next_generation;
 
     /* orphans (orphan.c): the in-memory order of the on-disk list */
-    struct e4_inode *orphans;
+    struct e4_inode *orphans;   /* sb_lock */
     e4_mutex *orphan_lock;      /* an orphan file block's slots and checksum change together */
     uint8_t *orphan_used;       /* orphan file: slots in use */
     uint32_t orphan_slots, orphan_per_block;
@@ -264,6 +274,7 @@ struct e4_inode {
 
     /* writing */
     bool dying;                 /* being deleted at its last reference: iget refuses it */
+    bool unhashed;              /* no longer in the table (a new inode has its number) */
     bool on_orphan;             /* on the orphan list (or in the orphan file) */
     struct e4_inode *orph_prev, *orph_next;
     int32_t orph_slot;          /* orphan file slot, -1: none */
@@ -280,6 +291,8 @@ static inline bool e4_is_lnk(const struct e4_inode *i) { return (i->mode & E4_S_
 int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode **out);
 /* drops the cached (unreferenced) inode ino, if there is one */
 void e4_icache_forget(struct e4_fs *fs, uint32_t ino);
+/* puts a new inode in the table; false if its number is in use */
+bool e4_icache_add(struct e4_fs *fs, struct e4_inode *in);
 /* the inode's block and byte offset in it */
 int e4_inode_loc(struct e4_fs *fs, uint32_t ino, uint64_t *blk, uint32_t *off);
 uint32_t e4_inode_blocks_used(struct e4_inode *inode); /* i_block blocks of non-extent maps */
@@ -393,6 +406,7 @@ int e4_tx_dirty(struct e4_tx *h, struct e4_buf *b);
 int e4_tx_end(struct e4_tx *h);
 /* remembers clusters freed by the running transaction: not reused before it commits */
 int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t count);
+bool e4_tx_unclean(struct e4_fs *fs);
 bool e4_tx_is_pending(struct e4_fs *fs, uint32_t group, uint32_t cluster);
 int e4_tx_init(struct e4_fs *fs);
 void e4_tx_free(struct e4_fs *fs);

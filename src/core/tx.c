@@ -27,6 +27,7 @@ struct e4_txn {
     uint8_t pidx;               /* its pending-free maps: fs->pend[pidx] */
     struct e4_buf *head;
     uint32_t nbufs;
+    uint32_t resv;              /* the credits of its open handles */
     uint32_t *pend_groups;      /* groups with clusters freed by this transaction */
     uint32_t npend, pend_cap;
 };
@@ -77,6 +78,7 @@ int e4_tx_init(struct e4_fs *fs) {
     /* without a journal: keep transactions to a few MiB of metadata */
     if (!fs->max_tx_bufs)
         fs->max_tx_bufs = (uint32_t)e4_max((8u << 20) >> fs->block_bits, 256u);
+    fs->tx_hard = UINT32_MAX;
     fs->last_commit_ms = e4_os_ticks_ms();
     return 0;
 }
@@ -194,13 +196,25 @@ int e4_tx_begin(struct e4_fs *fs, uint32_t credits, struct e4_tx *h) {
             return E4_ERR_ROFS;
         e4_os_lock_shared(fs->tx_lock);
         struct e4_txn *t = fs->running;
+        if (fs->closing) {
+            e4_os_unlock(fs->tx_lock);
+            return E4_ERR_ROFS;
+        }
         uint32_t n = __atomic_load_n(&t->nbufs, __ATOMIC_RELAXED);
-        if (n == 0 || n + credits <= fs->max_tx_bufs) {
+        uint32_t resv = __atomic_add_fetch(&t->resv, credits, __ATOMIC_RELAXED);
+        if ((n == 0 && resv == credits) || (n + credits <= fs->max_tx_bufs && n + resv <= fs->tx_hard)) {
             h->tid = t->tid;
             return 0;
         }
-        /* full: commit it first */
+        __atomic_sub_fetch(&t->resv, credits, __ATOMIC_RELAXED);
         e4_os_unlock(fs->tx_lock);
+        if (n + credits <= fs->max_tx_bufs) {
+            /* the handles open now could fill the log: let them end */
+            e4_os_lock_excl(fs->tx_lock);
+            e4_os_unlock(fs->tx_lock);
+            continue;
+        }
+        /* full: commit it first */
         int err = e4_commit(fs);
         if (err)
             return err;
@@ -219,7 +233,7 @@ int e4_tx_dirty(struct e4_tx *h, struct e4_buf *b) {
         b->tx_tid = t->tid;
         b->tx_next = t->head;
         t->head = b;
-        t->nbufs++;
+        __atomic_add_fetch(&t->nbufs, 1, __ATOMIC_RELAXED);
         __atomic_or_fetch(&b->flags, E4_BUF_DIRTY | E4_BUF_UPTODATE, __ATOMIC_RELEASE);
     }
     e4_os_unlock(fs->txlist_lock);
@@ -228,6 +242,7 @@ int e4_tx_dirty(struct e4_tx *h, struct e4_buf *b) {
 
 int e4_tx_end(struct e4_tx *h) {
     struct e4_fs *fs = h->fs;
+    __atomic_sub_fetch(&fs->running->resv, h->credits, __ATOMIC_RELAXED);
     e4_os_unlock(fs->tx_lock);
     if (fs->write_error)
         return E4_ERR_IO;
@@ -441,6 +456,9 @@ int e4_jw_init(struct e4_fs *fs, char *why, size_t why_len) {
     }
     /* Linux's j_max_transaction_buffers: a quarter of the log */
     fs->max_tx_bufs = (jw->last - jw->first) / 4;
+    /* what it may grow to with every open handle using all its credits (the rest is for
+     * descriptors and what the commit itself changes) */
+    fs->tx_hard = fs->max_tx_bufs * 3;
     return 0;
 fail:
     e4_jw_free(fs);
@@ -710,6 +728,11 @@ int e4_commit(struct e4_fs *fs) {
             return e4_write_failed(fs, err, "quota file update");
     }
     e4_os_lock_excl(fs->commit_lock);
+    if (fs->readonly) {
+        /* shut down meanwhile */
+        e4_os_unlock(fs->commit_lock);
+        return 0;
+    }
     next = txn_new(0, (uint8_t)((fs->running->pidx + 1) % 3));
     if (!next) {
         e4_os_unlock(fs->commit_lock);
@@ -871,6 +894,17 @@ int e4_checkpoint(struct e4_fs *fs) {
     return 0;
 }
 
+static uint32_t running_bufs(struct e4_fs *fs) {
+    /* (a commit may replace the running transaction and free it) */
+    e4_os_lock_shared(fs->txlist_lock);
+    uint32_t n = fs->running->nbufs;
+    e4_os_unlock(fs->txlist_lock);
+    return n;
+}
+
+/* whether anything is left to commit or to checkpoint; commit_lock held */
+bool e4_tx_unclean(struct e4_fs *fs) { return running_bufs(fs) || (fs->jw && fs->jw->live); }
+
 /* the log holds a transaction and the volume has been quiet for a commit interval */
 bool e4_checkpoint_due(struct e4_fs *fs) {
     if (!fs->jw || !fs->jw->live || fs->readonly || fs->write_error)
@@ -900,13 +934,13 @@ int e4_release_frees(struct e4_fs *fs) {
 bool e4_commit_pending(struct e4_fs *fs) {
     if (fs->readonly || fs->write_error || !fs->running)
         return false;
-    return __atomic_load_n(&fs->running->nbufs, __ATOMIC_RELAXED) || fs->sb_dirty || e4_quota_has_pending(fs);
+    return running_bufs(fs) || fs->sb_dirty || e4_quota_has_pending(fs);
 }
 
 bool e4_commit_due(struct e4_fs *fs) {
     if (fs->readonly || fs->write_error || !fs->running)
         return false;
-    if (!__atomic_load_n(&fs->running->nbufs, __ATOMIC_RELAXED) && !fs->sb_dirty)
+    if (!running_bufs(fs) && !fs->sb_dirty)
         return false;
     return e4_os_ticks_ms() - fs->last_commit_ms >= fs->commit_ms;
 }
