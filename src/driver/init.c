@@ -379,6 +379,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_e4.discard = reg_dword(L"Discard", 1) != 0 &&
                    reg_dword_at(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
                                 L"DisableDeleteNotification", 0) == 0;
+    g_e4.dismount_before_sleep = reg_dword(L"DismountBeforeSleep", 1) != 0;
     g_e4.allow_svi = reg_dword(L"SystemVolumeInformation", 0) != 0;
 
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
@@ -390,6 +391,17 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     Status = create_control_device(DriverObject);
     if (!NT_SUCCESS(Status)) {
         ERR("control device: %08lx\n", Status);
+        goto fail;
+    }
+
+    Status = e4_power_init();
+    if (!NT_SUCCESS(Status)) {
+        UNICODE_STRING dosname;
+
+        ERR("power callback: %08lx\n", Status);
+        RtlInitUnicodeString(&dosname, WINEXT4_DOS_NAME);
+        IoDeleteSymbolicLink(&dosname);
+        IoDeleteDevice(g_e4.ctldev);
         goto fail;
     }
 

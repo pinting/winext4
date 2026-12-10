@@ -182,9 +182,13 @@ static NTSTATUS mount_volume(PIRP Irp) {
         return STATUS_UNRECOGNIZED_VOLUME;
     }
 
+    if (!e4_power_mount_begin())
+        return STATUS_DEVICE_NOT_READY;     /* the system is going to sleep */
     Status = IoCreateDevice(g_e4.drvobj, sizeof(e4_vcb), NULL, FILE_DEVICE_DISK_FILE_SYSTEM, 0, FALSE, &vdo);
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status)) {
+        e4_power_mount_end();
         return Status;
+    }
     vcb = vdo->DeviceExtension;
     RtlZeroMemory(vcb, sizeof(*vcb));
     vcb->type = E4_NODE_VCB;
@@ -276,6 +280,7 @@ static NTSTATUS mount_volume(PIRP Irp) {
         st.uuid[2], st.uuid[3], (unsigned long long)st.blocks, st.block_size,
         (vcb->flags & VCB_READONLY) ? ", read-only" : "", vcb->quick_removal ? ", quick removal" : "", why[0] ? ": " : "",
         why);
+    e4_power_mount_end();
     return STATUS_SUCCESS;
 
 fail:
@@ -286,6 +291,7 @@ fail:
     if (vcb->fs)
         e4_unmount(vcb->fs);
     free_vcb(vcb);
+    e4_power_mount_end();
     return Status;
 }
 
@@ -599,12 +605,14 @@ NTSTATUS e4_dismount(e4_vcb* vcb) {
         vcb->own_vpb = true;
     } else {
         /* nobody else uses it: it stays the device's */
-        if (!(vcb->flags & VCB_LOCKED))
+        if (!(vcb->flags & (VCB_LOCKED | VCB_POWER)))
             vpb->Flags &= ~VPB_LOCKED;
         vpb->DeviceObject = NULL;
         vpb->ReferenceCount--;
         vcb->vpb = NULL;
     }
+    if ((vcb->flags & VCB_POWER) && vcb->real->Vpb)
+        vcb->real->Vpb->Flags |= VPB_LOCKED;
     IoReleaseVpbSpinLock(irql);
 
     LOG("dismounted (%ld file object(s) still open)\n", vcb->open_files);

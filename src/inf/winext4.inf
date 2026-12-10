@@ -48,9 +48,9 @@ AddReg         = WinExt4.Parameters
 
 [WinExt4.Parameters]
 HKR,Parameters,AutoMount,0x00010003,1
-HKR,Parameters,DefaultUid,0x00010001,0
-HKR,Parameters,DefaultGid,0x00010001,0
-HKR,Parameters,DefaultUmask,0x00010001,0x12
+HKR,Parameters,DefaultUid,0x00010003,0
+HKR,Parameters,DefaultGid,0x00010003,0
+HKR,Parameters,DefaultUmask,0x00010003,0x12
 HKR,Parameters,ReadOnly,0x00010003,0
 HKR,Parameters,SystemVolumeInformation,0x00010003,0
 

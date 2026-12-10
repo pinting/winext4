@@ -32,6 +32,7 @@ add_library(winext4 SHARED
     driver/os_kernel.c
     driver/provider.c
     driver/mount.c
+    driver/power.c
     driver/fsd.c
     driver/fcb.c
     driver/dirci.c

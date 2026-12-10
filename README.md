@@ -66,10 +66,17 @@ lists every author and project WinExt4 draws on.
   (`fsutil behavior set DisableDeleteNotify 1`).
 * Configuration (`HKLM\SYSTEM\CurrentControlSet\Services\winext4\Parameters`, DWORDs):
   `AutoMount`, `DefaultUid`, `DefaultGid`, `DefaultUmask`, `ReadOnly`,
-  `SystemVolumeInformation`, `Discard`.
+  `SystemVolumeInformation`, `Discard`, `DismountBeforeSleep`.
 
 ## Limitations
 
+* When hibernation is enabled (Windows' default on most machines), every volume is dismounted
+  before Windows sleeps, hibernates or shuts down with fast startup, and mounted again on the
+  first access afterwards: Linux can change the volume while Windows is off, and Windows must
+  not go on with what it remembered (test `E18`). Drive letters stay; files open at that moment
+  have to be opened again. With hibernation off (`powercfg /h off`) volumes stay mounted across
+  sleep. `DismountBeforeSleep` set to 0 turns this off; do that only on a machine where nothing
+  else ever mounts these volumes.
 * Fast commits (`fast_commit`) are not replayed. A volume whose journal holds fast commits
   of the transaction Linux was running when it went down (changes it confirmed to `fsync`
   after its last full commit) is recovered in memory only and mounted read-only, so that

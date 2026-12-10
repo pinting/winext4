@@ -53,6 +53,7 @@ typedef struct {
     bool automount;                 /* Parameters\AutoMount */
     uint32_t default_uid, default_gid, default_umask;
     bool force_readonly;            /* Parameters\ReadOnly: every volume read-only */
+    bool dismount_before_sleep;     /* Parameters\DismountBeforeSleep */
     bool discard;                   /* freed clusters are TRIMmed (Parameters\Discard, DisableDeleteNotify) */
     volatile LONG64 trims;          /* ranges TRIMmed since load */
     bool allow_svi;                 /* Parameters\SystemVolumeInformation: Windows may make it */
@@ -201,6 +202,7 @@ enum { VD_ACTIVE = 0, VD_CLOSING = 1, VD_DEAD = 2 };
 #define VCB_REMOVABLE   0x08
 #define VCB_SHUTDOWN    0x10
 #define VCB_RAW         0x20        /* locked and written to directly: ours no more */
+#define VCB_POWER       0x40        /* dismounted for a power transition: its VPB stays locked over it */
 
 #define E4_FCB_BUCKETS  1024
 
@@ -435,6 +437,11 @@ bool e4_reap(void);
 void e4_unlock_on_cleanup(e4_vcb* vcb, PFILE_OBJECT fo);
 NTSTATUS e4_volume_fsctl(e4_vcb* vcb, PIRP Irp, ULONG code, bool* handled);
 void e4_shutdown_all(void);
+
+/* power.c */
+NTSTATUS e4_power_init(void);
+bool e4_power_mount_begin(void);
+void e4_power_mount_end(void);
 NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp);
 
 #endif
