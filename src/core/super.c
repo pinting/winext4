@@ -260,6 +260,11 @@ void e4_probe_super(const void *raw, uint64_t dev_size, struct e4_probe *p) {
         blocks <= sb->s_first_data_block || sb->s_first_data_block > (bs == 1024 ? 1u : 0u) ||
         sb->s_inodes_count == 0)
         return;
+    /* (the group of a block and the group of its cluster must be one) */
+    if ((sb->s_feature_ro_compat & E4_RO_COMPAT_BIGALLOC) &&
+        (sb->s_clusters_per_group == 0 || sb->s_clusters_per_group > bs * 8 ||
+         sb->s_blocks_per_group != (uint64_t)sb->s_clusters_per_group << cbits))
+        return;
     if ((sb->s_feature_ro_compat & E4_RO_COMPAT_METADATA_CSUM) &&
         (sb->s_checksum_type != E4_CRC32C_CHKSUM || sb->s_checksum != e4_csum_super(sb)))
         return; /* a damaged superblock: not ours to touch */
