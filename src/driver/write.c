@@ -132,18 +132,6 @@ static bool drop_eof_page(e4_fcb* fcb, uint64_t eof, bool from_page_on) {
     return CcPurgeCacheSection(&fcb->sop, &s, from_page_on ? 0 : PAGE_SIZE, FALSE) != FALSE;
 }
 
-static void init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
-    CC_FILE_SIZES sizes;
-
-    if (fo->PrivateCacheMap)
-        return;
-    sizes.AllocationSize = fcb->header.AllocationSize;
-    sizes.FileSize = fcb->header.FileSize;
-    sizes.ValidDataLength = fcb->header.ValidDataLength;
-    CcInitializeCacheMap(fo, &sizes, FALSE, &g_e4.cc_callbacks, fcb);
-    CcSetReadAheadGranularity(fo, 256 * 1024);
-}
-
 /* Collects pure E4_MAP_DATA runs for a block-aligned in-place overwrite within on-disk size.
  * Caller holds e4_ilock_shared(fcb->inode).
  * Returns STATUS_SUCCESS with *out_nruns, STATUS_BUFFER_OVERFLOW if > max_runs (fall back
@@ -612,14 +600,20 @@ again:
             uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
             bool dropped = drop_eof_page(fcb, old, false);
             ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-            e4_fcb_set_size(fcb, fo, end);
+            Status = e4_fcb_set_size(fcb, fo, end);
             ExReleaseResourceLite(&fcb->paging);
+            if (!NT_SUCCESS(Status))
+                goto out;
             grew = true;
-            init_cache(fcb, fo);
+            Status = e4_init_cache(fcb, fo);
+            if (!NT_SUCCESS(Status))
+                goto out;
             if (!dropped)
                 zero_cached_tail(fcb, fo, old, (uint64_t)off.QuadPart);
         }
-        init_cache(fcb, fo);
+        Status = e4_init_cache(fcb, fo);
+        if (!NT_SUCCESS(Status))
+            goto out;
         /* the cache manager raises (a bad buffer, a page it couldn't read): the locks
          * held here must still go */
         __try {
@@ -704,11 +698,15 @@ again:
                 goto out;
             if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
                 ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-                e4_fcb_set_size(fcb, fo, end);
+                Status = e4_fcb_set_size(fcb, fo, end);
                 ExReleaseResourceLite(&fcb->paging);
+                if (!NT_SUCCESS(Status))
+                    goto out;
                 grew = true;
             }
-            init_cache(fcb, fo);
+            Status = e4_init_cache(fcb, fo);
+            if (!NT_SUCCESS(Status))
+                goto out;
             __try {
                 if (!CcCopyWrite(fo, &off, len, TRUE, buf))
                     Status = STATUS_UNSUCCESSFUL;
@@ -736,8 +734,16 @@ again:
             info = done;
             if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
                 ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-                e4_fcb_set_size(fcb, fo, end);
+                Status = e4_fcb_set_size(fcb, fo, end);
+                if (!NT_SUCCESS(Status)) {
+                    /* the inode has grown already: back to the size Windows knows */
+                    e4_ilock_excl(fcb->inode);
+                    e4_truncate(fcb->inode, (uint64_t)fcb->header.FileSize.QuadPart);
+                    e4_iunlock(fcb->inode);
+                }
                 ExReleaseResourceLite(&fcb->paging);
+                if (!NT_SUCCESS(Status))
+                    goto out;
                 grew = true;
             }
         }
@@ -789,8 +795,13 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
         dropped = drop_eof_page(fcb, old, false);
     ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
     /* the cache lets go of the pages past a smaller size first */
-    if (size < old)
-        e4_fcb_set_size(fcb, fo, size);
+    if (size < old) {
+        Status = e4_fcb_set_size(fcb, fo, size);
+        if (!NT_SUCCESS(Status)) {
+            ExReleaseResourceLite(&fcb->paging);
+            return Status;
+        }
+    }
     e4_ilock_excl(fcb->inode);
     e4_fcb_async_drain(fcb);
     err = e4_truncate(fcb->inode, size);
@@ -799,8 +810,14 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
         Status = core_status(err);
         if (size < old)
             e4_fcb_set_size(fcb, fo, old);
-    } else if (size >= old)
-        e4_fcb_set_size(fcb, fo, size);
+    } else if (size >= old) {
+        Status = e4_fcb_set_size(fcb, fo, size);
+        if (!NT_SUCCESS(Status)) {
+            e4_ilock_excl(fcb->inode);
+            e4_truncate(fcb->inode, old);
+            e4_iunlock(fcb->inode);
+        }
+    }
     ExReleaseResourceLite(&fcb->paging);
     if (NT_SUCCESS(Status) && size > old && !dropped)
         zero_cached_tail(fcb, fo, old, size);

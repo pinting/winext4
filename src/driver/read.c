@@ -357,15 +357,9 @@ again:
         }
         if (len > size - (uint64_t)off.QuadPart)
             len = (ULONG)(size - (uint64_t)off.QuadPart);
-        if (!fo->PrivateCacheMap) {
-            CC_FILE_SIZES sizes;
-
-            sizes.AllocationSize = fcb->header.AllocationSize;
-            sizes.FileSize = fcb->header.FileSize;
-            sizes.ValidDataLength = fcb->header.ValidDataLength;
-            CcInitializeCacheMap(fo, &sizes, FALSE, &g_e4.cc_callbacks, fcb);
-            CcSetReadAheadGranularity(fo, 256 * 1024);
-        }
+        Status = e4_init_cache(fcb, fo);
+        if (!NT_SUCCESS(Status))
+            goto out;
         /* the cache manager raises (a bad buffer, an in-page error): the lock must go */
         __try {
             if (sl->MinorFunction & IRP_MN_MDL) {

@@ -400,12 +400,15 @@ NTSTATUS e4_set_ea(e4_vcb* vcb, PIRP Irp) {
     buf = e4_user_buffer(Irp);
     if (!buf || !len)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-    if (!Irp->MdlAddress && Irp->RequestorMode != KernelMode) {
+    /* a copy, always: the caller can still write to its buffer, and what's checked must be
+     * what's used */
+    {
         kbuf = e4_alloc(PagedPool, len);
         if (!kbuf)
             return e4_complete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
         __try {
-            ProbeForRead(buf, len, 1);
+            if (!Irp->MdlAddress && Irp->RequestorMode != KernelMode)
+                ProbeForRead(buf, len, 1);
             RtlCopyMemory(kbuf, buf, len);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             Status = GetExceptionCode();

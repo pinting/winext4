@@ -24,6 +24,7 @@ struct fill_ctx {
     bool skip_dots;
     bool stopped;           /* fill stopped the walk (buffer full, single entry): not the end */
     NTSTATUS status;
+    NTSTATUS fault;         /* an exception caught in fill (the walk stopped there) */
     WCHAR* name;            /* MAX_NAME_UNITS */
     UNICODE_STRING upat;    /* upcased pattern */
 };
@@ -243,10 +244,19 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
 
 /* the core returns 0 both at the end and when fill stops it: remember which */
 static int fill(void* ctx, const char* name, unsigned len, uint32_t ino, unsigned type, uint64_t next) {
-    int r = fill_one(ctx, name, len, ino, type, next);
+    struct fill_ctx* c = ctx;
+    int r;
 
+    /* FsRtlIsNameInExpression raises when memory is short, the buffer (if it's the caller's
+     * own) when it's bad: not through the core, which has buffers and locks to let go */
+    __try {
+        r = fill_one(ctx, name, len, ino, type, next);
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        c->fault = GetExceptionCode();
+        r = 1;
+    }
     if (r > 0)
-        ((struct fill_ctx*)ctx)->stopped = true;
+        c->stopped = true;
     return r;
 }
 
@@ -332,6 +342,8 @@ static NTSTATUS query_directory(e4_vcb* vcb, PIRP Irp) {
     e4_iunlock(fcb->inode);
     e4_free(c.name);
 
+    if (!NT_SUCCESS(c.fault))
+        Status = c.fault;
     if (!NT_SUCCESS(Status))
         goto out;
     if (err < 0) {
@@ -358,6 +370,7 @@ static NTSTATUS notify_change(e4_vcb* vcb, PIRP Irp) {
     PFILE_OBJECT fo = sl->FileObject;
     e4_fcb* fcb = fo->FsContext;
     e4_ccb* ccb = fo->FsContext2;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     if (!fcb->is_dir || (fo->Flags & FO_CLEANUP_COMPLETE))
         return e4_complete(Irp, fcb->is_dir ? STATUS_NOTIFY_CLEANUP : STATUS_INVALID_PARAMETER, 0);
@@ -366,10 +379,17 @@ static NTSTATUS notify_change(e4_vcb* vcb, PIRP Irp) {
     /* FsRtl keeps the name's address and reads it under its own lock, when changes are
      * reported (e4_notify): renames replace it when none are */
     ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);
-    FsRtlNotifyFullChangeDirectory(vcb->notify_sync, &vcb->notify_list, ccb, (PSTRING)&ccb->name,
-                                   (sl->Flags & SL_WATCH_TREE) != 0, FALSE,
-                                   sl->Parameters.NotifyDirectory.CompletionFilter, Irp, NULL, NULL);
+    /* (raises when memory is short; the IRP is still ours then) */
+    __try {
+        FsRtlNotifyFullChangeDirectory(vcb->notify_sync, &vcb->notify_list, ccb, (PSTRING)&ccb->name,
+                                       (sl->Flags & SL_WATCH_TREE) != 0, FALSE,
+                                       sl->Parameters.NotifyDirectory.CompletionFilter, Irp, NULL, NULL);
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        Status = GetExceptionCode();
+    }
     ExReleaseResourceLite(&vcb->name_lock);
+    if (!NT_SUCCESS(Status))
+        return e4_complete(Irp, Status, 0);
     return STATUS_PENDING;
 }
 
@@ -400,8 +420,12 @@ void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG acti
         off = n;
         while (off > 0 && path->Buffer[off - 1] != L'\\')
             off--;
-        FsRtlNotifyFullReportChange(vcb->notify_sync, &vcb->notify_list, (PSTRING)path, (USHORT)(off * sizeof(WCHAR)),
-                                    NULL, NULL, filter, action, NULL);
+        __try {
+            FsRtlNotifyFullReportChange(vcb->notify_sync, &vcb->notify_list, (PSTRING)path,
+                                        (USHORT)(off * sizeof(WCHAR)), NULL, NULL, filter, action, NULL);
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            /* out of memory: a lost notification, not a lost lock */
+        }
     }
     ExReleaseResourceLite(&vcb->name_lock);
 }

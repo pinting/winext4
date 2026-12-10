@@ -367,7 +367,10 @@ void e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb);   /* onto the VCB's list */
 void e4_ccb_free(e4_ccb* ccb);
 void e4_fcb_refresh(e4_fcb* fcb);
 /* the sizes Windows sees (header) after the file's size changed */
-void e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
+/* (growing can fail, if there's a cache map: nothing changed then) */
+NTSTATUS e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
+/* a cache map for the file object, if it has none */
+NTSTATUS e4_init_cache(e4_fcb* fcb, PFILE_OBJECT fo);
 ULONG e4_ea_size(e4_fcb* fcb);
 ULONG e4_ea_size_inode(struct e4_inode* in, bool encrypted, bool locked);
 uint64_t e4_fcb_alloc_size(e4_fcb* fcb);

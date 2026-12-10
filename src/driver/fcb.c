@@ -118,23 +118,53 @@ void e4_fcb_refresh(e4_fcb* fcb) {
     fcb->is_dir = (fcb->attr.mode & E4_S_IFMT) == E4_S_IFDIR;
 }
 
-void e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
+NTSTATUS e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     uint64_t bs = fcb->vcb->block_size;
-    CC_FILE_SIZES sizes;
+    LARGE_INTEGER old_alloc = fcb->header.AllocationSize, old_size = fcb->header.FileSize;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     if (fcb->is_dir)
-        return;
+        return STATUS_SUCCESS;
     fcb->header.AllocationSize.QuadPart = (LONGLONG)((size + bs - 1) & ~(bs - 1));
     fcb->header.FileSize.QuadPart = (LONGLONG)size;
     fcb->header.ValidDataLength.QuadPart = (LONGLONG)size;
-    if (fcb->inode)
-        e4_set_open_size(fcb->inode, (int64_t)size);
     if (fo && fcb->sop.SharedCacheMap) {
+        CC_FILE_SIZES sizes;
+
         sizes.AllocationSize = fcb->header.AllocationSize;
         sizes.FileSize = fcb->header.FileSize;
         sizes.ValidDataLength = fcb->header.ValidDataLength;
-        CcSetFileSizes(fo, &sizes);
+        /* raises when it can't extend the section: the caller's locks must go all the same */
+        __try {
+            CcSetFileSizes(fo, &sizes);
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            Status = GetExceptionCode();
+            fcb->header.AllocationSize = old_alloc;
+            fcb->header.FileSize = fcb->header.ValidDataLength = old_size;
+        }
     }
+    if (fcb->inode)
+        e4_set_open_size(fcb->inode, fcb->header.FileSize.QuadPart);
+    return Status;
+}
+
+NTSTATUS e4_init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
+    NTSTATUS Status = STATUS_SUCCESS;
+    CC_FILE_SIZES sizes;
+
+    if (fo->PrivateCacheMap)
+        return STATUS_SUCCESS;
+    sizes.AllocationSize = fcb->header.AllocationSize;
+    sizes.FileSize = fcb->header.FileSize;
+    sizes.ValidDataLength = fcb->header.ValidDataLength;
+    /* (raises when memory is short) */
+    __try {
+        CcInitializeCacheMap(fo, &sizes, FALSE, &g_e4.cc_callbacks, fcb);
+        CcSetReadAheadGranularity(fo, 256 * 1024);
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        Status = GetExceptionCode();
+    }
+    return Status;
 }
 
 uint64_t e4_fcb_alloc_size(e4_fcb* fcb) {
