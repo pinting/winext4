@@ -161,6 +161,8 @@ static NTSTATUS collect_write_runs(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, ULONG
 
     if ((off & (bs - 1)) || (len & (bs - 1)) || !total_blocks)
         return STATUS_NOT_SUPPORTED;
+    if (vcb->flags & VCB_READONLY)      /* (dismounting waits for what got past this) */
+        return STATUS_MEDIA_WRITE_PROTECTED;
     e4_getattr(fcb->inode, &attr);
     if ((attr.flags & (E4_INLINE_DATA_FL | E4_APPEND_FL | E4_IMMUTABLE_FL | E4_VERITY_FL)) || attr.encrypted ||
         off > attr.size || len > attr.size - off)
@@ -216,6 +218,8 @@ static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL m
 
     if ((off & (bs - 1)) || (len & (bs - 1)) || !total_blocks)
         return STATUS_NOT_SUPPORTED;
+    if (vcb->flags & VCB_READONLY)      /* (dismounting waits for what got past this) */
+        return STATUS_MEDIA_WRITE_PROTECTED;
     e4_getattr(fcb->inode, &attr);
     if ((attr.flags & (E4_INLINE_DATA_FL | E4_APPEND_FL | E4_IMMUTABLE_FL | E4_VERITY_FL)) || attr.encrypted ||
         off > attr.size || len > attr.size - off)
@@ -411,7 +415,10 @@ static void __stdcall fill_work(PDEVICE_OBJECT dev, PVOID ctx) {
     UNREFERENCED_PARAMETER(dev);
     FsRtlEnterFileSystem();
     IoSetTopLevelIrp(q->Irp);
-    st = fill_direct(q->vcb, q->fcb, q->Irp, q->off, q->len);
+    if (q->vcb->flags & VCB_DISMOUNTED)     /* since it was posted */
+        st = STATUS_VOLUME_DISMOUNTED;
+    else
+        st = fill_direct(q->vcb, q->fcb, q->Irp, q->off, q->len);
     if (st == STATUS_NOT_SUPPORTED)
         (void)write_irp(q->vcb, q->Irp, false);
     else
@@ -855,39 +862,21 @@ NTSTATUS e4_flush_file(e4_fcb* fcb) {
     return iosb.Status;
 }
 
-/* every file's cached data, then (commit) the metadata and the device's cache.
- * Uses a fixed stack batch so flush never skips files under low memory. */
+static bool want_flush(e4_fcb* fcb) { return fcb->sop.DataSectionObject || !KeReadStateEvent(&fcb->async_done); }
+
+static void flush_one(e4_fcb* fcb, void* ctx) {
+    NTSTATUS* Status = ctx;
+    NTSTATUS s = e4_flush_file(fcb);
+
+    if (!NT_SUCCESS(s) && NT_SUCCESS(*Status))
+        *Status = s;
+}
+
+/* every file's cached data, then (commit) the metadata and the device's cache */
 NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit) {
-    LIST_ENTRY* le;
-    e4_fcb* batch[32];
-    NTSTATUS Status = STATUS_SUCCESS, s;
+    NTSTATUS Status = STATUS_SUCCESS;
 
-    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink)
-        CONTAINING_RECORD(le, e4_fcb, list)->flush_mark = false;
-    for (;;) {
-        ULONG n = 0, i;
-
-        for (le = vcb->fcbs.Flink; le != &vcb->fcbs && n < 32; le = le->Flink) {
-            e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
-            if (!fcb->flush_mark && !fcb->is_volume &&
-                (fcb->sop.DataSectionObject || !KeReadStateEvent(&fcb->async_done))) {
-                fcb->flush_mark = true;
-                fcb->refs++;
-                batch[n++] = fcb;
-            }
-        }
-        ExReleaseResourceLite(&vcb->resource);
-        if (n == 0)
-            break;
-        for (i = 0; i < n; i++) {
-            s = e4_flush_file(batch[i]);
-            if (!NT_SUCCESS(s) && NT_SUCCESS(Status))
-                Status = s;
-            e4_fcb_put(batch[i]);
-        }
-        ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    }
+    e4_fcb_each(vcb, want_flush, flush_one, &Status);
     if (commit && !(vcb->flags & VCB_READONLY)) {
         int err = e4_commit(vcb->fs);
         if (!err)
@@ -923,34 +912,63 @@ NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
 }
 
 /* ------------------------------------------------------------------------
- * The commit thread: e4_tick about once a second on every writable volume
+ * The commit thread: e4_tick about once a second on every writable volume, and freeing the
+ * dismounted volumes
  * ------------------------------------------------------------------------ */
+
+#define TICK_MS  1000
+#define REAP_MS  20     /* how soon to look again for a dismounted volume's last users ... */
+#define REAP_FAST 50    /* ... so many times after one went; then at every tick */
 
 static KEVENT tick_stop;
 static PVOID tick_thread;
 
+static void tick_all(void) {
+    e4_vcb* vcb;
+
+    /* no lock is held: a volume may take long (freed blocks are TRIMmed) */
+    for (vcb = e4_vcb_next(NULL); vcb; vcb = e4_vcb_next(vcb)) {
+        int err;
+
+        if (vcb->flags & (VCB_DISMOUNTED | VCB_READONLY | VCB_LOCKED | VCB_SHUTDOWN))
+            continue;
+        FsRtlEnterFileSystem();
+        err = e4_tick(vcb->fs);
+        FsRtlExitFileSystem();
+        if (err && e4_readonly(vcb->fs)) {
+            ERR("the volume went read-only: %s\n", e4_strerror(err));
+            e4_vcb_set(vcb, VCB_READONLY);
+        }
+    }
+}
+
 static void __stdcall tick_main(PVOID ctx) {
-    LARGE_INTEGER timeout;
+    PVOID events[2] = { &tick_stop, &g_e4.reap };
+    ULONGLONG next = KeQueryInterruptTime() + TICK_MS * 10000ULL;
+    ULONG fast = 0;
 
     UNREFERENCED_PARAMETER(ctx);
-    timeout.QuadPart = -10000000LL; /* 1 s */
-    while (KeWaitForSingleObject(&tick_stop, Executive, KernelMode, FALSE, &timeout) == STATUS_TIMEOUT) {
-        LIST_ENTRY* le;
+    for (;;) {
+        ULONGLONG now = KeQueryInterruptTime();
+        LARGE_INTEGER timeout;
+        NTSTATUS Status;
 
-        e4_lock_global_shared();
-        for (le = g_e4.vcbs.Flink; le != &g_e4.vcbs; le = le->Flink) {
-            e4_vcb* vcb = CONTAINING_RECORD(le, e4_vcb, list);
-            int err;
-
-            if (vcb->flags & (VCB_DISMOUNTED | VCB_READONLY | VCB_LOCKED | VCB_SHUTDOWN))
-                continue;
-            err = e4_tick(vcb->fs);
-            if (err && e4_readonly(vcb->fs)) {
-                ERR("the volume went read-only: %s\n", e4_strerror(err));
-                vcb->flags |= VCB_READONLY;
-            }
+        timeout.QuadPart = now >= next ? 0 : -(LONGLONG)(next - now);
+        if (fast && timeout.QuadPart < -REAP_MS * 10000LL)
+            timeout.QuadPart = -REAP_MS * 10000LL;
+        Status = KeWaitForMultipleObjects(2, events, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
+        if (Status == STATUS_WAIT_0)
+            break;
+        if (Status == STATUS_WAIT_1)
+            fast = REAP_FAST;
+        else if (fast)
+            fast--;
+        if (!e4_reap())
+            fast = 0;
+        if (KeQueryInterruptTime() >= next) {
+            tick_all();
+            next = KeQueryInterruptTime() + TICK_MS * 10000ULL;
         }
-        e4_unlock_global();
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

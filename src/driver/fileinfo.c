@@ -13,25 +13,15 @@ static LONGLONG creation_time(const struct e4_attr* a) {
     return e4_nt_time(a->has_crtime ? &a->crtime : &a->mtime);
 }
 
-static const UNICODE_STRING* last_component(const UNICODE_STRING* path, UNICODE_STRING* out) {
-    USHORT n = path->Length / sizeof(WCHAR), i = n;
-
-    while (i > 0 && path->Buffer[i - 1] != L'\\')
-        i--;
-    out->Buffer = path->Buffer + i;
-    out->Length = out->MaximumLength = (USHORT)((n - i) * sizeof(WCHAR));
-    return out;
-}
-
 ULONG e4_fcb_attributes(e4_fcb* fcb, e4_ccb* ccb) {
-    UNICODE_STRING last;
+    static const UNICODE_STRING dot = RTL_CONSTANT_STRING(L".x");
     ULONG r;
 
     if (fcb->is_volume)
         return FILE_ATTRIBUTE_NORMAL;
     if (fcb->ino == E4_ROOT_INO)
         return FILE_ATTRIBUTE_DIRECTORY;
-    r = e4_file_attributes(&fcb->attr, ccb ? last_component(&ccb->name, &last) : NULL,
+    r = e4_file_attributes(&fcb->attr, ccb && ccb->dot_name ? &dot : NULL,
                            (fcb->vcb->flags & VCB_READONLY) != 0);
     if (fcb->sparse && !fcb->is_dir)
         r |= FILE_ATTRIBUTE_SPARSE_FILE;
@@ -164,19 +154,22 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
     case FileNameInformation:
     case FileNormalizedNameInformation: {
         FILE_NAME_INFORMATION* n = buf;
-        const UNICODE_STRING* nm = display_name(ccb, &tmp);
+        const UNICODE_STRING* nm;
 
         if (len < FIELD_OFFSET(FILE_NAME_INFORMATION, FileName)) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
+        ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);
+        nm = display_name(ccb, &tmp);
         n->FileNameLength = nm->Length;
         Status = put_name(n, FIELD_OFFSET(FILE_NAME_INFORMATION, FileName), len, n->FileName, nm, &used);
+        ExReleaseResourceLite(&vcb->name_lock);
         break;
     }
     case FileAllInformation: {
         FILE_ALL_INFORMATION* a = buf;
-        const UNICODE_STRING* nm = display_name(ccb, &tmp);
+        const UNICODE_STRING* nm;
 
         if (len < FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName)) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
@@ -189,9 +182,12 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
         a->EaInformation.EaSize = e4_ea_size(fcb);
         a->PositionInformation.CurrentByteOffset = fo->CurrentByteOffset;
         a->AlignmentInformation.AlignmentRequirement = vcb->vdo->AlignmentRequirement;
+        ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);
+        nm = display_name(ccb, &tmp);
         a->NameInformation.FileNameLength = nm->Length;
         Status = put_name(a, FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName), len,
                           a->NameInformation.FileName, nm, &used);
+        ExReleaseResourceLite(&vcb->name_lock);
         break;
     }
     case FileNetworkOpenInformation: {

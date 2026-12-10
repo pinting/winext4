@@ -6,7 +6,12 @@
  *
  * VPB lifetime (as FastFAT): a mounted VCB holds one reference on its VPB. At dismount
  * with files still open, the real device gets a fresh VPB (so the volume can be mounted
- * again) and the old one stays with the VCB until its last file object is closed. */
+ * again) and the old one stays with the VCB until its last file object is closed.
+ *
+ * A dismounted VCB is freed by the commit thread (e4_reap), once no file object or internal
+ * reference (open_files) and no open in progress (which has the VPB referenced) is left:
+ * freed by whoever dropped the last reference, it could go under an open that the I/O
+ * manager has already sent on its way. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -108,6 +113,20 @@ static USHORT label_utf16(const char* label, WCHAR* out, USHORT max_chars) {
  * Mount
  * ------------------------------------------------------------------------ */
 
+/* what a VCB has besides its volume; the VCB goes with its device */
+static void free_vcb(e4_vcb* vcb) {
+    if (vcb->spare_vpb)
+        ExFreePoolWithTag(vcb->spare_vpb, E4_TAG);
+    e4_ci_cache_free(vcb);
+    FsRtlNotifyUninitializeSync(&vcb->notify_sync);
+    ExDeleteResourceLite(&vcb->ci_lock);
+    ExDeleteResourceLite(&vcb->walk_lock);
+    ExDeleteResourceLite(&vcb->name_lock);
+    ExDeleteResourceLite(&vcb->resource);
+    ExDeleteResourceLite(&vcb->ns);
+    IoDeleteDevice(vcb->vdo);
+}
+
 static NTSTATUS mount_volume(PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PDEVICE_OBJECT target = sl->Parameters.MountVolume.DeviceObject;
@@ -176,8 +195,11 @@ static NTSTATUS mount_volume(PIRP Irp) {
     vcb->kdev.target = target;
     vcb->kdev.sector = sector;
     vcb->kdev.override_verify = TRUE;
+    KeInitializeEvent(&vcb->gate, SynchronizationEvent, TRUE);
     ExInitializeResourceLite(&vcb->resource);
     ExInitializeResourceLite(&vcb->ns);
+    ExInitializeResourceLite(&vcb->name_lock);
+    ExInitializeResourceLite(&vcb->walk_lock);
     ExInitializeResourceLite(&vcb->ci_lock);
     InitializeListHead(&vcb->ci_dirs);
     InitializeListHead(&vcb->fcbs);
@@ -188,8 +210,15 @@ static NTSTATUS mount_volume(PIRP Irp) {
     InitializeListHead(&vcb->notify_list);
     FsRtlNotifyInitializeSync(&vcb->notify_sync);
     if (removable)
-        vcb->flags |= VCB_REMOVABLE;
+        e4_vcb_set(vcb, VCB_REMOVABLE);
     vcb->quick_removal = quick_removal(target, removable);
+
+    /* dismounting can't fail for want of memory */
+    vcb->spare_vpb = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(VPB), E4_TAG);
+    if (!vcb->spare_vpb) {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
 
     RtlZeroMemory(&opts, sizeof(opts));
     opts.readonly = !writable || (real->Characteristics & FILE_READ_ONLY_DEVICE) != 0 || g_e4.force_readonly;
@@ -210,7 +239,7 @@ static NTSTATUS mount_volume(PIRP Irp) {
     RtlCopyMemory(vcb->uuid, st.uuid, 16);
     vcb->label_len = label_utf16(st.label, vcb->label, 32);
     if (e4_readonly(vcb->fs))
-        vcb->flags |= VCB_READONLY;
+        e4_vcb_set(vcb, VCB_READONLY);
 
     vdo->StackSize = (CCHAR)(target->StackSize + 1);
     vdo->SectorSize = (USHORT)sector;
@@ -235,6 +264,7 @@ static NTSTATUS mount_volume(PIRP Irp) {
     IoReleaseVpbSpinLock(irql);
 
     e4_lock_global_excl();
+    vcb->seq = ++g_e4.vcb_seq;
     InsertTailList(&g_e4.vcbs, &vcb->list);
     e4_unlock_global();
     InterlockedIncrement(&g_e4.mounted);
@@ -255,12 +285,7 @@ fail:
         e4_fcb_put(vcb->volume_fcb);
     if (vcb->fs)
         e4_unmount(vcb->fs);
-    e4_ci_cache_free(vcb);
-    FsRtlNotifyUninitializeSync(&vcb->notify_sync);
-    ExDeleteResourceLite(&vcb->ci_lock);
-    ExDeleteResourceLite(&vcb->resource);
-    ExDeleteResourceLite(&vcb->ns);
-    IoDeleteDevice(vdo);
+    free_vcb(vcb);
     return Status;
 }
 
@@ -302,44 +327,48 @@ static NTSTATUS verify_volume(PIRP Irp) {
  * ------------------------------------------------------------------------ */
 
 /* purges the cache of every file nobody has a handle to (the cache manager keeps its own
- * file object references; lock and dismount want them gone). Uses a fixed stack batch so
- * dismount never skips purging under low-memory pressure. */
-static void purge_all(e4_vcb* vcb, bool force) {
-    LIST_ENTRY* le;
-    e4_fcb* batch[32];
+ * file object references; lock and dismount want them gone), or of every file */
+static bool want_all(e4_fcb* fcb) {
+    UNREFERENCED_PARAMETER(fcb);
+    return true;
+}
 
-    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink)
-        CONTAINING_RECORD(le, e4_fcb, list)->purge_mark = false;
-    for (;;) {
-        ULONG n = 0, i;
+static bool want_closed(e4_fcb* fcb) { return fcb->handles == 0; }
 
-        for (le = vcb->fcbs.Flink; le != &vcb->fcbs && n < 32; le = le->Flink) {
-            e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
-            if (!fcb->purge_mark && !fcb->is_volume && (force || fcb->handles == 0)) {
-                fcb->purge_mark = true;
-                fcb->refs++;
-                batch[n++] = fcb;
-            }
-        }
-        ExReleaseResourceLite(&vcb->resource);
-        if (n == 0)
-            return;
-        for (i = 0; i < n; i++) {
-            e4_fcb* fcb = batch[i];
-            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-            e4_fcb_async_drain(fcb);
-            if (fcb->sop.ImageSectionObject)
-                MmFlushImageSection(&fcb->sop, MmFlushForWrite);
-            if (fcb->sop.DataSectionObject) {
-                CcFlushCache(&fcb->sop, NULL, 0, NULL);
-                CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE);
-            }
-            ExReleaseResourceLite(&fcb->main);
-            e4_fcb_put(fcb);
-        }
-        ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
+static void purge_one(e4_fcb* fcb, void* ctx) {
+    UNREFERENCED_PARAMETER(ctx);
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    e4_fcb_async_drain(fcb);
+    if (fcb->sop.ImageSectionObject)
+        MmFlushImageSection(&fcb->sop, MmFlushForWrite);
+    if (fcb->sop.DataSectionObject) {
+        CcFlushCache(&fcb->sop, NULL, 0, NULL);
+        CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE);
     }
+    ExReleaseResourceLite(&fcb->main);
+}
+
+static void purge_all(e4_vcb* vcb, bool force) { e4_fcb_each(vcb, force ? want_all : want_closed, purge_one, NULL); }
+
+/* waits for a file's direct I/O, started by requests that saw the volume writable (they
+ * look at VCB_READONLY under the inode's lock, or hold main all along) */
+static void drain_one(e4_fcb* fcb, void* ctx) {
+    UNREFERENCED_PARAMETER(ctx);
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    if (fcb->inode) {
+        e4_ilock_excl(fcb->inode);
+        e4_fcb_async_drain(fcb);
+        e4_iunlock(fcb->inode);
+    }
+    ExReleaseResourceLite(&fcb->main);
+}
+
+/* everything to disk, the volume left clean; nothing is written after this */
+static int leave_clean(e4_vcb* vcb) {
+    e4_flush_volume(vcb, false);
+    e4_vcb_set(vcb, VCB_READONLY);
+    e4_fcb_each(vcb, want_all, drain_one, NULL);
+    return e4_shutdown(vcb->fs);
 }
 
 static NTSTATUS lock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
@@ -375,7 +404,7 @@ static NTSTATUS lock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
                 vcb->vpb->Flags |= VPB_LOCKED;
             IoReleaseVpbSpinLock(irql);
             if (NT_SUCCESS(Status)) {
-                vcb->flags |= VCB_LOCKED;
+                e4_vcb_set(vcb, VCB_LOCKED);
                 vcb->locker = fo;
             }
         }
@@ -392,12 +421,17 @@ static NTSTATUS unlock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
     NTSTATUS Status = STATUS_NOT_LOCKED;
     KIRQL irql;
 
+    /* what was written to the volume behind the file system's back is for a new mount */
+    if ((vcb->flags & VCB_RAW) && (vcb->flags & VCB_LOCKED) && (!fo || vcb->locker == fo))
+        e4_dismount(vcb);
+
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     if ((vcb->flags & VCB_LOCKED) && (!fo || vcb->locker == fo)) {
-        vcb->flags &= ~VCB_LOCKED;
+        e4_vcb_clear(vcb, VCB_LOCKED);
         vcb->locker = NULL;
         IoAcquireVpbSpinLock(&irql);
-        vcb->vpb->Flags &= ~VPB_LOCKED;
+        if (vcb->vpb)
+            vcb->vpb->Flags &= ~VPB_LOCKED;
         if (vcb->real && vcb->real->Vpb)
             vcb->real->Vpb->Flags &= ~VPB_LOCKED;
         IoReleaseVpbSpinLock(irql);
@@ -415,17 +449,11 @@ void e4_unlock_on_cleanup(e4_vcb* vcb, PFILE_OBJECT fo) {
         unlock_volume(vcb, NULL);
 }
 
-/* Frees the VCB once it's dismounted and its last file object is closed. Returns true
- * if it's gone. */
-bool e4_vcb_check_free(e4_vcb* vcb) {
-    KIRQL irql;
+/* frees a dismounted VCB that nothing uses any more */
+static void reap_vcb(e4_vcb* vcb) {
+    PDEVICE_OBJECT target = vcb->target;
     bool free_vpb = false;
-    PVPB vpb = vcb->vpb;
-
-    if (!(vcb->flags & VCB_DISMOUNTED) || InterlockedCompareExchange(&vcb->open_files, 0, 0) != 0)
-        return false;
-    if (InterlockedExchange(&vcb->freed, 1))
-        return false;
+    KIRQL irql;
 
     if (vcb->root_fcb)
         e4_fcb_put(vcb->root_fcb);
@@ -440,138 +468,152 @@ bool e4_vcb_check_free(e4_vcb* vcb) {
             ERR("unmount: %s\n", e4_strerror(err));
         vcb->fs = NULL;
     }
+    if (vcb->vpb) {
+        PVPB vpb = vcb->vpb;
 
-    IoAcquireVpbSpinLock(&irql);
-    vpb->ReferenceCount--;
-    if (vpb->DeviceObject == vcb->vdo)
-        vpb->DeviceObject = NULL;
-    /* a VPB swapped out of the real device is ours to free when nobody references it */
-    if (vpb->ReferenceCount == 0 && vpb->RealDevice->Vpb != vpb)
-        free_vpb = true;
-    IoReleaseVpbSpinLock(irql);
-    if (free_vpb)
-        ExFreePool(vpb);
-
-    e4_ci_cache_free(vcb);
-    FsRtlNotifyUninitializeSync(&vcb->notify_sync);
-    ExDeleteResourceLite(&vcb->ci_lock);
-    ExDeleteResourceLite(&vcb->resource);
-    ExDeleteResourceLite(&vcb->ns);
+        IoAcquireVpbSpinLock(&irql);
+        if (vpb->DeviceObject == vcb->vdo)
+            vpb->DeviceObject = NULL;
+        /* a VPB swapped out of the real device is ours to free when nobody references it */
+        free_vpb = --vpb->ReferenceCount == 0 && vcb->own_vpb;
+        IoReleaseVpbSpinLock(irql);
+        if (free_vpb)
+            ExFreePool(vpb);
+    }
+    free_vcb(vcb);
     InterlockedDecrement(&g_e4.mounted);
     LOG("volume freed\n");
-    {
-        /* A successful mount owns the reference the I/O manager took on the target
-         * device (IopMountVolume) before sending IRP_MN_MOUNT_VOLUME; it is released
-         * with the VCB, as NTFS and FAT do. Without this every mount left the device
-         * under us referenced for good, so its driver could never unload. */
-        PDEVICE_OBJECT target = vcb->target;
-        IoDeleteDevice(vcb->vdo);   /* vcb is the vdo's extension: gone from here */
-        ObDereferenceObject(target);
-    }
-    return true;
+    /* A successful mount owns the reference the I/O manager took on the target device
+     * (IopMountVolume) before sending IRP_MN_MOUNT_VOLUME; it is released with the VCB, as
+     * NTFS and FAT do. Without this every mount left the device under us referenced for
+     * good, so its driver could never unload. */
+    ObDereferenceObject(target);
 }
 
-/* Evicts any deleted FCBs still waiting for Cc/Mm's IRP_MJ_CLOSE so the orphan list is
- * empty before leaving the volume clean. */
-static void evict_deleted(e4_vcb* vcb) {
-    LIST_ENTRY* le;
-    e4_fcb** list;
-    ULONG n = 0, i, max = 0;
-
-    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink)
-        max++;
-    list = max ? e4_alloc(PagedPool, max * sizeof(*list)) : NULL;
-    if (list) {
-        for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink) {
-            e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
-            if (!fcb->is_volume && fcb->deleted && fcb->inode) {
-                fcb->refs++;
-                list[n++] = fcb;
-            }
-        }
-    }
-    ExReleaseResourceLite(&vcb->resource);
-
-    for (i = 0; i < n; i++) {
-        e4_fcb* fcb = list[i];
-        struct e4_inode* in;
-        ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-        in = fcb->inode;
-        if (in) {
-            e4_ilock_excl(in);
-            e4_fcb_async_drain(fcb);
-            e4_iunlock(in);
-        }
-        fcb->inode = NULL;
-        ExReleaseResourceLite(&fcb->main);
-        if (in) {
-            e4_set_open_size(in, -1);
-            e4_iput(in);
-        }
-        e4_fcb_put(fcb);
-    }
-    e4_free(list);
-}
-
-/* Takes the volume off its device: new opens mount anew, open files fail from now on. */
-NTSTATUS e4_dismount(e4_vcb* vcb, bool force) {
-    PVPB newvpb = NULL;
+/* whether a dismounted VCB has no users left: none can come any more then */
+static bool unused(e4_vcb* vcb) {
+    bool idle = true;
     KIRQL irql;
 
-    UNREFERENCED_PARAMETER(force);
-    if (vcb->flags & VCB_DISMOUNTED)
+    if (vcb->vpb) {
+        /* opens in progress and file objects reference the VPB, besides the VCB */
+        IoAcquireVpbSpinLock(&irql);
+        idle = vcb->vpb->ReferenceCount <= 1;
+        IoReleaseVpbSpinLock(irql);
+    }
+    return idle && InterlockedCompareExchange(&vcb->open_files, 0, 0) == 0;
+}
+
+bool e4_reap(void) {
+    for (;;) {
+        e4_vcb* vcb = NULL;
+        LIST_ENTRY* le;
+        bool left;
+
+        e4_lock_global_excl();
+        for (le = g_e4.dying.Flink; le != &g_e4.dying; le = le->Flink)
+            if (unused(CONTAINING_RECORD(le, e4_vcb, list))) {
+                vcb = CONTAINING_RECORD(le, e4_vcb, list);
+                RemoveEntryList(&vcb->list);
+                break;
+            }
+        left = !IsListEmpty(&g_e4.dying);
+        e4_unlock_global();
+        if (!vcb)
+            return left;
+        FsRtlEnterFileSystem();
+        reap_vcb(vcb);
+        FsRtlExitFileSystem();
+    }
+}
+
+void e4_vcb_release(e4_vcb* vcb) {
+    /* looked at first: the VCB may be freed as soon as the count drops */
+    bool dismounted = (vcb->flags & VCB_DISMOUNTED) != 0;
+
+    if (InterlockedDecrement(&vcb->open_files) == 0 && dismounted)
+        KeSetEvent(&g_e4.reap, IO_NO_INCREMENT, FALSE);
+}
+
+e4_vcb* e4_vcb_next(e4_vcb* prev) {
+    e4_vcb* next = NULL;
+    LIST_ENTRY* le;
+
+    e4_lock_global_shared();
+    for (le = g_e4.vcbs.Flink; le != &g_e4.vcbs; le = le->Flink) {
+        e4_vcb* vcb = CONTAINING_RECORD(le, e4_vcb, list);
+        if (!prev || vcb->seq > prev->seq) {
+            next = vcb;
+            InterlockedIncrement(&next->open_files);
+            break;
+        }
+    }
+    e4_unlock_global();
+    if (prev)
+        e4_vcb_release(prev);
+    return next;
+}
+
+/* Takes the volume off its device: new opens mount anew, open files fail from now on. The
+ * caller has the VCB referenced. */
+NTSTATUS e4_dismount(e4_vcb* vcb) {
+    PVPB vpb = vcb->vpb;
+    KIRQL irql;
+
+    KeWaitForSingleObject(&vcb->gate, Executive, KernelMode, FALSE, NULL);
+    if (vcb->flags & VCB_DISMOUNTED) {
+        KeSetEvent(&vcb->gate, IO_NO_INCREMENT, FALSE);
         return STATUS_SUCCESS;
+    }
 
     FsRtlNotifyCleanupAll(vcb->notify_sync, &vcb->notify_list);
     purge_all(vcb, true);
     /* the volume is left clean now, while the device is surely there (the VCB itself may
      * live on for a long time with files open; they can't change anything any more) */
-    if (!(vcb->flags & VCB_READONLY) && vcb->fs) {
-        int err;
-        e4_flush_volume(vcb, false);
-        evict_deleted(vcb);
-        err = e4_shutdown(vcb->fs);
+    if (!(vcb->flags & VCB_READONLY)) {
+        int err = leave_clean(vcb);
         if (err)
             ERR("dismount: leaving the volume clean failed: %s\n", e4_strerror(err));
-        vcb->flags |= VCB_READONLY;
     }
-
-    newvpb = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(VPB), E4_TAG);
 
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    vcb->flags |= VCB_DISMOUNTED;
+    e4_vcb_set(vcb, VCB_DISMOUNTED);
     ExReleaseResourceLite(&vcb->resource);
 
-    e4_lock_global_excl();
-    RemoveEntryList(&vcb->list);
-    InitializeListHead(&vcb->list);
-    e4_unlock_global();
-
     IoAcquireVpbSpinLock(&irql);
-    if (vcb->real->Vpb == vcb->vpb && newvpb && vcb->vpb->ReferenceCount > 1) {
+    vpb->Flags &= ~VPB_MOUNTED;
+    if (vcb->real->Vpb != vpb)
+        vcb->own_vpb = true;
+    else if (vpb->ReferenceCount > 1) {
         /* files are open: give the device a fresh VPB, keep the old one for them.
          * Preserve VPB_LOCKED so nothing remounts while the lock holder still owns it. */
-        RtlZeroMemory(newvpb, sizeof(VPB));
-        newvpb->Type = IO_TYPE_VPB;
-        newvpb->Size = sizeof(VPB);
-        newvpb->RealDevice = vcb->real;
-        newvpb->Flags = vcb->vpb->Flags & (VPB_REMOVE_PENDING | VPB_LOCKED);
-        vcb->real->Vpb = newvpb;
-        newvpb = NULL;
+        PVPB fresh = vcb->spare_vpb;
+
+        vcb->spare_vpb = NULL;
+        RtlZeroMemory(fresh, sizeof(VPB));
+        fresh->Type = IO_TYPE_VPB;
+        fresh->Size = sizeof(VPB);
+        fresh->RealDevice = vcb->real;
+        fresh->Flags = vpb->Flags & (VPB_REMOVE_PENDING | VPB_LOCKED);
+        vcb->real->Vpb = fresh;
+        vcb->own_vpb = true;
     } else {
-        vcb->vpb->Flags &= ~VPB_MOUNTED;
+        /* nobody else uses it: it stays the device's */
         if (!(vcb->flags & VCB_LOCKED))
-            vcb->vpb->Flags &= ~VPB_LOCKED;
-        vcb->vpb->DeviceObject = NULL;
+            vpb->Flags &= ~VPB_LOCKED;
+        vpb->DeviceObject = NULL;
+        vpb->ReferenceCount--;
+        vcb->vpb = NULL;
     }
-    vcb->vpb->Flags &= ~VPB_MOUNTED;
     IoReleaseVpbSpinLock(irql);
-    if (newvpb)
-        ExFreePoolWithTag(newvpb, E4_TAG);
 
     LOG("dismounted (%ld file object(s) still open)\n", vcb->open_files);
-    e4_vcb_check_free(vcb);
+    e4_lock_global_excl();
+    RemoveEntryList(&vcb->list);
+    InsertTailList(&g_e4.dying, &vcb->list);
+    e4_unlock_global();
+    KeSetEvent(&vcb->gate, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&g_e4.reap, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -599,7 +641,7 @@ NTSTATUS e4_volume_fsctl(e4_vcb* vcb, PIRP Irp, ULONG code, bool* handled) {
         if (!ccb || !ccb->dasd)
             return STATUS_INVALID_PARAMETER;
         FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_DISMOUNT);
-        Status = e4_dismount(vcb, true);
+        Status = e4_dismount(vcb);
         /* tells the file system filters the dismount is over, as FAT does */
         FsRtlDismountComplete(vcb->target, Status);
         if (!NT_SUCCESS(Status))
@@ -667,7 +709,7 @@ static NTSTATUS fsd_pnp(e4_vcb* vcb, PIRP Irp) {
             return e4_complete(Irp, Status, 0);
         Status = pass_down_sync(vcb, Irp);
         if (NT_SUCCESS(Status))
-            e4_dismount(vcb, true);
+            e4_dismount(vcb);
         else
             unlock_volume(vcb, NULL);
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -679,7 +721,7 @@ static NTSTATUS fsd_pnp(e4_vcb* vcb, PIRP Irp) {
     case IRP_MN_SURPRISE_REMOVAL:
         if (!(vcb->flags & VCB_DISMOUNTED)) {
             Status = pass_down_sync(vcb, Irp);
-            e4_dismount(vcb, true);
+            e4_dismount(vcb);
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return Status;
         }
@@ -693,46 +735,34 @@ NTSTATUS e4_fsd_pnp(e4_vcb* vcb, PIRP Irp) {
     NTSTATUS Status;
 
     /* dismounting may free the VCB: not before we're done with it */
-    e4_vcb_ref_internal(vcb);
-    Status = fsd_pnp(vcb, Irp);
-    e4_vcb_unref_internal(vcb);
-    return Status;
-}
-
-/* An internal reference keeps a dismounted VCB alive while we still use it. */
-void e4_vcb_ref_internal(e4_vcb* vcb) {
     InterlockedIncrement(&vcb->open_files);
-}
-
-void e4_vcb_unref_internal(e4_vcb* vcb) {
-    if (InterlockedDecrement(&vcb->open_files) == 0)
-        e4_vcb_check_free(vcb);
+    Status = fsd_pnp(vcb, Irp);
+    e4_vcb_release(vcb);
+    return Status;
 }
 
 /* IRP_MJ_SHUTDOWN: every volume's cached data and metadata to disk, the volumes left
  * clean; nothing is written after this */
 void e4_shutdown_all(void) {
-    LIST_ENTRY* le;
+    e4_vcb* vcb;
 
     if (g_e4.shutting_down)
         return;
     g_e4.shutting_down = true;
     e4_tick_stop();
-    e4_lock_global_shared();
-    for (le = g_e4.vcbs.Flink; le != &g_e4.vcbs; le = le->Flink) {
-        e4_vcb* vcb = CONTAINING_RECORD(le, e4_vcb, list);
-        int err;
+    FsRtlEnterFileSystem();
+    for (vcb = e4_vcb_next(NULL); vcb; vcb = e4_vcb_next(vcb)) {
+        KeWaitForSingleObject(&vcb->gate, Executive, KernelMode, FALSE, NULL);
+        if (!(vcb->flags & (VCB_DISMOUNTED | VCB_READONLY))) {
+            int err = leave_clean(vcb);
 
-        if (vcb->flags & (VCB_DISMOUNTED | VCB_READONLY))
-            continue;
-        e4_flush_volume(vcb, false);
-        evict_deleted(vcb);
-        err = e4_shutdown(vcb->fs);
-        vcb->flags |= VCB_SHUTDOWN | VCB_READONLY;
-        if (err)
-            ERR("shutdown: %s\n", e4_strerror(err));
-        else
-            LOG("shutdown: the volume is clean\n");
+            e4_vcb_set(vcb, VCB_SHUTDOWN);
+            if (err)
+                ERR("shutdown: %s\n", e4_strerror(err));
+            else
+                LOG("shutdown: the volume is clean\n");
+        }
+        KeSetEvent(&vcb->gate, IO_NO_INCREMENT, FALSE);
     }
-    e4_unlock_global();
+    FsRtlExitFileSystem();
 }

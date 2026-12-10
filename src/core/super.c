@@ -773,6 +773,19 @@ int e4_shutdown(struct e4_fs *fs) {
     return err;
 }
 
+void e4_abandon(struct e4_fs *fs) {
+    if (fs->readonly || !fs->tx_lock)
+        return;
+    e4_os_lock_excl(fs->tx_lock);
+    fs->closing = true;
+    e4_os_unlock(fs->tx_lock);
+    /* a commit under way ends first */
+    e4_os_lock_excl(fs->commit_lock);
+    fs->readonly = true;
+    e4_os_unlock(fs->commit_lock);
+    e4_snprintf(fs->ro_reason, sizeof(fs->ro_reason), "the volume is being overwritten");
+}
+
 int e4_unmount(struct e4_fs *fs) {
     int err = 0;
     if (!fs->readonly && fs->tx_lock)

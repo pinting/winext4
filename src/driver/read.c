@@ -37,6 +37,12 @@ NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write) {
         return e4_complete(Irp, write ? STATUS_INVALID_PARAMETER : STATUS_END_OF_FILE, 0);
     if (len > size - (uint64_t)off.QuadPart)
         len = (ULONG)(size - (uint64_t)off.QuadPart);
+    /* a formatter or a checker at work on the locked volume: the file system writes nothing
+     * over it from now on, not even at the dismount, and goes when the lock does */
+    if (write && !(vcb->flags & (VCB_RAW | VCB_DISMOUNTED))) {
+        e4_abandon(vcb->fs);
+        e4_vcb_set(vcb, VCB_RAW | VCB_READONLY);
+    }
 
     KeInitializeEvent(&ev, NotificationEvent, FALSE);
     IoCopyCurrentIrpStackLocationToNext(Irp);
@@ -250,7 +256,10 @@ static void __stdcall direct_work(PDEVICE_OBJECT dev, PVOID ctx) {
     UNREFERENCED_PARAMETER(dev);
     FsRtlEnterFileSystem();
     IoSetTopLevelIrp(q->Irp);
-    (void)q->fn(q->vcb, q->Irp);
+    if (q->vcb->flags & VCB_DISMOUNTED)     /* since it was posted */
+        e4_complete(q->Irp, STATUS_VOLUME_DISMOUNTED, 0);
+    else
+        (void)q->fn(q->vcb, q->Irp);
     IoSetTopLevelIrp(NULL);
     FsRtlExitFileSystem();
     IoFreeWorkItem(q->wi);

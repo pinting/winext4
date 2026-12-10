@@ -527,8 +527,7 @@ static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pn
     if (dh)
         ZwClose(dh);
 
-    notify = vd->pnp_notify;
-    vd->pnp_notify = NULL;
+    notify = InterlockedExchangePointer(&vd->pnp_notify, NULL);
 
     e4_lock_global_excl();
     RemoveEntryList(&vd->list);
@@ -807,6 +806,8 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
     e4_set_device_dacl(devobj, true);
     devobj->Flags &= ~DO_DEVICE_INITIALIZING;
     InterlockedIncrement(&g_e4.volume_devices);
+    /* from here on the device underneath may go, and its teardown with it: vd stays */
+    ObReferenceObject(devobj);
 
     Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, vd->lower_fo, g_e4.drvobj, target_callback, vd,
                                             &vd->pnp_notify);
@@ -814,6 +815,12 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
         ERR("volume %lu: IoRegisterPlugPlayNotification returned %08lx\n", number, Status);
         vd->pnp_notify = NULL;
     } else {
+        if (vd->state == VD_DEAD) {
+            /* gone before vd->pnp_notify was set: its teardown may not have seen it */
+            PVOID notify = InterlockedExchangePointer(&vd->pnp_notify, NULL);
+            if (notify)
+                IoUnregisterPlugPlayNotificationEx(notify);
+        }
         for (int tries = 0;; tries++) {
             Status = mountmgr_arrival(vd);
             if (NT_SUCCESS(Status) || Status != STATUS_INSUFFICIENT_RESOURCES || tries == 9)
@@ -825,12 +832,14 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
     }
     if (!NT_SUCCESS(Status)) {
         teardown(vd, true, false, false);
+        ObDereferenceObject(devobj);
         goto out;
     }
 
-    LOG("volume %lu: ext4 \"%s\" on %wZ (%llu bytes, %lu-byte sectors%s)\n", number, probe.label, &vd->lower_path,
+    LOG("volume %lu: ext4 \"%s\" on %wZ (%llu bytes, %lu-byte sectors%s)\n", number, probe.label, path,
         (unsigned long long)vd->length, sector, vd->readonly ? ", read-only" : "");
     mountmgr_letter(vd);
+    ObDereferenceObject(devobj);
     goto out;
 
 fail:

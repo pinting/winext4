@@ -68,7 +68,7 @@ static void delete_now(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, u
         WARN("deleting inode %u at close failed: %08lx\n", fcb->ino, Status);
         return;
     }
-    if (last_link)
+    if (fcb->is_dir || fcb->attr.links == 0)
         fcb->deleted = true;
     if (ccb)
         e4_notify(vcb, &ccb->name, fcb->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
@@ -155,22 +155,9 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
             if (!NT_SUCCESS(iosb.Status))
                 WARN("writing inode %u at close failed: %08lx\n", fcb->ino, iosb.Status);
         }
-        if (fcb->handles == 0 && fcb->deleted && !fcb->sop.DataSectionObject && !fcb->sop.ImageSectionObject && fcb->inode) {
-            struct e4_inode* in = fcb->inode;
-            e4_ilock_excl(in);
-            e4_fcb_async_drain(fcb);
-            e4_iunlock(in);
-            fcb->inode = NULL;
-            e4_set_open_size(in, -1);
-            e4_iput(in);
-        }
         CcUninitializeCacheMap(fo, (fcb->deleted && fcb->handles == 0) ? &zero : NULL, NULL);
-    } else if (fcb->is_dir && fcb->handles == 0 && fcb->deleted && fcb->inode) {
-        struct e4_inode* in = fcb->inode;
-        fcb->inode = NULL;
-        e4_set_open_size(in, -1);
-        e4_iput(in);
     }
+    /* a deleted file's inode goes with its FCB, at the close: requests on it may still run */
     ExReleaseResourceLite(&fcb->main);
 
     /* ... and the metadata with it (only when this handle actually mutated the volume) */
@@ -200,8 +187,7 @@ NTSTATUS e4_close(e4_vcb* vcb, PIRP Irp) {
     e4_ccb_free(ccb);
     e4_fcb_put(fcb);
     e4_complete(Irp, STATUS_SUCCESS, 0);
-    /* last: this may free the VCB */
-    if (InterlockedDecrement(&vcb->open_files) == 0)
-        e4_vcb_check_free(vcb);
+    /* last: the VCB may be gone then */
+    e4_vcb_release(vcb);
     return STATUS_SUCCESS;
 }

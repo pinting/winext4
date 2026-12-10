@@ -64,7 +64,7 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
     NTSTATUS Status = STATUS_SUCCESS;
 
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-    if (fcb->delete_pending && !fcb->is_volume)
+    if ((fcb->delete_pending || fcb->deleted) && !fcb->is_volume)
         Status = STATUS_DELETE_PENDING;
     else if (!fcb->is_dir && !fcb->is_volume && ((granted & (FILE_WRITE_DATA | FILE_APPEND_DATA)) || overwrite) &&
              fcb->sop.ImageSectionObject && !MmFlushImageSection(&fcb->sop, MmFlushForWrite))
@@ -360,10 +360,14 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     if (target_dir && !related && name.Length <= sizeof(WCHAR))
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
 
+    if (related)
+        ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);     /* a rename may replace it */
     path.max = (USHORT)min(0xFFF0, (related ? rel_ccb->name.Length : 0) + name.Length + 2 * sizeof(WCHAR));
     path.buf = e4_alloc(PagedPool, path.max);
     scratch = e4_alloc(PagedPool, MAX_NAME_UNITS * sizeof(WCHAR) + 256 + 256);
     if (!path.buf || !scratch) {
+        if (related)
+            ExReleaseResourceLite(&vcb->name_lock);
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
@@ -372,6 +376,7 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     name8 = u8 + 256;
     if (related) {
         if (rel_ccb->name.Length > path.max) {
+            ExReleaseResourceLite(&vcb->name_lock);
             Status = STATUS_OBJECT_NAME_INVALID;
             goto out;
         }
@@ -386,6 +391,7 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
         parent = rel_ccb->parent;
         name8_len = rel_ccb->name8_len;
         RtlCopyMemory(name8, rel_ccb->name8, name8_len);
+        ExReleaseResourceLite(&vcb->name_lock);
     } else {
         path.buf[0] = L'\\';
         path.len = sizeof(WCHAR);
@@ -580,9 +586,7 @@ opened:
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto out;
         }
-        ccb->name.Buffer = path.buf;
-        ccb->name.Length = path.len;
-        ccb->name.MaximumLength = path.max;
+        e4_ccb_set_name(ccb, path.buf, path.len, path.max);
         ccb->case_sensitive = !r.ci;
         ccb->parent = parent;
         ccb->name8_len = (UCHAR)name8_len;
@@ -720,9 +724,7 @@ create_new:
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto undo_create;
         }
-        ccb->name.Buffer = path.buf;
-        ccb->name.Length = path.len;
-        ccb->name.MaximumLength = path.max;
+        e4_ccb_set_name(ccb, path.buf, path.len, path.max);
         ccb->case_sensitive = !r.ci;
         ccb->parent = parent;
         ccb->name8_len = (UCHAR)len;
@@ -778,9 +780,7 @@ open_target:
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
-    ccb->name.Buffer = path.buf;
-    ccb->name.Length = path.len;
-    ccb->name.MaximumLength = path.max;
+    e4_ccb_set_name(ccb, path.buf, path.len, path.max);
     ccb->case_sensitive = !r.ci;
     ccb->parent = parent;
     ccb->name8_len = (UCHAR)name8_len;

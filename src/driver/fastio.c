@@ -24,11 +24,11 @@ static BOOLEAN __stdcall fast_io_check_if_possible(PFILE_OBJECT fo, PLARGE_INTEG
     UNREFERENCED_PARAMETER(wait);
     UNREFERENCED_PARAMETER(iosb);
     UNREFERENCED_PARAMETER(dev);
-    if (!fcb || !fcb->inode || fcb->is_dir)
+    if (!fcb || !fcb->inode || fcb->is_dir || fcb->attr.encrypted)
         return FALSE;
     if (read)
         return FsRtlFastCheckLockForRead(&fcb->lock, off, &(LARGE_INTEGER){ .QuadPart = len }, key, fo, PsGetCurrentProcess());
-    if ((fcb->vcb->flags & VCB_READONLY) || (fo->Flags & FO_WRITE_THROUGH) || fcb->sparse || fcb->attr.encrypted ||
+    if ((fcb->vcb->flags & VCB_READONLY) || (fo->Flags & FO_WRITE_THROUGH) || fcb->sparse ||
         (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL | E4_APPEND_FL | E4_INLINE_DATA_FL)))
         return FALSE;
     if (off->QuadPart < 0 || (uint64_t)off->QuadPart + len > (uint64_t)fcb->header.FileSize.QuadPart ||
@@ -122,6 +122,7 @@ static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG l
         (fo->Flags & FO_WRITE_THROUGH) || fcb->attr.encrypted ||
         (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL | E4_APPEND_FL | E4_INLINE_DATA_FL)))
         return FALSE;
+    /* a first look, which saves the trip: fast_io_check_if_possible has the last word */
     if (off->QuadPart < 0 || (off->LowPart == FILE_WRITE_TO_END_OF_FILE && off->HighPart == -1) ||
         (uint64_t)off->QuadPart + len > (uint64_t)fcb->header.FileSize.QuadPart ||
         (uint64_t)off->QuadPart + len > fcb->alloc_valid_end)
@@ -145,15 +146,9 @@ static BOOLEAN __stdcall fast_lock(PFILE_OBJECT fo, PLARGE_INTEGER off, PLARGE_I
     FsRtlEnterFileSystem();
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
     r = FsRtlFastLock(&fcb->lock, fo, off, len, proc, key, fail_immediately, exclusive, iosb, NULL, FALSE);
-    if (r)
-        fcb->header.IsFastIoPossible = FastIoIsQuestionable;
     ExReleaseResourceLite(&fcb->main);
     FsRtlExitFileSystem();
     return r;
-}
-
-static void update_fast_io(e4_fcb* fcb) {
-    fcb->header.IsFastIoPossible = FsRtlAreThereCurrentFileLocks(&fcb->lock) ? FastIoIsQuestionable : FastIoIsPossible;
 }
 
 static BOOLEAN __stdcall fast_unlock_single(PFILE_OBJECT fo, PLARGE_INTEGER off, PLARGE_INTEGER len, PEPROCESS proc,
@@ -165,7 +160,6 @@ static BOOLEAN __stdcall fast_unlock_single(PFILE_OBJECT fo, PLARGE_INTEGER off,
         return FALSE;
     iosb->Information = 0;
     iosb->Status = FsRtlFastUnlockSingle(&fcb->lock, fo, off, len, proc, key, NULL, FALSE);
-    update_fast_io(fcb);
     return TRUE;
 }
 
@@ -177,7 +171,6 @@ static BOOLEAN __stdcall fast_unlock_all(PFILE_OBJECT fo, PEPROCESS proc, PIO_ST
         return FALSE;
     iosb->Information = 0;
     iosb->Status = FsRtlFastUnlockAll(&fcb->lock, fo, proc, NULL);
-    update_fast_io(fcb);
     return TRUE;
 }
 
@@ -190,7 +183,6 @@ static BOOLEAN __stdcall fast_unlock_all_by_key(PFILE_OBJECT fo, PVOID proc, ULO
         return FALSE;
     iosb->Information = 0;
     iosb->Status = FsRtlFastUnlockAllByKey(&fcb->lock, fo, proc, key, NULL);
-    update_fast_io(fcb);
     return TRUE;
 }
 
@@ -238,7 +230,6 @@ NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
     Status = FsRtlProcessFileLock(&fcb->lock, Irp, NULL);   /* completes the IRP */
-    update_fast_io(fcb);
     ExReleaseResourceLite(&fcb->main);
     return Status;
 }

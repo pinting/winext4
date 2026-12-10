@@ -357,9 +357,9 @@ NTSTATUS e4_set_symlink(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len) {
     ExAcquireResourceSharedLite(&vcb->ns, TRUE);
     err = e4_iget(vcb->fs, ccb->parent, &dir);
     if (!err) {
-        bool dir_first = e4_ino(dir) < fcb->ino;
-        e4_ilock_excl(dir_first ? dir : fcb->inode);
-        e4_ilock_excl(dir_first ? fcb->inode : dir);
+        /* as unlinking locks them */
+        e4_ilock_excl(dir);
+        e4_ilock_excl(fcb->inode);
         err = e4_make_symlink(dir, ccb->name8, ccb->name8_len, fcb->inode, target, (unsigned)tlen);
         e4_iunlock(fcb->inode);
         e4_iunlock(dir);

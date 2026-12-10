@@ -64,6 +64,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
     bool want_ea = c->cls == FileFullDirectoryInformation || c->cls == FileIdFullDirectoryInformation ||
                    c->cls == FileBothDirectoryInformation || c->cls == FileIdBothDirectoryInformation ||
                    c->cls == FileIdExtdDirectoryInformation || c->cls == FileIdExtdBothDirectoryInformation;
+    bool dotdot = len == 2 && name[0] == '.' && name[1] == '.';
     uint8_t* e;
     int n;
 
@@ -115,7 +116,10 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
                 e4_getattr(in, &a);
                 open_size = e4_open_size(in);
                 if (want_ea && !e4_reparse_tag(a.mode)) {
-                    if (ino > c->dir->ino)
+                    /* waiting for a child's lock is fine (whoever has it doesn't wait for its
+                     * directory's), for the parent's it isn't: a removal of this directory
+                     * has it and waits for ours */
+                    if (ino > c->dir->ino && !dotdot)
                         ea_size = e4_ea_size_inode(in, a.encrypted, false);
                     else if (e4_ilock_tryshared(in)) {
                         ea_size = e4_ea_size_inode(in, a.encrypted, true);
@@ -359,9 +363,13 @@ static NTSTATUS notify_change(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, fcb->is_dir ? STATUS_NOTIFY_CLEANUP : STATUS_INVALID_PARAMETER, 0);
     if (fcb->delete_pending || fcb->deleted)
         return e4_complete(Irp, STATUS_DELETE_PENDING, 0);
+    /* FsRtl keeps the name's address and reads it under its own lock, when changes are
+     * reported (e4_notify): renames replace it when none are */
+    ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);
     FsRtlNotifyFullChangeDirectory(vcb->notify_sync, &vcb->notify_list, ccb, (PSTRING)&ccb->name,
                                    (sl->Flags & SL_WATCH_TREE) != 0, FALSE,
                                    sl->Parameters.NotifyDirectory.CompletionFilter, Irp, NULL, NULL);
+    ExReleaseResourceLite(&vcb->name_lock);
     return STATUS_PENDING;
 }
 
@@ -384,12 +392,16 @@ NTSTATUS e4_dir_control(e4_vcb* vcb, PIRP Irp) {
 void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action) {
     USHORT n, off;
 
-    if (!path || !path->Length || !path->Buffer)
+    if (!path)
         return;
-    n = path->Length / sizeof(WCHAR);
-    off = n;
-    while (off > 0 && path->Buffer[off - 1] != L'\\')
-        off--;
-    FsRtlNotifyFullReportChange(vcb->notify_sync, &vcb->notify_list, (PSTRING)path, (USHORT)(off * sizeof(WCHAR)),
-                                NULL, NULL, filter, action, NULL);
+    ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);     /* path is often a handle's */
+    if (path->Length && path->Buffer) {
+        n = path->Length / sizeof(WCHAR);
+        off = n;
+        while (off > 0 && path->Buffer[off - 1] != L'\\')
+            off--;
+        FsRtlNotifyFullReportChange(vcb->notify_sync, &vcb->notify_list, (PSTRING)path, (USHORT)(off * sizeof(WCHAR)),
+                                    NULL, NULL, filter, action, NULL);
+    }
+    ExReleaseResourceLite(&vcb->name_lock);
 }

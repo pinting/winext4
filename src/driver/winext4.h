@@ -43,7 +43,10 @@ typedef struct {
     volatile LONG64 corruption_errors;
     volatile LONG64 io_errors;
     ULONG self_test_failures;
-    LIST_ENTRY vcbs;                /* mounted volumes (lock) */
+    LIST_ENTRY vcbs;                /* mounted volumes, in the order of their seq (lock) */
+    LIST_ENTRY dying;               /* dismounted ones until nothing uses them (lock) */
+    LONG64 vcb_seq;                 /* the last mount's number (lock) */
+    KEVENT reap;                    /* a dismounted volume may have lost its last user */
     LIST_ENTRY voldevs;             /* volume devices of the provider (lock) */
     volatile LONG next_voldev;
     PVOID notify_hidden, notify_disk;
@@ -197,6 +200,7 @@ enum { VD_ACTIVE = 0, VD_CLOSING = 1, VD_DEAD = 2 };
 #define VCB_READONLY    0x04
 #define VCB_REMOVABLE   0x08
 #define VCB_SHUTDOWN    0x10
+#define VCB_RAW         0x20        /* locked and written to directly: ours no more */
 
 #define E4_FCB_BUCKETS  1024
 
@@ -212,6 +216,10 @@ typedef struct e4_vcb {
     struct e4_fs* fs;
     ERESOURCE resource;                 /* FCB table, CCB list, state */
     ERESOURCE ns;                       /* the namespace: shared by changes, exclusive by renames */
+    ERESOURCE name_lock;                /* the handles' names (e4_ccb.name): shared to read one,
+                                         * exclusive for renames to replace it (innermost) */
+    ERESOURCE walk_lock;                /* one e4_fcb_each at a time */
+    KEVENT gate;                        /* dismounting and shutting down, one at a time */
     ERESOURCE ci_lock;                  /* per-directory CI name-hash cache */
     LIST_ENTRY ci_dirs;                 /* LRU of e4_ci_dir */
     ULONG ci_dir_count;
@@ -225,8 +233,10 @@ typedef struct e4_vcb {
                                          * last handle of a changed file writes everything */
     volatile LONG open_files;           /* file objects referencing the volume */
     volatile LONG open_handles;
-    volatile LONG freed;
-    ULONG flags;
+    volatile LONG flags;                /* VCB_*: e4_vcb_set, e4_vcb_clear */
+    LONG64 seq;                         /* the mount's number */
+    PVPB spare_vpb;                     /* for the device when this is dismounted with files open */
+    bool own_vpb;                       /* dismounted: vpb isn't the device's any more */
     PFILE_OBJECT locker;
     struct e4_fcb* root_fcb;
     struct e4_fcb* volume_fcb;
@@ -238,6 +248,9 @@ typedef struct e4_vcb {
     USHORT label_len;                   /* bytes */
     LIST_ENTRY list;                    /* g_e4.vcbs */
 } e4_vcb;
+
+static inline void e4_vcb_set(e4_vcb* vcb, LONG f) { InterlockedOr(&vcb->flags, f); }
+static inline void e4_vcb_clear(e4_vcb* vcb, LONG f) { InterlockedAnd(&vcb->flags, ~f); }
 
 static inline uint32_t e4_block_bits(const e4_vcb* vcb) {
     uint32_t b = 9;
@@ -272,7 +285,7 @@ typedef struct e4_fcb {
     KEVENT async_done;                  /* signaled whenever async_io == 0 */
     bool delete_pending;                /* the name below goes with the last handle */
     bool deleted;                       /* the name is gone */
-    bool purge_mark, flush_mark;        /* lock/dismount/flush zero-alloc batch walk */
+    bool walk_mark;                     /* e4_fcb_each has been here (walk_lock) */
     uint32_t del_parent;
     UCHAR del_len;
     char del_name[256];
@@ -285,7 +298,8 @@ typedef struct e4_ccb {
     LIST_ENTRY list;                    /* vcb->ccbs */
     e4_vcb* vcb;
     e4_fcb* fcb;
-    UNICODE_STRING name;                /* path from the root, \-separated, leading \ */
+    UNICODE_STRING name;                /* path from the root, \-separated, leading \ (name_lock) */
+    bool dot_name;                      /* its last component starts with a dot: hidden */
     uint32_t parent;                    /* the directory of the name opened (0: unknown) */
     UCHAR name8_len;
     char name8[256];                    /* the name in it, as stored */
@@ -313,6 +327,9 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out);
 NTSTATUS e4_fcb_volume(e4_vcb* vcb, e4_fcb** out);
 void e4_fcb_ref(e4_fcb* fcb);
 void e4_fcb_put(e4_fcb* fcb);
+/* fn on every FCB that want accepts, each once, referenced and without locks */
+void e4_fcb_each(e4_vcb* vcb, bool (*want)(e4_fcb* fcb), void (*fn)(e4_fcb* fcb, void* ctx), void* ctx);
+void e4_ccb_set_name(e4_ccb* ccb, WCHAR* buf, USHORT len, USHORT max);
 
 /* read.c: runs fn(vcb, Irp) in a worker thread if the IRP is overlapped non-cached I/O of a
  * file with direct I/O in flight (the IRP is then pending); false if it isn't, or can't be */
@@ -405,10 +422,13 @@ void* e4_user_buffer(PIRP Irp);
 NTSTATUS e4_cc_init(void);
 
 /* mount.c */
-NTSTATUS e4_dismount(e4_vcb* vcb, bool force);
-bool e4_vcb_check_free(e4_vcb* vcb);
-void e4_vcb_ref_internal(e4_vcb* vcb);
-void e4_vcb_unref_internal(e4_vcb* vcb);
+NTSTATUS e4_dismount(e4_vcb* vcb);
+/* drops a reference in open_files: the volume may be gone then */
+void e4_vcb_release(e4_vcb* vcb);
+/* the mounted volume after prev (NULL: the first), referenced; prev is released */
+e4_vcb* e4_vcb_next(e4_vcb* prev);
+/* frees the dismounted volumes that nothing uses any more; whether some remain */
+bool e4_reap(void);
 void e4_unlock_on_cleanup(e4_vcb* vcb, PFILE_OBJECT fo);
 NTSTATUS e4_volume_fsctl(e4_vcb* vcb, PIRP Irp, ULONG code, bool* handled);
 void e4_shutdown_all(void);

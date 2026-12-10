@@ -4,8 +4,9 @@
  * IRP_MJ_SET_INFORMATION: times and attributes, sizes, deleting, renaming and hard links.
  *
  * Locks, in order: the file's main resource, the volume's namespace lock (exclusive for
- * renames and links, shared for creating and unlinking), then inode locks in ascending
- * inode number. */
+ * renames and links, shared for creating and unlinking), then inode locks: with the
+ * namespace shared a directory's before its child's, with it exclusive in ascending inode
+ * number. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -385,15 +386,19 @@ static void rename_handles(e4_vcb* vcb, e4_fcb* fcb, const UNICODE_STRING* old, 
         if (len > 0xFFF0)
             continue;
         buf = e4_alloc(PagedPool, len);
+        if (same)
+            c->dot_name = nlen >= 2 && nname[0] == '.' && !(nlen == 2 && nname[1] == '.');
         if (!buf)
             continue;   /* the old name stays: only shown, never used to find the file */
         RtlCopyMemory(buf, new_path->Buffer, new_path->Length);
         if (under)
             RtlCopyMemory((uint8_t*)buf + new_path->Length, (uint8_t*)c->name.Buffer + old->Length,
                           c->name.Length - old->Length);
+        ExAcquireResourceExclusiveLite(&vcb->name_lock, TRUE);
         e4_free(c->name.Buffer);
         c->name.Buffer = buf;
         c->name.Length = c->name.MaximumLength = (USHORT)len;
+        ExReleaseResourceLite(&vcb->name_lock);
     }
     ExReleaseResourceLite(&vcb->resource);
     if (fcb->delete_pending && fcb->del_parent == oparent && fcb->del_len == olen &&
@@ -462,9 +467,6 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
             return STATUS_INVALID_PARAMETER;
         nname = tfo->FileName;
         tdir_ino = tf->ino;
-        tdir_path = tc->name;
-        if (!tdir_path.Length)
-            RtlInitUnicodeString(&tdir_path, L"\\");
     } else {
         USHORT i;
         nname.Buffer = ri->FileName;
@@ -473,7 +475,6 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
             if (nname.Buffer[i] == L'\\')
                 return STATUS_INVALID_PARAMETER;
         tdir_ino = ccb->parent;
-        parent_path(&ccb->name, &tdir_path);
     }
     if (!nname.Length)
         return STATUS_OBJECT_NAME_INVALID;
@@ -491,11 +492,18 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
         Status = STATUS_OBJECT_NAME_INVALID;
         goto out;
     }
-    Status = join_path(&tdir_path, nname.Buffer, nname.Length, &new_path);
-    if (!NT_SUCCESS(Status))
-        goto out;
 
     ExAcquireResourceExclusiveLite(&vcb->ns, TRUE);
+    /* the handles' names change under this lock only */
+    if (tfo) {
+        tdir_path = ((e4_ccb*)tfo->FsContext2)->name;
+        if (!tdir_path.Length)
+            RtlInitUnicodeString(&tdir_path, L"\\");
+    } else
+        parent_path(&ccb->name, &tdir_path);
+    Status = join_path(&tdir_path, nname.Buffer, nname.Length, &new_path);
+    if (!NT_SUCCESS(Status))
+        goto unlock_ns;
     err = e4_iget(vcb->fs, ccb->parent, &odir);
     if (!err)
         err = e4_iget(vcb->fs, tdir_ino, &ndir);
@@ -580,25 +588,34 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
         struct e4_inode* want[4] = { odir, ndir, fcb->inode, victim };
         nlocked = lock_inodes(want, 4, locks);
     }
-    err = 0;
-    /* a victim with another spelling goes first (not atomic, but it's only the spelling) */
-    if (victim && (!exact || link)) {
-        err = e4_unlink(ndir, v8, (unsigned)v8len, victim);
-        if (!err)
+    if (link) {
+        err = victim ? e4_unlink(ndir, v8, (unsigned)v8len, victim) : 0;
+        if (!err && victim)
             e4_ci_cache_del_utf8(vcb, e4_ino(ndir), v8, (unsigned)v8len);
-    }
-    if (!err) {
-        if (link) {
+        if (!err)
             err = e4_link(ndir, n8, (unsigned)n8len, fcb->inode);
-            if (!err)
+        if (!err)
+            e4_ci_cache_add(vcb, e4_ino(ndir), nname.Buffer, nname.Length / sizeof(WCHAR));
+    } else {
+        /* a victim with another spelling is replaced under its own, and the file takes the
+         * new spelling then: a crash in between leaves the file, not just the victim gone */
+        bool respell = victim && !exact;
+
+        err = e4_rename(odir, ccb->name8, ccb->name8_len, fcb->inode, ndir, respell ? v8 : n8,
+                        (unsigned)(respell ? v8len : n8len), victim, 0);
+        if (!err) {
+            e4_ci_cache_del_utf8(vcb, e4_ino(odir), ccb->name8, ccb->name8_len);
+            if (!victim)
                 e4_ci_cache_add(vcb, e4_ino(ndir), nname.Buffer, nname.Length / sizeof(WCHAR));
-        } else {
-            err = e4_rename(odir, ccb->name8, ccb->name8_len, fcb->inode, ndir, n8, (unsigned)n8len,
-                            (victim && exact) ? victim : NULL, 0);
-            if (!err) {
-                e4_ci_cache_del_utf8(vcb, e4_ino(odir), ccb->name8, ccb->name8_len);
-                if (!(victim && exact))
-                    e4_ci_cache_add(vcb, e4_ino(ndir), nname.Buffer, nname.Length / sizeof(WCHAR));
+        }
+        if (!err && respell) {
+            if (!e4_rename(ndir, v8, (unsigned)v8len, fcb->inode, ndir, n8, (unsigned)n8len, NULL, 0)) {
+                e4_ci_cache_del_utf8(vcb, e4_ino(ndir), v8, (unsigned)v8len);
+                e4_ci_cache_add(vcb, e4_ino(ndir), nname.Buffer, nname.Length / sizeof(WCHAR));
+            } else {
+                /* (no room for the new one) the old spelling stays */
+                RtlCopyMemory(n8, v8, v8len);
+                n8len = v8len;
             }
         }
     }

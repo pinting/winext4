@@ -366,6 +366,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_e4.regpath.MaximumLength = RegistryPath->Length + sizeof(WCHAR);
 
     InitializeListHead(&g_e4.vcbs);
+    InitializeListHead(&g_e4.dying);
+    KeInitializeEvent(&g_e4.reap, SynchronizationEvent, FALSE);
     InitializeListHead(&g_e4.voldevs);
     g_e4.automount = reg_dword(L"AutoMount", 1) != 0;
     g_e4.default_uid = reg_dword(L"DefaultUid", 0);

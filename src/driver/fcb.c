@@ -87,7 +87,9 @@ static e4_fcb* fcb_alloc(e4_vcb* vcb) {
     fcb->header.NodeByteSize = sizeof(e4_fcb);
     fcb->header.Resource = &fcb->main;
     fcb->header.PagingIoResource = &fcb->paging;
-    fcb->header.IsFastIoPossible = FastIoIsPossible;
+    /* fast I/O asks fast_io_check_if_possible, which looks at what only holds under the
+     * file's lock (its size, its blocks, byte range locks) */
+    fcb->header.IsFastIoPossible = FastIoIsQuestionable;
     FsRtlSetupAdvancedHeader(&fcb->header, &fcb->header_mutex);
     FsRtlInitializeFileLock(&fcb->lock, NULL, NULL);
     FsRtlInitializeOplock(&fcb->oplock);
@@ -274,6 +276,36 @@ void e4_fcb_put(e4_fcb* fcb) {
         fcb_free(fcb);
 }
 
+void e4_fcb_each(e4_vcb* vcb, bool (*want)(e4_fcb* fcb), void (*fn)(e4_fcb* fcb, void* ctx), void* ctx) {
+    e4_fcb* batch[32];      /* no allocation: walks don't fail when memory is short */
+    LIST_ENTRY* le;
+    ULONG n, i;
+
+    ExAcquireResourceExclusiveLite(&vcb->walk_lock, TRUE);
+    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
+    for (le = vcb->fcbs.Flink; le != &vcb->fcbs; le = le->Flink)
+        CONTAINING_RECORD(le, e4_fcb, list)->walk_mark = false;
+    do {
+        n = 0;
+        for (le = vcb->fcbs.Flink; le != &vcb->fcbs && n < 32; le = le->Flink) {
+            e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, list);
+            if (!fcb->walk_mark && !fcb->is_volume && want(fcb)) {
+                fcb->walk_mark = true;
+                fcb->refs++;
+                batch[n++] = fcb;
+            }
+        }
+        ExReleaseResourceLite(&vcb->resource);
+        for (i = 0; i < n; i++) {
+            fn(batch[i], ctx);
+            e4_fcb_put(batch[i]);
+        }
+        ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
+    } while (n);
+    ExReleaseResourceLite(&vcb->resource);
+    ExReleaseResourceLite(&vcb->walk_lock);
+}
+
 static int any_entry(void* ctx, const char* name, unsigned len, uint32_t ino, unsigned type, uint64_t next) {
     UNREFERENCED_PARAMETER(ino);
     UNREFERENCED_PARAMETER(type);
@@ -304,6 +336,18 @@ e4_ccb* e4_ccb_new(void) {
         InitializeListHead(&ccb->list);
     }
     return ccb;
+}
+
+/* a new handle's name; buf is the CCB's from now on */
+void e4_ccb_set_name(e4_ccb* ccb, WCHAR* buf, USHORT len, USHORT max) {
+    USHORT n = len / sizeof(WCHAR), i = n;
+
+    ccb->name.Buffer = buf;
+    ccb->name.Length = len;
+    ccb->name.MaximumLength = max;
+    while (i > 0 && buf[i - 1] != L'\\')
+        i--;
+    ccb->dot_name = n - i >= 2 && buf[i] == L'.' && !(n - i == 2 && buf[i + 1] == L'.');
 }
 
 void e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb) {
