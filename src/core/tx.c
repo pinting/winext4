@@ -41,6 +41,8 @@ struct e4_jwriter {
     uint32_t tag_bytes;
     uint32_t seq;               /* the next transaction's id */
     uint8_t *sb;                /* the journal superblock's block */
+    uint8_t *desc, *data;       /* blocks write_log works in (commit_lock): a transaction being
+                                 * written can't wait for memory */
     bool live;                  /* the log holds the last transaction (home writes not flushed) */
     uint32_t tstart, tend;      /* where it is in the log: [tstart, tend) */
     struct e4_txn *held;        /* that transaction: its frees wait until it can't be replayed */
@@ -331,6 +333,8 @@ void e4_jw_free(struct e4_fs *fs) {
     e4_iput(jw->jinode);
     e4_os_free(jw->map);
     e4_os_free(jw->sb);
+    e4_os_free(jw->desc);
+    e4_os_free(jw->data);
     e4_os_free(jw);
     fs->jw = NULL;
 }
@@ -362,7 +366,9 @@ int e4_jw_init(struct e4_fs *fs, char *why, size_t why_len) {
     }
     jw->sb = e4_os_alloc(fs->block_size);
     jw->map = e4_os_alloc(jblocks * sizeof(*jw->map));
-    if (!jw->sb || !jw->map) {
+    jw->desc = e4_os_alloc(fs->block_size);
+    jw->data = e4_os_alloc(fs->block_size);
+    if (!jw->sb || !jw->map || !jw->desc || !jw->data) {
         err = E4_ERR_NOMEM;
         goto fail;
     }
@@ -479,18 +485,12 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
     uint32_t bs = fs->block_size, per = tags_per_desc(fs);
     uint32_t ndesc = (n + per - 1) / per;
     uint32_t max_run = e4_max(1u, (256u << 10) >> fs->block_bits);
-    uint8_t *desc = NULL, *data = NULL, *run = NULL;
+    uint8_t *desc = jw->desc, *data = jw->data, *run = NULL;
     int err = 0;
 
     uint32_t need = n + ndesc + 1;
     if (need > jw->last - jw->first)
         return e4_write_failed(fs, E4_ERR_NOSPC, "a transaction larger than the journal");
-    desc = e4_os_alloc(bs);
-    data = e4_os_alloc(bs);
-    if (!desc || !data) {
-        err = E4_ERR_NOMEM;
-        goto out;
-    }
     /* best-effort contiguous staging buffer; falls back to per-block writes under low memory */
     run = e4_os_alloc((size_t)max_run * bs);
     /* after the last transaction (still the one replayed until the superblock moves past
@@ -622,8 +622,6 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
     }
 out:
     e4_os_free(run);
-    e4_os_free(desc);
-    e4_os_free(data);
     return err;
 }
 
@@ -724,6 +722,8 @@ int e4_commit(struct e4_fs *fs) {
         struct e4_tx ph = {fs, 64, fs->running->tid};
         err = e4_quota_prepare_pending(&ph);
         e4_os_unlock(fs->tx_lock);
+        if (err == E4_ERR_NOMEM)
+            return err; /* still pending: the next commit tries again */
         if (err)
             return e4_write_failed(fs, err, "quota file update");
     }

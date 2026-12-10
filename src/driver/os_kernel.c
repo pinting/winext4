@@ -12,8 +12,42 @@
 /* Windows 8.1 and later; not in MinGW's headers */
 NTKERNELAPI VOID NTAPI KeQuerySystemTimePrecise(PLARGE_INTEGER CurrentTime);
 
-void* e4_os_alloc(size_t size) { return e4_alloc(PagedPool, size ? size : 1); }
-void* e4_os_zalloc(size_t size) { return e4_zalloc(PagedPool, size ? size : 1); }
+/* Memory the system is short of for a moment doesn't fail a file operation half way, or (in
+ * the journal) make the volume read-only: small allocations, device reads and above all
+ * writes are tried again for a while. (Large allocations have their own fallbacks.) */
+#define NOMEM_WAIT_MS       10
+#define NOMEM_TRIES         10      /* allocations and reads */
+#define NOMEM_TRIES_WRITE   200     /* writes and flushes: 2 s */
+#define NOMEM_ALLOC_MAX     (64 * 1024)
+
+static bool no_memory(NTSTATUS st) {
+    return st == STATUS_INSUFFICIENT_RESOURCES || st == STATUS_WORKING_SET_QUOTA || st == STATUS_NO_MEMORY ||
+           st == STATUS_COMMITMENT_LIMIT;
+}
+
+/* true (after a pause) if a request that failed with st is to be tried again */
+static bool nomem_retry(NTSTATUS st, bool write, ULONG* tries) {
+    if (!no_memory(st) || KeGetCurrentIrql() > APC_LEVEL ||
+        (*tries)++ >= (ULONG)(write ? NOMEM_TRIES_WRITE : NOMEM_TRIES))
+        return false;
+    e4_os_sleep_ms(NOMEM_WAIT_MS);
+    return true;
+}
+
+static void* pool_alloc(size_t size, bool zero) {
+    ULONG tries = 0;
+    void* p;
+
+    if (size == 0)
+        size = 1;
+    do
+        p = zero ? e4_zalloc(PagedPool, size) : e4_alloc(PagedPool, size);
+    while (!p && size <= NOMEM_ALLOC_MAX && nomem_retry(STATUS_NO_MEMORY, false, &tries));
+    return p;
+}
+
+void* e4_os_alloc(size_t size) { return pool_alloc(size, false); }
+void* e4_os_zalloc(size_t size) { return pool_alloc(size, true); }
 void e4_os_free(void* p) { e4_free(p); }
 
 struct e4_lock {
@@ -163,6 +197,8 @@ static NTSTATUS io_chunk(e4_kdev* d, UCHAR major, uint64_t off, void* buf, ULONG
  * MmProbeAndLockPages / MmUnlockPages / MmGetSystemAddressForMdlSafe). */
 NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, ULONG mdl_off, ULONG len, unsigned flags) {
     PUCHAR base = (PUCHAR)MmGetMdlVirtualAddress(orig_mdl);
+    bool write = major != IRP_MJ_READ;
+    ULONG tries = 0;
 
     while (len) {
         ULONG n = min(len, (ULONG)IO_CHUNK);
@@ -172,11 +208,16 @@ NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, UL
         NTSTATUS st;
         PIO_STACK_LOCATION sp;
 
-        if (!irp)
+        if (!irp) {
+            if (nomem_retry(STATUS_NO_MEMORY, write, &tries))
+                continue;
             return STATUS_INSUFFICIENT_RESOURCES;
+        }
         pmdl = IoAllocateMdl(base + mdl_off, n, FALSE, FALSE, NULL);
         if (!pmdl) {
             IoFreeIrp(irp);
+            if (nomem_retry(STATUS_NO_MEMORY, write, &tries))
+                continue;
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         IoBuildPartialMdl(orig_mdl, pmdl, base + mdl_off, n);
@@ -210,6 +251,8 @@ NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, UL
         IoFreeMdl(pmdl);
         IoFreeIrp(irp);
         if (!NT_SUCCESS(st)) {
+            if (nomem_retry(st, write, &tries))
+                continue;
             InterlockedIncrement(&d->io_errors);
             InterlockedIncrement64(&g_e4.io_errors);
             ERR("%s of %lu bytes at %llu failed: 0x%08lx", major == IRP_MJ_READ ? "read" : "write", n,
@@ -286,9 +329,9 @@ static NTSTATUS __stdcall async_io_done(PDEVICE_OBJECT dev, PIRP sub_irp, PVOID 
  * Returns STATUS_PENDING on dispatch (orig_irp will be completed asynchronously);
  * on allocation failure returns STATUS_INSUFFICIENT_RESOURCES without touching orig_irp
  * (caller must call e4_fcb_async_end(fcb)). */
-NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJECT fo, UCHAR major,
-                              const e4_io_run* runs, ULONG nruns, uint64_t file_off, ULONG total_len,
-                              ULONG_PTR success_info, unsigned flags, bool mark_modified, bool update_pos) {
+static NTSTATUS mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJECT fo, UCHAR major,
+                             const e4_io_run* runs, ULONG nruns, uint64_t file_off, ULONG total_len,
+                             ULONG_PTR success_info, unsigned flags, bool mark_modified, bool update_pos) {
     PMDL orig_mdl = orig_irp->MdlAddress;
     PUCHAR base = (PUCHAR)MmGetMdlVirtualAddress(orig_mdl);
     PDEVICE_OBJECT target = d->target;
@@ -369,8 +412,22 @@ fail:
     return STATUS_INSUFFICIENT_RESOURCES;
 }
 
+NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJECT fo, UCHAR major,
+                              const e4_io_run* runs, ULONG nruns, uint64_t file_off, ULONG total_len,
+                              ULONG_PTR success_info, unsigned flags, bool mark_modified, bool update_pos) {
+    ULONG tries = 0;
+    NTSTATUS st;
+
+    do
+        st = mdl_io_async(d, fcb, orig_irp, fo, major, runs, nruns, file_off, total_len, success_info, flags,
+                          mark_modified, update_pos);
+    while (nomem_retry(st, major != IRP_MJ_READ, &tries));
+    return st;
+}
+
 static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsigned flags) {
     uint8_t* p = buf;
+    ULONG tries = 0;
     LONG64 t0 = e4_perf_now();
     int k = major == IRP_MJ_READ ? 0 : 1;
 
@@ -378,15 +435,14 @@ static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsi
     while (len) {
         ULONG n = (ULONG)min(len, (size_t)IO_CHUNK);
         NTSTATUS st = io_chunk(d, major, off, p, n, flags);
+        if (nomem_retry(st, major != IRP_MJ_READ, &tries))
+            continue;
         if (!NT_SUCCESS(st)) {
             InterlockedIncrement(&d->io_errors);
             InterlockedIncrement64(&g_e4.io_errors);
             ERR("%s of %lu bytes at %llu failed: 0x%08lx", major == IRP_MJ_READ ? "read" : "write", n,
                 (unsigned long long)off, st);
-            if (st == STATUS_INSUFFICIENT_RESOURCES || st == STATUS_WORKING_SET_QUOTA ||
-                st == STATUS_NO_MEMORY || st == STATUS_COMMITMENT_LIMIT)
-                return E4_ERR_NOMEM;
-            return E4_ERR_IO;
+            return no_memory(st) ? E4_ERR_NOMEM : E4_ERR_IO;
         }
         p += n;
         off += n;
@@ -411,10 +467,15 @@ int e4_os_flush(void* dev) {
     NTSTATUS st;
     PIO_STACK_LOCATION sp;
     LONG64 t0 = e4_perf_now();
+    ULONG tries = 0;
 
+again:
     irp = IoAllocateIrp(d->target->StackSize, FALSE);
-    if (!irp)
+    if (!irp) {
+        if (nomem_retry(STATUS_NO_MEMORY, true, &tries))
+            goto again;
         return E4_ERR_NOMEM;
+    }
     irp->RequestorMode = KernelMode;
     irp->Tail.Overlay.Thread = PsGetCurrentThread();
     irp->Tail.Overlay.OriginalFileObject = d->fo;
@@ -428,6 +489,8 @@ int e4_os_flush(void* dev) {
         KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
     st = irp->IoStatus.Status;
     IoFreeIrp(irp);
+    if (nomem_retry(st, true, &tries))
+        goto again;
     e4_perf_add(&g_e4.dev_count[2], &g_e4.dev_ticks[2], t0);
     /* devices without a cache may not implement flushing */
     if (!NT_SUCCESS(st) && st != STATUS_INVALID_DEVICE_REQUEST && st != STATUS_NOT_SUPPORTED) {
