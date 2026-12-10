@@ -25,7 +25,7 @@ uint32_t e4_inode_gid(struct e4_inode *in) {
 
 uint32_t e4_inode_projid(struct e4_inode *in) {
     if (in->fs->inode_size > E4_GOOD_OLD_INODE_SIZE && E4_FITS_IN_INODE(in->extra_isize, i_projid) &&
-        (in->fs->ro_compat & E4_RO_COMPAT_PROJECT))
+        (e4_ro_compat(in->fs, E4_RO_COMPAT_PROJECT)))
         return e4_raw(in)->i_projid;
     return 0;
 }
@@ -37,11 +37,11 @@ void e4_inode_set_links(struct e4_inode *in, uint32_t links) {
     if (e4_is_dir(in) && links >= 65000) {
         /* dir_nlink: "many" */
         links = 1;
-        if (!(fs->ro_compat & E4_RO_COMPAT_DIR_NLINK)) {
+        if (!e4_ro_compat(fs, E4_RO_COMPAT_DIR_NLINK)) {
             e4_os_lock_excl(fs->sb_lock);
             fs->sb.s_feature_ro_compat |= E4_RO_COMPAT_DIR_NLINK;
-            fs->ro_compat |= E4_RO_COMPAT_DIR_NLINK;
-            fs->sb_dirty = 1;
+            __atomic_or_fetch(&fs->ro_compat, E4_RO_COMPAT_DIR_NLINK, __ATOMIC_RELAXED);
+            __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
             e4_os_unlock(fs->sb_lock);
         }
     }
@@ -51,11 +51,11 @@ void e4_inode_set_links(struct e4_inode *in, uint32_t links) {
 void e4_inode_set_size(struct e4_inode *in, uint64_t size) {
     struct e4_fs *fs = in->fs;
     in->size = size;
-    if (size > 0x7FFFFFFFull && e4_is_reg(in) && !(fs->ro_compat & E4_RO_COMPAT_LARGE_FILE)) {
+    if (size > 0x7FFFFFFFull && e4_is_reg(in) && !e4_ro_compat(fs, E4_RO_COMPAT_LARGE_FILE)) {
         e4_os_lock_excl(fs->sb_lock);
         fs->sb.s_feature_ro_compat |= E4_RO_COMPAT_LARGE_FILE;
-        fs->ro_compat |= E4_RO_COMPAT_LARGE_FILE;
-        fs->sb_dirty = 1;
+        __atomic_or_fetch(&fs->ro_compat, E4_RO_COMPAT_LARGE_FILE, __ATOMIC_RELAXED);
+        __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
         e4_os_unlock(fs->sb_lock);
     }
 }

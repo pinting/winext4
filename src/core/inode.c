@@ -17,7 +17,7 @@ int e4_inode_loc(struct e4_fs *fs, uint32_t ino, uint64_t *blk, uint32_t *off) {
     uint32_t index = (ino - 1) % fs->inodes_per_group;
     struct e4_group_desc *gd = e4_gd(fs, group);
     if (fs->csum || fs->gdt_csum) {
-        if (gd->bg_flags & E4_BG_INODE_UNINIT)
+        if (__atomic_load_n((uint16_t *)(void *)&gd->bg_flags, __ATOMIC_ACQUIRE) & E4_BG_INODE_UNINIT)
             return e4_corrupt(fs, "inode in an uninitialized group", ino);
         if (index >= fs->inodes_per_group - e4_gd_itable_unused(fs, gd) && ino >= fs->first_ino)
             return e4_corrupt(fs, "inode in the unused part of the inode table", ino);
@@ -345,12 +345,16 @@ bool e4_fast_symlink(struct e4_inode *in) {
         if (eh->eh_magic == E4_EXT_MAGIC)
             return false;
     }
+    /* i_blocks counts the values in EA inodes too: only the size tells (as in Linux, which
+     * keeps every target that fits in the inode) */
+    if (in->fs->incompat & E4_INCOMPAT_EA_INODE)
+        return in->size < sizeof(r->i_block);
     uint64_t blocks = r->i_blocks_lo;
-    if (in->fs->ro_compat & E4_RO_COMPAT_HUGE_FILE)
+    if (e4_ro_compat(in->fs, E4_RO_COMPAT_HUGE_FILE))
         blocks |= (uint64_t)r->i_blocks_high << 32;
-    uint64_t ea = in->file_acl ? (uint64_t)in->fs->block_size >> 9 : 0;
+    uint64_t ea = in->file_acl ? ((uint64_t)in->fs->block_size << in->fs->cluster_bits) >> 9 : 0;
     if (in->flags & E4_HUGE_FILE_FL)
-        ea = in->file_acl ? 1 : 0;
+        ea = in->file_acl ? 1u << in->fs->cluster_bits : 0;
     return blocks - ea == 0 && in->size < sizeof(r->i_block);
 }
 

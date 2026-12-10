@@ -340,6 +340,7 @@ static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
     e4_io_run runs[E4_MAX_ASYNC_RUNS];
     ULONG nruns = 0, i;
     bool unwritten = false;
+    struct e4_attr attr;
     NTSTATUS st = STATUS_NOT_SUPPORTED;
     int err;
 
@@ -348,7 +349,9 @@ static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         len > (uint64_t)fcb->header.FileSize.QuadPart - off)
         goto out;
     e4_ilock_excl(fcb->inode);
-    err = e4_fallocate(fcb->inode, off, len, E4_FALLOC_KEEP_SIZE);
+    /* the size on disk may lag behind ours: no data beyond it */
+    e4_getattr(fcb->inode, &attr);
+    err = off + len > attr.size ? E4_ERR_RANGE : e4_fallocate(fcb->inode, off, len, E4_FALLOC_KEEP_SIZE);
     e4_iunlock(fcb->inode);
     if (err)
         goto out;

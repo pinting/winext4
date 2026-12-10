@@ -63,7 +63,7 @@ static int xblock(struct e4_inode *in, struct e4_buf **bp, struct xregion *r) {
     if (err)
         return err;
     const struct e4_xattr_header *h = (const void *)b->data;
-    if (!(b->flags & E4_BUF_VERIFIED)) {
+    if (!(e4_buf_flags(b) & E4_BUF_VERIFIED)) {
         /* (another inode's release_block may be changing the count and the checksum) */
         e4_os_mutex_lock(fs->xattr_lock);
         if (h->h_magic != E4_XATTR_MAGIC || h->h_blocks != 1)
@@ -288,7 +288,7 @@ struct xa {
     uint32_t inum;
     uint32_t hash;      /* e_hash as read (EA inode entries keep theirs) */
     bool from_block;
-    bool fresh;         /* inum was made for this write: goes again if the write fails */
+    bool fresh;         /* this write took a reference to inum: given back if it fails */
 };
 
 struct xlist {
@@ -715,7 +715,7 @@ static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uin
             e4_os_lock_excl(fs->sb_lock);
             fs->sb.s_feature_compat |= E4_COMPAT_EXT_ATTR;
             fs->compat |= E4_COMPAT_EXT_ATTR;
-            fs->sb_dirty = 1;
+            __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
             e4_os_unlock(fs->sb_lock);
         }
         err = e4_inode_write(h, in);
@@ -830,10 +830,16 @@ int e4_xattr_set_int(struct e4_tx *h, struct e4_inode *in, int index, const char
     }
     /* entries copied out of a shared block take their own EA inode references */
     for (unsigned i = 0; shared && i < l.n && !err; i++)
-        if (l.a[i].inum && l.a[i].from_block)
+        if (l.a[i].inum && l.a[i].from_block) {
             err = ea_inode_get(h, in, l.a[i].inum);
+            l.a[i].fresh = !err; /* given back if the block can't be written */
+        }
+    bool got_all = !err;
     if (!err)
         err = write_list(h, in, &l, old_block, shared);
+    for (unsigned i = 0; !got_all && i < l.n; i++)
+        if (l.a[i].fresh)
+            ea_inode_put_locked(h, in, l.a[i].inum);
     /* the old value's EA inode, if this inode's copy pointed at one (a shared block kept
      * its own reference) */
     if (!err && drop_inum && drop_ours)

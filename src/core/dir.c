@@ -58,7 +58,7 @@ int e4_dir_bread(struct e4_inode *dir, uint32_t lblk, struct e4_buf **out) {
     err = e4_bread(fs, m.pblk, &b);
     if (err)
         return err;
-    if (fs->csum && !(b->flags & E4_BUF_VERIFIED)) {
+    if (fs->csum && !(e4_buf_flags(b) & E4_BUF_VERIFIED)) {
         if (is_dx_block(dir, lblk, b->data)) {
             /* checked by the htree code, which knows the count offset */
         } else if (e4_dirblock_has_tail(fs, b->data)) {

@@ -103,7 +103,7 @@ int e4_ext_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map 
         eh = (const void *)b->data;
         depth--;
         err = e4_ext_check_header(in, eh, fs->block_size, depth);
-        if (!err && !(b->flags & E4_BUF_VERIFIED)) {
+        if (!err && !(e4_buf_flags(b) & E4_BUF_VERIFIED)) {
             if (!e4_csum_extent_ok(fs, in->csum_seed, b->data))
                 err = e4_corrupt(fs, "extent block checksum", child);
             else
@@ -226,7 +226,7 @@ static int xpath_find(struct e4_inode *in, uint32_t lblk, struct xpath *p) {
         p->n[level + 1].b = b;
         p->n[level + 1].eh = (void *)b->data;
         err = e4_ext_check_header(in, (void *)b->data, fs->block_size, p->depth - level - 1);
-        if (!err && !(b->flags & E4_BUF_VERIFIED)) {
+        if (!err && !(e4_buf_flags(b) & E4_BUF_VERIFIED)) {
             if (!e4_csum_extent_ok(fs, in->csum_seed, b->data))
                 err = e4_corrupt(fs, "extent block checksum", child);
             else

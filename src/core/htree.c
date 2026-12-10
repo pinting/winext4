@@ -68,7 +68,7 @@ static int read_node(struct e4_inode *dir, uint32_t lblk, unsigned count_off, un
             return E4_ERR_UNSUPP;
         }
     }
-    if (fs->csum && !(f->b->flags & E4_BUF_VERIFIED)) {
+    if (fs->csum && !(e4_buf_flags(f->b) & E4_BUF_VERIFIED)) {
         if (!e4_csum_dx_ok(fs, dir->csum_seed, f->b->data, count_off)) {
             e4_brelse(f->b);
             f->b = NULL;

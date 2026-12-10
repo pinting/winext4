@@ -68,7 +68,7 @@ void e4_bc_free(struct e4_fs *fs) {
             struct e4_buf *b = bc->hash[i];
             while (b) {
                 struct e4_buf *n = b->hnext;
-                if (b->refs && !(b->flags & E4_BUF_PINNED))
+                if (b->refs && !(e4_buf_flags(b) & E4_BUF_PINNED))
                     E4_WARN("bcache: block %llu still referenced (%ld) at unmount", (unsigned long long)b->blk, b->refs);
                 buf_free(b);
                 b = n;
@@ -93,7 +93,7 @@ static void evict_locked(struct e4_bcache *bc, bool all) {
     while ((all || bc->count > bc->max) && bc->lru.lru_next != &bc->lru) {
         struct e4_buf *b = bc->lru.lru_next;
         lru_del(b);
-        if (b->refs || (b->flags & (E4_BUF_DIRTY | E4_BUF_PINNED)))
+        if (b->refs || (e4_buf_flags(b) & (E4_BUF_DIRTY | E4_BUF_PINNED)))
             continue; /* referenced again or not evictable: it'll be re-added on release */
         unhash(bc, b);
         buf_free(b);
@@ -159,7 +159,7 @@ int e4_bread(struct e4_fs *fs, uint64_t blk, struct e4_buf **out) {
     if (!(__atomic_load_n(&b->flags, __ATOMIC_ACQUIRE) & E4_BUF_UPTODATE)) {
         e4_lock *l = fs->bc.shard[blk % E4_BC_SHARDS];
         e4_os_lock_excl(l);
-        if (!(b->flags & E4_BUF_UPTODATE)) {
+        if (!(e4_buf_flags(b) & E4_BUF_UPTODATE)) {
             err = e4_dev_read(fs, blk, 1, b->data);
             if (!err)
                 __atomic_or_fetch(&b->flags, E4_BUF_UPTODATE, __ATOMIC_RELEASE);
@@ -191,14 +191,14 @@ void e4_brelse(struct e4_buf *b) {
     bc = &b->fs->bc;
     e4_os_mutex_lock(bc->lock);
     if (--b->refs == 0) {
-        if (!(b->flags & E4_BUF_UPTODATE)) {
+        if (!(e4_buf_flags(b) & E4_BUF_UPTODATE)) {
             /* a failed read: forget it */
             unhash(bc, b);
             e4_os_mutex_unlock(bc->lock);
             buf_free(b);
             return;
         }
-        if (!(b->flags & (E4_BUF_PINNED | E4_BUF_DIRTY)))
+        if (!(e4_buf_flags(b) & (E4_BUF_PINNED | E4_BUF_DIRTY)))
             lru_add_tail(bc, b);
     }
     e4_os_mutex_unlock(bc->lock);
@@ -229,7 +229,7 @@ void e4_bforget(struct e4_fs *fs, uint64_t blk, uint64_t count) {
             struct e4_buf **pp = &bc->hash[i];
             while (*pp) {
                 struct e4_buf *b = *pp;
-                if (b->blk >= blk && b->blk - blk < count && !b->refs && !(b->flags & (E4_BUF_DIRTY | E4_BUF_PINNED))) {
+                if (b->blk >= blk && b->blk - blk < count && !b->refs && !(e4_buf_flags(b) & (E4_BUF_DIRTY | E4_BUF_PINNED))) {
                     *pp = b->hnext;
                     bc->count--;
                     lru_del(b);
@@ -245,7 +245,7 @@ void e4_bforget(struct e4_fs *fs, uint64_t blk, uint64_t count) {
             while (*pp && (*pp)->blk != k)
                 pp = &(*pp)->hnext;
             struct e4_buf *b = *pp;
-            if (b && !b->refs && !(b->flags & (E4_BUF_DIRTY | E4_BUF_PINNED))) {
+            if (b && !b->refs && !(e4_buf_flags(b) & (E4_BUF_DIRTY | E4_BUF_PINNED))) {
                 *pp = b->hnext;
                 bc->count--;
                 lru_del(b);
@@ -266,7 +266,7 @@ struct e4_buf *e4_bc_overlay(struct e4_fs *fs, uint64_t blk) {
     for (b = bc->hash[bhash(bc, blk)]; b; b = b->hnext)
         if (b->blk == blk)
             break;
-    if (b && (b->flags & E4_BUF_OVERLAY))
+    if (b && (e4_buf_flags(b) & E4_BUF_OVERLAY))
         b->refs++;
     else
         b = NULL;

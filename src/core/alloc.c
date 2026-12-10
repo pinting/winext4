@@ -33,10 +33,16 @@ static void gd_set_used_dirs(struct e4_fs *fs, struct e4_group_desc *gd, uint32_
     if (gd64(fs))
         gd->bg_used_dirs_count_hi = (uint16_t)(v >> 16);
 }
+/* e4_inode_loc reads this one and the flags without the lock: it only falls, and the high half
+ * goes first, so that what is read between the two is never too large */
 static void gd_set_itable_unused(struct e4_fs *fs, struct e4_group_desc *gd, uint32_t v) {
-    gd->bg_itable_unused_lo = (uint16_t)v;
     if (gd64(fs))
-        gd->bg_itable_unused_hi = (uint16_t)(v >> 16);
+        __atomic_store_n((uint16_t *)(void *)&gd->bg_itable_unused_hi, (uint16_t)(v >> 16), __ATOMIC_RELEASE);
+    __atomic_store_n((uint16_t *)(void *)&gd->bg_itable_unused_lo, (uint16_t)v, __ATOMIC_RELEASE);
+}
+
+static void gd_clear_flag(struct e4_group_desc *gd, uint16_t f) {
+    __atomic_store_n((uint16_t *)(void *)&gd->bg_flags, (uint16_t)(gd->bg_flags & ~f), __ATOMIC_RELEASE);
 }
 
 static bool lazy_groups(struct e4_fs *fs) { return fs->csum || fs->gdt_csum; }
@@ -135,7 +141,7 @@ static int block_bitmap(struct e4_tx *h, uint32_t group, struct e4_buf **out) {
         if (err)
             return err;
         init_block_bitmap(fs, group, (*out)->data);
-        gd->bg_flags &= ~E4_BG_BLOCK_UNINIT;
+        gd_clear_flag(gd, E4_BG_BLOCK_UNINIT);
         set_block_bitmap_csum(fs, gd, (*out)->data);
         err = e4_tx_dirty(h, *out);
         if (!err)
@@ -149,7 +155,7 @@ static int block_bitmap(struct e4_tx *h, uint32_t group, struct e4_buf **out) {
     err = e4_bread(fs, blk, out);
     if (err)
         return err;
-    if (fs->csum && !((*out)->flags & E4_BUF_VERIFIED)) {
+    if (fs->csum && !(e4_buf_flags(*out) & E4_BUF_VERIFIED)) {
         uint32_t c = e4_csum_bitmap(fs, (*out)->data, fs->clusters_per_group / 8);
         uint32_t want = gd->bg_block_bitmap_csum_lo | (gd64(fs) ? (uint32_t)gd->bg_block_bitmap_csum_hi << 16 : 0);
         if (!gd64(fs))
@@ -178,7 +184,7 @@ static int inode_bitmap(struct e4_tx *h, uint32_t group, struct e4_buf **out) {
         e4_memset(bm, 0, fs->block_size);
         for (uint32_t i = fs->inodes_per_group; i < fs->block_size * 8; i++)
             bm_set(bm, i);
-        gd->bg_flags &= ~E4_BG_INODE_UNINIT;
+        gd_clear_flag(gd, E4_BG_INODE_UNINIT);
         set_inode_bitmap_csum(fs, gd, bm);
         err = e4_tx_dirty(h, *out);
         if (!err)
@@ -192,7 +198,7 @@ static int inode_bitmap(struct e4_tx *h, uint32_t group, struct e4_buf **out) {
     err = e4_bread(fs, blk, out);
     if (err)
         return err;
-    if (fs->csum && !((*out)->flags & E4_BUF_VERIFIED)) {
+    if (fs->csum && !(e4_buf_flags(*out) & E4_BUF_VERIFIED)) {
         uint32_t c = e4_csum_bitmap(fs, (*out)->data, fs->inodes_per_group / 8);
         uint32_t want = gd->bg_inode_bitmap_csum_lo | (gd64(fs) ? (uint32_t)gd->bg_inode_bitmap_csum_hi << 16 : 0);
         if (!gd64(fs))
@@ -266,7 +272,7 @@ void e4_unreserve_clusters(struct e4_fs *fs, uint64_t n) {
 uint64_t e4_inode_iblocks(struct e4_inode *in) {
     struct e4_inode_raw *r = e4_raw(in);
     uint64_t b = r->i_blocks_lo;
-    if (in->fs->ro_compat & E4_RO_COMPAT_HUGE_FILE) {
+    if (e4_ro_compat(in->fs, E4_RO_COMPAT_HUGE_FILE)) {
         b |= (uint64_t)r->i_blocks_high << 32;
         if (in->flags & E4_HUGE_FILE_FL)
             b <<= in->fs->block_bits - 9;
@@ -440,7 +446,7 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
         set_block_bitmap_csum(fs, gd, b->data);
         gd_set_free_blocks(fs, gd, e4_gd_free_blocks(fs, gd) - len);
         if (lazy_groups(fs))
-            gd->bg_flags &= ~E4_BG_BLOCK_UNINIT;
+            gd_clear_flag(gd, E4_BG_BLOCK_UNINIT);
         fs->free_clusters -= len;
         err = e4_tx_dirty(h, b);
         e4_brelse(b);

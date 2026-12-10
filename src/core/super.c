@@ -90,7 +90,13 @@ GD_FIELD64(e4_gd_inode_table, bg_inode_table_lo, bg_inode_table_hi)
 GD_FIELD32(e4_gd_free_blocks, bg_free_blocks_count_lo, bg_free_blocks_count_hi)
 GD_FIELD32(e4_gd_free_inodes, bg_free_inodes_count_lo, bg_free_inodes_count_hi)
 GD_FIELD32(e4_gd_used_dirs, bg_used_dirs_count_lo, bg_used_dirs_count_hi)
-GD_FIELD32(e4_gd_itable_unused, bg_itable_unused_lo, bg_itable_unused_hi)
+/* (without a lock: see gd_set_itable_unused) */
+uint32_t e4_gd_itable_unused(struct e4_fs *fs, const struct e4_group_desc *gd) {
+    uint32_t v = __atomic_load_n((uint16_t *)(void *)&gd->bg_itable_unused_lo, __ATOMIC_ACQUIRE);
+    if (fs->desc_size >= E4_DESC_SIZE_64)
+        v |= (uint32_t)__atomic_load_n((uint16_t *)(void *)&gd->bg_itable_unused_hi, __ATOMIC_ACQUIRE) << 16;
+    return v;
+}
 
 /* where descriptor block nr lives (Linux: descriptor_loc) */
 static uint64_t desc_loc(struct e4_fs *fs, uint32_t nr) {
@@ -176,7 +182,7 @@ int e4_corrupt(struct e4_fs *fs, const char *what, uint64_t where) {
         __atomic_store_n(&fs->err_pending, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELEASE);
         /* what is freed from now on may not be free: don't let the device forget it */
-        fs->discard = false;
+        __atomic_store_n(&fs->discard, false, __ATOMIC_RELAXED);
         /* tune2fs -e remount-ro (or panic): stop writing */
         if (fs->running && (fs->sb.s_errors == E4_ERRORS_RO || fs->sb.s_errors == E4_ERRORS_PANIC))
             e4_write_failed(fs, E4_ERR_CORRUPT, "reading damaged metadata (errors=remount-ro)");
@@ -699,7 +705,7 @@ static int write_clean(struct e4_fs *fs) {
         fs->incompat &= ~E4_INCOMPAT_RECOVER;
         if (!fs->sb.s_last_orphan && !fs->orphans && !orphan_file_used(fs)) {
             fs->sb.s_feature_ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
-            fs->ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
+            __atomic_and_fetch(&fs->ro_compat, ~(uint32_t)E4_RO_COMPAT_ORPHAN_PRESENT, __ATOMIC_RELAXED);
         }
         err = e4_super_write(fs);
         e4_os_unlock(fs->sb_lock);

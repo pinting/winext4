@@ -529,9 +529,18 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     if (err)
         return err;
     struct e4_tx h;
+    /* a directory is gone before the target's block is there: that one must not be missing */
+    if (was_dir) {
+        err = e4_reserve_clusters(fs, 4);
+        if (err)
+            return err;
+    }
     err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
-    if (err)
+    if (err) {
+        if (was_dir)
+            e4_unreserve_clusters(fs, 4);
         return err;
+    }
     if (was_dir) {
         uint32_t budget = 1u << 20;
         if (in->flags & E4_EXTENTS_FL)
@@ -553,8 +562,20 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     if (!err) {
         in->mode = (uint16_t)(E4_S_IFLNK | 0777);
         e4_raw(in)->i_mode = in->mode;
+        if (was_dir)
+            e4_unreserve_clusters(fs, 4);
         err = write_target(&h, in, target, tlen);
-    }
+        if (err && was_dir) {
+            /* (the last block went to someone else after all) an empty file: not what was
+             * asked for, but not a directory without blocks either */
+            in->mode = (uint16_t)(E4_S_IFREG | 0644);
+            e4_raw(in)->i_mode = in->mode;
+            e4_inode_set_size(in, 0);
+            e4_inode_write(&h, in);
+            e4_dir_set(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
+        }
+    } else if (was_dir)
+        e4_unreserve_clusters(fs, 4);
     if (!err) {
         e4_inode_touch(in, E4_T_CTIME);
         err = e4_inode_write(&h, in);

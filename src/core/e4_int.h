@@ -39,6 +39,9 @@ struct e4_buf {
     uint32_t commits;
 };
 
+/* (bits that other threads may be changing: E4_BUF_*) */
+static inline uint32_t e4_buf_flags(const struct e4_buf *b) { return __atomic_load_n(&b->flags, __ATOMIC_ACQUIRE); }
+
 #define E4_BC_SHARDS 32
 
 struct e4_bcache {
@@ -210,6 +213,10 @@ uint64_t e4_gd_inode_table(struct e4_fs *fs, const struct e4_group_desc *gd);
 uint32_t e4_gd_free_blocks(struct e4_fs *fs, const struct e4_group_desc *gd);
 uint32_t e4_gd_free_inodes(struct e4_fs *fs, const struct e4_group_desc *gd);
 uint32_t e4_gd_used_dirs(struct e4_fs *fs, const struct e4_group_desc *gd);
+/* (bits are set at run time too: the first large file, orphan, full directory) */
+static inline bool e4_ro_compat(struct e4_fs *fs, uint32_t f) {
+    return __atomic_load_n(&fs->ro_compat, __ATOMIC_RELAXED) & f;
+}
 uint32_t e4_gd_itable_unused(struct e4_fs *fs, const struct e4_group_desc *gd);
 uint64_t e4_sb_blocks(const struct e4_super *sb);
 uint64_t e4_sb_free_blocks(const struct e4_super *sb);

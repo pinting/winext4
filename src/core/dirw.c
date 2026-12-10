@@ -177,7 +177,7 @@ static int load_frame(struct e4_inode *dir, uint32_t lblk, unsigned off, unsigne
         f->b = NULL;
         return E4_ERR_UNSUPP;
     }
-    if (dir->fs->csum && !(f->b->flags & E4_BUF_VERIFIED)) {
+    if (dir->fs->csum && !(e4_buf_flags(f->b) & E4_BUF_VERIFIED)) {
         if (!e4_csum_dx_ok(dir->fs, dir->csum_seed, f->b->data, off)) {
             e4_brelse(f->b);
             f->b = NULL;

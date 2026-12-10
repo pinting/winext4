@@ -30,15 +30,19 @@ static int of_block(struct e4_fs *fs, uint32_t lblk, struct e4_buf **out) {
     err = e4_bread(fs, m.pblk, out);
     if (err)
         return err;
-    if (!((*out)->flags & E4_BUF_VERIFIED)) {
+    /* (with the lock: another thread may be changing a slot and the checksum) */
+    e4_os_mutex_lock(fs->orphan_lock);
+    if (!(e4_buf_flags(*out) & E4_BUF_VERIFIED)) {
         const struct e4_orphan_block_tail *t = (const void *)((*out)->data + fs->block_size - sizeof(*t));
         if (t->ob_magic != E4_ORPHAN_BLOCK_MAGIC || (fs->csum && t->ob_checksum != of_csum(fs, m.pblk, (*out)->data))) {
+            e4_os_mutex_unlock(fs->orphan_lock);
             e4_brelse(*out);
             *out = NULL;
             return e4_corrupt(fs, "orphan file block", lblk);
         }
         __atomic_or_fetch(&(*out)->flags, E4_BUF_VERIFIED, __ATOMIC_RELAXED);
     }
+    e4_os_mutex_unlock(fs->orphan_lock);
     return 0;
 }
 
@@ -123,8 +127,8 @@ int e4_orphan_add(struct e4_tx *h, struct e4_inode *in) {
             fs->orphan_used[s >> 3] |= (uint8_t)(1u << (s & 7));
             if (!(fs->sb.s_feature_ro_compat & E4_RO_COMPAT_ORPHAN_PRESENT)) {
                 fs->sb.s_feature_ro_compat |= E4_RO_COMPAT_ORPHAN_PRESENT;
-                fs->ro_compat |= E4_RO_COMPAT_ORPHAN_PRESENT;
-                fs->sb_dirty = 1;
+                __atomic_or_fetch(&fs->ro_compat, E4_RO_COMPAT_ORPHAN_PRESENT, __ATOMIC_RELAXED);
+                __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
             }
             e4_os_unlock(fs->sb_lock);
             err = of_set(h, s, in->ino);
@@ -143,7 +147,7 @@ int e4_orphan_add(struct e4_tx *h, struct e4_inode *in) {
     }
     e4_raw(in)->i_dtime = fs->sb.s_last_orphan;
     fs->sb.s_last_orphan = in->ino;
-    fs->sb_dirty = 1;
+    __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
     in->orph_prev = NULL;
     in->orph_next = fs->orphans;
     if (fs->orphans)
@@ -201,7 +205,7 @@ int e4_orphan_del(struct e4_tx *h, struct e4_inode *in) {
     struct e4_inode *prev = in->orph_prev;
     if (!prev) {
         fs->sb.s_last_orphan = next;
-        fs->sb_dirty = 1;
+        __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
         fs->orphans = in->orph_next;
     } else {
         err = set_link(h, prev, next);
@@ -261,7 +265,7 @@ int e4_orphan_recover(struct e4_fs *fs) {
             E4_WARN("orphan list is damaged at inode %u: left for e2fsck", ino);
             e4_corrupt(fs, "orphan list", ino);
             fs->sb.s_last_orphan = 0;
-            fs->sb_dirty = 1;
+            __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
             break;
         }
         struct e4_inode *in;
@@ -269,7 +273,7 @@ int e4_orphan_recover(struct e4_fs *fs) {
         if (err) {
             E4_WARN("orphan inode %u can't be read (%s): orphan list dropped", ino, e4_strerror(err));
             fs->sb.s_last_orphan = 0;
-            fs->sb_dirty = 1;
+            __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
             err = 0;
             break;
         }
@@ -314,8 +318,8 @@ int e4_orphan_recover(struct e4_fs *fs) {
     if (!err && (fs->sb.s_feature_ro_compat & E4_RO_COMPAT_ORPHAN_PRESENT)) {
         e4_os_lock_excl(fs->sb_lock);
         fs->sb.s_feature_ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
-        fs->ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
-        fs->sb_dirty = 1;
+        __atomic_and_fetch(&fs->ro_compat, ~(uint32_t)E4_RO_COMPAT_ORPHAN_PRESENT, __ATOMIC_RELAXED);
+        __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
         e4_os_unlock(fs->sb_lock);
     }
     return err;

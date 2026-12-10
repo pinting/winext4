@@ -79,7 +79,7 @@ int e4_tx_init(struct e4_fs *fs) {
     if (!fs->max_tx_bufs)
         fs->max_tx_bufs = (uint32_t)e4_max((8u << 20) >> fs->block_bits, 256u);
     fs->tx_hard = UINT32_MAX;
-    fs->last_commit_ms = e4_os_ticks_ms();
+    __atomic_store_n(&fs->last_commit_ms, e4_os_ticks_ms(), __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -92,9 +92,9 @@ static void discard_pending(struct e4_fs *fs, struct e4_txn *t) {
     unsigned n = 0;
     uint32_t cbits = fs->cluster_bits + fs->block_bits;
 
-    if (!fs->discard || !t || !t->npend)
+    if (!__atomic_load_n(&fs->discard, __ATOMIC_RELAXED) || !t || !t->npend)
         return;
-    for (uint32_t i = 0; i <= t->npend && fs->discard; i++) {
+    for (uint32_t i = 0; i <= t->npend && __atomic_load_n(&fs->discard, __ATOMIC_RELAXED); i++) {
         const uint8_t *m = i < t->npend ? fs->pend[t->pidx][t->pend_groups[i]] : NULL;
         uint64_t base = m ? e4_group_first_block(fs, t->pend_groups[i]) << fs->block_bits : 0;
         for (uint32_t c = 0; m && c < fs->clusters_per_group;) {
@@ -699,10 +699,10 @@ static int super_to_buffer(struct e4_fs *fs, struct e4_tx *h) {
     if (fs->csum)
         fs->sb.s_checksum = e4_csum_super(&fs->sb);
     e4_memcpy(b->data + off, &fs->sb, sizeof(fs->sb));
+    __atomic_store_n(&fs->sb_dirty, 0, __ATOMIC_RELAXED); /* (a change from here on is another one) */
     e4_os_unlock(fs->sb_lock);
     err = e4_tx_dirty(h, b);
     e4_brelse(b);
-    __atomic_store_n(&fs->sb_dirty, 0, __ATOMIC_RELAXED);
     return err;
 }
 
@@ -740,8 +740,8 @@ int e4_commit(struct e4_fs *fs) {
     }
     e4_os_lock_excl(fs->tx_lock);
     t = fs->running;
-    if (t->nbufs == 0 && !fs->sb_dirty) {
-        fs->last_commit_ms = e4_os_ticks_ms();
+    if (t->nbufs == 0 && !__atomic_load_n(&fs->sb_dirty, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&fs->last_commit_ms, e4_os_ticks_ms(), __ATOMIC_RELAXED);
         e4_os_unlock(fs->tx_lock);
         e4_os_unlock(fs->commit_lock);
         e4_os_free(next);
@@ -795,7 +795,7 @@ int e4_commit(struct e4_fs *fs) {
         t->tid = fs->jw->seq;
         next->tid = t->tid + 1;
     }
-    fs->running = next;
+    __atomic_store_n(&fs->running, next, __ATOMIC_RELEASE);
     e4_os_unlock(fs->txlist_lock);
     e4_os_unlock(fs->tx_lock);
 
@@ -834,7 +834,7 @@ int e4_commit(struct e4_fs *fs) {
     if (fs->jw && !err) {
         done = fs->jw->held;
         fs->jw->held = t;
-        fs->jw->live = true;
+        __atomic_store_n(&fs->jw->live, true, __ATOMIC_RELAXED);
     }
     if (done)
         release_pending(fs, done);
@@ -850,7 +850,7 @@ int e4_commit(struct e4_fs *fs) {
         e4_os_free(done->pend_groups);
         e4_os_free(done);
     }
-    fs->last_commit_ms = e4_os_ticks_ms();
+    __atomic_store_n(&fs->last_commit_ms, e4_os_ticks_ms(), __ATOMIC_RELAXED);
     e4_os_unlock(fs->commit_lock);
     return err;
 }
@@ -878,7 +878,7 @@ int e4_checkpoint(struct e4_fs *fs) {
         e4_os_unlock(fs->commit_lock);
         return err;
     }
-    jw->live = false;
+    __atomic_store_n(&jw->live, false, __ATOMIC_RELAXED);
     discard_pending(fs, jw->held);
     e4_os_lock_excl(fs->txlist_lock);
     t = jw->held;
@@ -907,9 +907,9 @@ bool e4_tx_unclean(struct e4_fs *fs) { return running_bufs(fs) || (fs->jw && fs-
 
 /* the log holds a transaction and the volume has been quiet for a commit interval */
 bool e4_checkpoint_due(struct e4_fs *fs) {
-    if (!fs->jw || !fs->jw->live || fs->readonly || fs->write_error)
+    if (!fs->jw || !__atomic_load_n(&fs->jw->live, __ATOMIC_RELAXED) || fs->readonly || fs->write_error)
         return false;
-    return e4_os_ticks_ms() - fs->last_commit_ms >= fs->commit_ms;
+    return e4_os_ticks_ms() - __atomic_load_n(&fs->last_commit_ms, __ATOMIC_RELAXED) >= fs->commit_ms;
 }
 
 /* clusters freed but not reusable yet (an allocation short of space retries after
@@ -932,17 +932,17 @@ int e4_release_frees(struct e4_fs *fs) {
 }
 
 bool e4_commit_pending(struct e4_fs *fs) {
-    if (fs->readonly || fs->write_error || !fs->running)
+    if (fs->readonly || fs->write_error || !__atomic_load_n(&fs->running, __ATOMIC_ACQUIRE))
         return false;
-    return running_bufs(fs) || fs->sb_dirty || e4_quota_has_pending(fs);
+    return running_bufs(fs) || __atomic_load_n(&fs->sb_dirty, __ATOMIC_RELAXED) || e4_quota_has_pending(fs);
 }
 
 bool e4_commit_due(struct e4_fs *fs) {
-    if (fs->readonly || fs->write_error || !fs->running)
+    if (fs->readonly || fs->write_error || !__atomic_load_n(&fs->running, __ATOMIC_ACQUIRE))
         return false;
-    if (!running_bufs(fs) && !fs->sb_dirty)
+    if (!running_bufs(fs) && !__atomic_load_n(&fs->sb_dirty, __ATOMIC_RELAXED))
         return false;
-    return e4_os_ticks_ms() - fs->last_commit_ms >= fs->commit_ms;
+    return e4_os_ticks_ms() - __atomic_load_n(&fs->last_commit_ms, __ATOMIC_RELAXED) >= fs->commit_ms;
 }
 
 /* ------------------------------------------------------------------------

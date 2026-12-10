@@ -450,7 +450,7 @@ static int prepare_one(struct e4_tx *h, struct e4_quota *q, uint32_t id) {
             if (!d)
                 d = dq_add(q, id);
             else if (!d->off)
-                q->pending--;
+                __atomic_sub_fetch(&q->pending, 1, __ATOMIC_RELAXED);
             if (d) {
                 d->off = off;
                 d->dirty = true;
@@ -526,7 +526,7 @@ static void add_usage(struct e4_quota *q, uint32_t id, int64_t bytes, int64_t in
             e4_os_unlock(q->lock);
             return;
         }
-        q->pending++;
+        __atomic_add_fetch(&q->pending, 1, __ATOMIC_RELAXED);
     }
     struct e4_quota_dqblk *b = &d->d;
     b->dqb_curspace = (int64_t)b->dqb_curspace + bytes < 0 ? 0 : b->dqb_curspace + (uint64_t)bytes;
