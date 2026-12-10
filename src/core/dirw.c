@@ -241,15 +241,32 @@ static int wprobe(struct e4_inode *dir, const char *name, unsigned len, struct w
             return err;
         }
         p->levels++;
+        for (unsigned i = 0; i <= level; i++)
+            if (p->f[i].b == p->f[level + 1].b) {
+                wpath_release(p);
+                return e4_corrupt(fs, "htree loop", dir->ino);
+            }
     }
 }
 
-static void frame_insert(struct wframe *f, unsigned at, uint32_t hash, uint32_t block) {
+static int frame_insert(struct e4_inode *dir, struct wframe *f, unsigned at, uint32_t hash, uint32_t block) {
     unsigned n = f->cl->count;
+    /* (on a damaged volume a new block may be one in use, this node included) */
+    if (n >= (f->off == 32 ? root_limit(dir->fs) : node_limit(dir->fs)) || at == 0 || at > n)
+        return e4_corrupt(dir->fs, "htree node overwritten", dir->ino);
     e4_memmove(&f->entries[at + 1], &f->entries[at], (n - at) * sizeof(struct e4_dx_entry));
     f->entries[at].hash = hash;
     f->entries[at].block = block;
     f->cl->count = (uint16_t)(n + 1);
+    return 0;
+}
+
+/* whether the path goes through b: a damaged index may point back at itself */
+static bool on_path(const struct wpath *p, const struct e4_buf *b) {
+    for (int i = 0; i < p->levels; i++)
+        if (p->f[i].b == b)
+            return true;
+    return false;
 }
 
 /* the index node of frame level is full: split it (or add a level under the root) so the
@@ -322,8 +339,9 @@ static int grow_index(struct e4_tx *h, struct e4_inode *dir, struct wpath *p, in
     if (!err)
         err = frame_dirty(h, dir, f);
     if (!err) {
-        frame_insert(up, up->at + 1, hash2, lb);
-        err = frame_dirty(h, dir, up);
+        err = frame_insert(dir, up, up->at + 1, hash2, lb);
+        if (!err)
+            err = frame_dirty(h, dir, up);
     }
     if (!err)
         err = e4_inode_write(h, dir);
@@ -433,8 +451,9 @@ static int split_leaf(struct e4_tx *h, struct e4_inode *dir, struct wpath *p, st
         err = leaf_dirty(h, dir, leaf);
     if (!err) {
         struct wframe *f = &p->f[p->levels - 1];
-        frame_insert(f, f->at + 1, hash2 | (cont ? 1 : 0), lb);
-        err = frame_dirty(h, dir, f);
+        err = frame_insert(dir, f, f->at + 1, hash2 | (cont ? 1 : 0), lb);
+        if (!err)
+            err = frame_dirty(h, dir, f);
     }
     if (!err)
         err = e4_inode_write(h, dir);
@@ -455,6 +474,10 @@ static int dx_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsig
         struct wframe *f = &p.f[p.levels - 1];
         struct e4_buf *leaf;
         err = dir_buf(dir, f->entries[f->at].block & 0x0fffffff, &leaf);
+        if (!err && on_path(&p, leaf)) {
+            e4_brelse(leaf);
+            err = e4_corrupt(fs, "htree loop", dir->ino);
+        }
         if (err) {
             wpath_release(&p);
             return err;
