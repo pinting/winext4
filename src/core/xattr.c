@@ -34,7 +34,7 @@ static int check_region(struct e4_inode *in, struct xregion *r) {
                 return e4_corrupt(in->fs, "xattr value inode", in->ino);
         } else if (e->e_value_size) {
             const uint8_t *v = r->vbase + e->e_value_offs;
-            if (v < r->vmin || e->e_value_size > (size_t)(r->end - v))
+            if (v < r->vmin || v > r->end || e->e_value_size > (size_t)(r->end - v))
                 return e4_corrupt(in->fs, "xattr value", in->ino);
         }
     }
