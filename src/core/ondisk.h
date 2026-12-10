@@ -510,6 +510,7 @@ struct e4_mmp {
 
 /* orphan file */
 #define E4_ORPHAN_BLOCK_MAGIC   0x0B10CA04u
+#define E4_ORPHAN_FILE_MAX_BLOCKS 512
 
 struct e4_orphan_block_tail {
     uint32_t ob_magic;

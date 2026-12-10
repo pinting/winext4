@@ -77,6 +77,9 @@ int e4_orphan_init(struct e4_fs *fs) {
     if (err)
         return err;
     fs->orphan_per_block = (fs->block_size - (uint32_t)sizeof(struct e4_orphan_block_tail)) / 4;
+    /* (Linux refuses larger ones too; mke2fs makes no larger ones) */
+    if (!e4_is_reg(fs->orphan_file) || fs->orphan_file->size >> fs->block_bits > E4_ORPHAN_FILE_MAX_BLOCKS)
+        return e4_corrupt(fs, "orphan file size", fs->orphan_file->ino);
     uint32_t blocks = (uint32_t)(fs->orphan_file->size >> fs->block_bits);
     fs->orphan_slots = blocks * fs->orphan_per_block;
     fs->orphan_used = e4_os_zalloc((fs->orphan_slots + 7) / 8 + 1);
