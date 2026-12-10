@@ -24,11 +24,11 @@ static BOOLEAN __stdcall fast_io_check_if_possible(PFILE_OBJECT fo, PLARGE_INTEG
     UNREFERENCED_PARAMETER(wait);
     UNREFERENCED_PARAMETER(iosb);
     UNREFERENCED_PARAMETER(dev);
-    if (!fcb || !fcb->inode || fcb->is_dir || fcb->attr.encrypted)
+    if (!fcb || !fcb->inode || fcb->is_dir)
         return FALSE;
     if (read)
         return FsRtlFastCheckLockForRead(&fcb->lock, off, &(LARGE_INTEGER){ .QuadPart = len }, key, fo, PsGetCurrentProcess());
-    if ((fcb->vcb->flags & VCB_READONLY) || (fo->Flags & FO_WRITE_THROUGH) || fcb->sparse ||
+    if ((fcb->vcb->flags & VCB_READONLY) || (fo->Flags & FO_WRITE_THROUGH) || fcb->sparse || fcb->attr.encrypted ||
         (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL | E4_APPEND_FL | E4_INLINE_DATA_FL)))
         return FALSE;
     if (off->QuadPart < 0 || (uint64_t)off->QuadPart + len > (uint64_t)fcb->header.FileSize.QuadPart ||
@@ -114,25 +114,55 @@ static BOOLEAN __stdcall fast_read(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG le
     return r;
 }
 
+/* whether a write goes to the cache as it is: it stays within the size and needs no blocks */
+static bool plain_write(e4_fcb* fcb, PFILE_OBJECT fo, const LARGE_INTEGER* off, ULONG len) {
+    uint64_t end = (uint64_t)off->QuadPart + len;
+
+    return !fcb->sparse && !fcb->deleted && !(fcb->vcb->flags & VCB_READONLY) && !(fo->Flags & FO_WRITE_THROUGH) &&
+           !fcb->attr.encrypted &&
+           !(fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL | E4_APPEND_FL | E4_INLINE_DATA_FL)) &&
+           off->QuadPart >= 0 && end <= (uint64_t)fcb->header.FileSize.QuadPart && end <= fcb->alloc_valid_end;
+}
+
+/* FsRtlCopyWrite, but with our conditions looked at under the file's lock: a truncation or
+ * a hole punched right after a look without it would leave the data without blocks */
 static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG len, BOOLEAN wait, ULONG key, PVOID buf,
                                     PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
     e4_fcb* fcb = fast_fcb(fo);
+    LARGE_INTEGER n;
+    LONG64 t0;
+    BOOLEAN r = FALSE;
 
-    if (!fcb || !fcb->inode || fcb->is_dir || fcb->sparse || (fcb->vcb->flags & VCB_READONLY) ||
-        (fo->Flags & FO_WRITE_THROUGH) || fcb->attr.encrypted ||
-        (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL | E4_APPEND_FL | E4_INLINE_DATA_FL)))
+    UNREFERENCED_PARAMETER(dev);
+    if (!fcb || !fcb->inode || fcb->is_dir || !len || !fo->PrivateCacheMap || IoGetTopLevelIrp() ||
+        !plain_write(fcb, fo, off, len) || !CcCanIWrite(fo, len, wait, FALSE))
         return FALSE;
-    /* a first look, which saves the trip: fast_io_check_if_possible has the last word */
-    if (off->QuadPart < 0 || (off->LowPart == FILE_WRITE_TO_END_OF_FILE && off->HighPart == -1) ||
-        (uint64_t)off->QuadPart + len > (uint64_t)fcb->header.FileSize.QuadPart ||
-        (uint64_t)off->QuadPart + len > fcb->alloc_valid_end)
-        return FALSE;
-    {
-        LONG64 t0 = e4_perf_now();
-        BOOLEAN r = FsRtlCopyWrite(fo, off, len, wait, key, buf, iosb, dev);
-        e4_perf_add(&g_e4.fast_count[1], &g_e4.fast_ticks[1], t0);
-        return r;
+    t0 = e4_perf_now();
+    n.QuadPart = len;
+    FsRtlEnterFileSystem();
+    if (ExAcquireResourceSharedLite(&fcb->main, wait)) {
+        if (fo->PrivateCacheMap && plain_write(fcb, fo, off, len) &&
+            FsRtlFastCheckLockForWrite(&fcb->lock, off, &n, key, fo, IoGetCurrentProcess())) {
+            IoSetTopLevelIrp((PIRP)FSRTL_FAST_IO_TOP_LEVEL_IRP);
+            __try {
+                r = CcCopyWrite(fo, off, len, wait, buf);
+            } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER
+                                                                    : EXCEPTION_CONTINUE_SEARCH) {
+                r = FALSE;      /* an IRP reports it */
+            }
+            IoSetTopLevelIrp(NULL);
+        }
+        ExReleaseResourceLite(&fcb->main);
     }
+    FsRtlExitFileSystem();
+    if (r) {
+        InterlockedOr((volatile LONG*)&fo->Flags, FO_FILE_MODIFIED);
+        fo->CurrentByteOffset.QuadPart = off->QuadPart + len;
+        iosb->Status = STATUS_SUCCESS;
+        iosb->Information = len;
+    }
+    e4_perf_add(&g_e4.fast_count[1], &g_e4.fast_ticks[1], t0);
+    return r;
 }
 
 static BOOLEAN __stdcall fast_lock(PFILE_OBJECT fo, PLARGE_INTEGER off, PLARGE_INTEGER len, PEPROCESS proc, ULONG key,
@@ -146,9 +176,15 @@ static BOOLEAN __stdcall fast_lock(PFILE_OBJECT fo, PLARGE_INTEGER off, PLARGE_I
     FsRtlEnterFileSystem();
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
     r = FsRtlFastLock(&fcb->lock, fo, off, len, proc, key, fail_immediately, exclusive, iosb, NULL, FALSE);
+    if (r)
+        fcb->header.IsFastIoPossible = FastIoIsQuestionable;
     ExReleaseResourceLite(&fcb->main);
     FsRtlExitFileSystem();
     return r;
+}
+
+static void update_fast_io(e4_fcb* fcb) {
+    fcb->header.IsFastIoPossible = FsRtlAreThereCurrentFileLocks(&fcb->lock) ? FastIoIsQuestionable : FastIoIsPossible;
 }
 
 static BOOLEAN __stdcall fast_unlock_single(PFILE_OBJECT fo, PLARGE_INTEGER off, PLARGE_INTEGER len, PEPROCESS proc,
@@ -160,6 +196,7 @@ static BOOLEAN __stdcall fast_unlock_single(PFILE_OBJECT fo, PLARGE_INTEGER off,
         return FALSE;
     iosb->Information = 0;
     iosb->Status = FsRtlFastUnlockSingle(&fcb->lock, fo, off, len, proc, key, NULL, FALSE);
+    update_fast_io(fcb);
     return TRUE;
 }
 
@@ -171,6 +208,7 @@ static BOOLEAN __stdcall fast_unlock_all(PFILE_OBJECT fo, PEPROCESS proc, PIO_ST
         return FALSE;
     iosb->Information = 0;
     iosb->Status = FsRtlFastUnlockAll(&fcb->lock, fo, proc, NULL);
+    update_fast_io(fcb);
     return TRUE;
 }
 
@@ -183,6 +221,7 @@ static BOOLEAN __stdcall fast_unlock_all_by_key(PFILE_OBJECT fo, PVOID proc, ULO
         return FALSE;
     iosb->Information = 0;
     iosb->Status = FsRtlFastUnlockAllByKey(&fcb->lock, fo, proc, key, NULL);
+    update_fast_io(fcb);
     return TRUE;
 }
 
@@ -230,6 +269,7 @@ NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
     Status = FsRtlProcessFileLock(&fcb->lock, Irp, NULL);   /* completes the IRP */
+    update_fast_io(fcb);
     ExReleaseResourceLite(&fcb->main);
     return Status;
 }

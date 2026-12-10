@@ -87,9 +87,7 @@ static e4_fcb* fcb_alloc(e4_vcb* vcb) {
     fcb->header.NodeByteSize = sizeof(e4_fcb);
     fcb->header.Resource = &fcb->main;
     fcb->header.PagingIoResource = &fcb->paging;
-    /* fast I/O asks fast_io_check_if_possible, which looks at what only holds under the
-     * file's lock (its size, its blocks, byte range locks) */
-    fcb->header.IsFastIoPossible = FastIoIsQuestionable;
+    fcb->header.IsFastIoPossible = FastIoIsPossible;
     FsRtlSetupAdvancedHeader(&fcb->header, &fcb->header_mutex);
     FsRtlInitializeFileLock(&fcb->lock, NULL, NULL);
     FsRtlInitializeOplock(&fcb->oplock);
