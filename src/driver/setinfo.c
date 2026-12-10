@@ -434,7 +434,7 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
     int err;
 
     if (len < FIELD_OFFSET(E4_RENAME_INFO, FileName) || ri->FileNameLength > len - FIELD_OFFSET(E4_RENAME_INFO, FileName) ||
-        (ri->FileNameLength & 1))
+        (ri->FileNameLength & 1) || ri->FileNameLength > 0xFFF0)
         return STATUS_INVALID_PARAMETER;
     if (cls == FileRenameInformationEx || cls == FileLinkInformationEx)
         flags = ri->Flags;
