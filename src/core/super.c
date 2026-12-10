@@ -719,12 +719,54 @@ static int write_clean(struct e4_fs *fs) {
     return err;
 }
 
+/* Shutting down: what was deleted while still open goes now, so that the volume is left
+ * without orphans. Its users keep an empty inode that can't change any more. */
+static void evict_deleted(struct e4_fs *fs) {
+    for (;;) {
+        struct e4_inode *in = NULL;
+        e4_os_mutex_lock(fs->icache_lock);
+        for (uint32_t i = 0; i <= fs->ihash_mask && !in; i++)
+            for (in = fs->ihash[i]; in; in = in->hnext)
+                if (in->on_orphan && !in->bad && e4_raw(in)->i_links_count == 0 && in->ino >= fs->first_ino)
+                    break;
+        if (in) {
+            in->refs++;
+            in->dying = true; /* it's freed here, not by the last iput */
+        }
+        e4_os_mutex_unlock(fs->icache_lock);
+        if (!in)
+            return;
+        e4_ilock_excl(in);
+        int err = e4_inode_evict(in);
+        e4_iunlock(in);
+        if (err) {
+            E4_WARN("inode %u: can't free it (%s); it stays an orphan", in->ino, e4_strerror(err));
+            in->bad = true;
+        }
+        e4_iput(in);
+    }
+}
+
 int e4_shutdown(struct e4_fs *fs) {
     if (fs->readonly || !fs->tx_lock)
         return 0;
+    /* the inodes being freed are done, the others left to us */
+    e4_os_mutex_lock(fs->icache_lock);
+    fs->parking = true;
+    while (fs->evicting) {
+        e4_os_mutex_unlock(fs->icache_lock);
+        e4_os_sleep_ms(1);
+        e4_os_mutex_lock(fs->icache_lock);
+    }
+    e4_os_mutex_unlock(fs->icache_lock);
     /* the open handles end, new ones are refused */
     e4_os_lock_excl(fs->tx_lock);
     fs->closing = true;
+    fs->closer = e4_os_self();
+    e4_os_unlock(fs->tx_lock);
+    evict_deleted(fs);
+    e4_os_lock_excl(fs->tx_lock);
+    fs->closer = NULL;
     e4_os_unlock(fs->tx_lock);
     int err = write_clean(fs);
     e4_snprintf(fs->ro_reason, sizeof(fs->ro_reason), "the system is shutting down");

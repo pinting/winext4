@@ -161,7 +161,10 @@ struct e4_fs {
     struct e4_txn *running;
     uint32_t max_tx_bufs;       /* commit before a transaction grows past this */
     uint32_t tx_hard;           /* never: the log would be too small for it */
-    bool closing;               /* shutting down: no new handles */
+    bool parking;               /* shutting down: iput leaves deleted inodes to it (icache_lock) */
+    uint32_t evicting;          /* iputs freeing a deleted inode (icache_lock) */
+    bool closing;               /* shutting down: no new handles ... */
+    void *closer;               /* ... but this thread's, which frees the deleted files */
     struct e4_jwriter *jw;      /* NULL without a journal (or read-only) */
     uint32_t commit_ms;         /* commit interval */
     uint64_t last_commit_ms;

@@ -288,15 +288,17 @@ void e4_iput(struct e4_inode *in) {
         return;
     }
     if (e4_raw(in)->i_links_count == 0 && in->ino >= fs->first_ino && !in->dying && !in->bad && !fs->readonly &&
-        !fs->write_error) {
+        !fs->write_error && !fs->parking) {
         /* the last reference to a deleted inode: free it (no handle may be held here) */
         in->dying = true;
         in->refs = 1;
+        fs->evicting++;
         e4_os_mutex_unlock(fs->icache_lock);
         int err = e4_inode_evict(in);
         if (err)
             E4_WARN("inode %u: can't free it (%s); it stays an orphan", in->ino, e4_strerror(err));
         e4_os_mutex_lock(fs->icache_lock);
+        fs->evicting--;
         in->refs--;
     }
     if (in->refs == 0 && in->on_orphan) {

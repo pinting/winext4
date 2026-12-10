@@ -80,7 +80,8 @@ struct e4_mount_opts {
 int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4_mount_opts *opts,
              struct e4_fs **out, char *why, size_t why_len);
 /* System shutdown: commits, leaves the volume clean and refuses writes from then on
- * (files may still be open; e4_unmount still frees the fs). */
+ * (files may still be open; those deleted meanwhile are emptied and freed; e4_unmount still
+ * frees the fs). */
 int e4_shutdown(struct e4_fs *fs);
 /* Writes everything back and frees the fs; every inode must have been put. */
 int e4_unmount(struct e4_fs *fs);

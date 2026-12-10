@@ -490,6 +490,8 @@ int e4_os_discard(void* dev, const uint64_t* r, unsigned n) {
     return 0;
 }
 
+void* e4_os_self(void) { return PsGetCurrentThread(); }
+
 void e4_os_now(int64_t* sec, uint32_t* nsec) {
     LARGE_INTEGER t;
     KeQuerySystemTimePrecise(&t);

@@ -49,6 +49,9 @@ void e4_os_now(int64_t *sec, uint32_t *nsec);
 /* a monotonic tick count in milliseconds */
 uint64_t e4_os_ticks_ms(void);
 
+/* the calling thread (only compared) */
+void *e4_os_self(void);
+
 /* waits (multiple-mount protection at mount time) */
 void e4_os_sleep_ms(uint32_t ms);
 

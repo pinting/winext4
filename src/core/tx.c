@@ -196,7 +196,7 @@ int e4_tx_begin(struct e4_fs *fs, uint32_t credits, struct e4_tx *h) {
             return E4_ERR_ROFS;
         e4_os_lock_shared(fs->tx_lock);
         struct e4_txn *t = fs->running;
-        if (fs->closing) {
+        if (fs->closing && fs->closer != e4_os_self()) {
             e4_os_unlock(fs->tx_lock);
             return E4_ERR_ROFS;
         }
