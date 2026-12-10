@@ -13,6 +13,7 @@ DriverVer   = 12/04/2026,0.1.0.0
 [DestinationDirs]
 DefaultDestDir      = 12
 WinExt4.DriverFiles = 12
+WinExt4.DeletedFiles = 12
 
 [SourceDisksNames]
 1 = %DiskName%
@@ -27,14 +28,17 @@ CopyFiles = WinExt4.DriverFiles
 AddService = %ServiceName%,0x800,WinExt4.Service
 
 [DefaultUninstall.NTamd64]
-DelFiles = WinExt4.DriverFiles
+DelFiles = WinExt4.DeletedFiles
 LegacyUninstall = 1
 
 [DefaultUninstall.NTamd64.Services]
 DelService = %ServiceName%,0x200
 
 [WinExt4.DriverFiles]
-winext4.sys
+winext4.sys,,,0x4           ; COPYFLG_NOVERSIONCHECK
+
+[WinExt4.DeletedFiles]
+winext4.sys,,,0x1           ; DELFLG_IN_USE: the loaded driver goes at the next restart
 
 [WinExt4.Service]
 DisplayName    = %ServiceDisplay%

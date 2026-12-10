@@ -33,11 +33,17 @@ if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
 copy /Y "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winext4.bat" >nul || exit /b 1
 
 echo Installing WinExt4 driver via INF...
-rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 128 "%INSTALL_DIR%\winext4.inf" || exit /b 1
+rem (no quotes around the path: with them InstallHinfSection does nothing, and says so nowhere)
+rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 128 %INSTALL_DIR%\winext4.inf
 
 sc query winext4 >nul 2>&1
 if errorlevel 1 (
     echo Error: installing winext4.inf did not register the winext4 service.
+    exit /b 1
+)
+fc /b "%INSTALL_DIR%\winext4.sys" "%SystemRoot%\System32\drivers\winext4.sys" >nul 2>&1
+if errorlevel 1 (
+    echo Error: installing winext4.inf did not copy winext4.sys.
     exit /b 1
 )
 
