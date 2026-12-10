@@ -335,6 +335,13 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
     bool recase = odir == ndir && same_folded(odir, oname, olen, nname, nlen);
     if (recase && olen == nlen && !e4_memcmp(oname, nname, olen))
         return 0;
+    if (e4_is_dir(src) && ndir != odir) {
+        int r = is_below(ndir, src);
+        if (r < 0)
+            return r;
+        if (r)
+            return E4_ERR_INVAL;
+    }
     err = e4_lookup(ndir, nname, nlen, &ino, NULL);
     if (err && err != E4_ERR_NOENT)
         return err;
@@ -357,13 +364,6 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
         }
     } else
         victim = NULL;
-    if (e4_is_dir(src) && ndir != odir) {
-        int r = is_below(ndir, src);
-        if (r < 0)
-            return r;
-        if (r)
-            return E4_ERR_INVAL;
-    }
 
     err = e4_tx_begin(fs, NAMEI_CREDITS * 2, &h);
     if (err)
