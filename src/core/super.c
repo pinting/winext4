@@ -100,7 +100,8 @@ uint32_t e4_gd_itable_unused(struct e4_fs *fs, const struct e4_group_desc *gd) {
 
 /* where descriptor block nr lives (Linux: descriptor_loc) */
 static uint64_t desc_loc(struct e4_fs *fs, uint32_t nr) {
-    uint64_t sb_block = fs->first_data_block; /* the block holding the primary superblock */
+    /* the block holding the primary superblock (not first_data_block: that is 0 with bigalloc) */
+    uint64_t sb_block = fs->block_size == 1024 ? 1 : 0;
     uint32_t group = fs->desc_per_block * nr;
     unsigned has_super = 0;
 

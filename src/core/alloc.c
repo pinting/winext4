@@ -395,9 +395,11 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
 
     if (want == 0)
         want = 1;
-    if (goal < fs->first_data_block || goal >= fs->blocks)
-        goal = fs->first_data_block;
     uint32_t in_cluster = (uint32_t)((goal - fs->first_data_block) & cmask);
+    /* (far behind the last block of a sparse file, the goal is out of the volume: the offset
+     * in the cluster still counts) */
+    if (goal < fs->first_data_block || goal >= fs->blocks)
+        goal = fs->first_data_block + in_cluster;
     uint32_t want_c = (in_cluster + want + cmask) >> cbits;
 
     /* quota: the whole request, or else one cluster at a time up to the limit */
@@ -433,6 +435,8 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
         if (err)
             break;
         uint32_t n = e4_group_clusters(fs, g), start = 0, first, len;
+        if (n && e4_group_first_block(fs, g) + ((uint64_t)n << cbits) > fs->blocks)
+            n--; /* half a cluster at the end of the volume */
         if (k == 0)
             start = (uint32_t)((goal - e4_group_first_block(fs, g)) >> cbits);
         if (start >= n)
