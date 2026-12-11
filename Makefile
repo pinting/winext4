@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Dénes Tornyi
 #
-# make [BUILD_TYPE=Debug]  build winext4.sys with clang for MinGW-w64 and test-sign it and
-#                          winext4.inf into dist/
-# make clean               remove build/ and dist/
+#   make          Build and test-sign winext4.sys into dist/ (BUILD_TYPE=Debug)
+#
+#   make clean    Remove build/ and dist/
 
 SHELL := bash
 .SHELLFLAGS := -euo pipefail -c

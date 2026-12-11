@@ -8,11 +8,11 @@
 > And not merely asking: I put an agent in a sandbox with a VM and run it
 > in an infinite loop so it can write and test drivers on its own.
 >
-> Everything is provided as is, with no warranty!
+> Everything is provided as is, with no warranty of any kind!
 > It may corrupt your file system! Use at your own risk!
+> As far as the law allows, the authors aren't liable for any damage or
+> loss that comes from using it, data loss included.
 > Not affiliated with or endorsed by any company mentioned here.
->
-> **WORK IN PROGRESS!**
 
 ![Opening a LUKS2 disk containing an ext4 file system on Windows with WinLUKS and WinExt4](screenshot.png)
 
@@ -99,12 +99,12 @@ make
 ```
 
 The build uses `clang` targeting MinGW-w64 (for SEH support in kernel mode) and writes the
-test-signed `winext4.sys` and `winext4.inf` to `dist/`. Windows must have test signing
-enabled (`bcdedit /set testsigning on`) to load a test-signed driver.
+test-signed `winext4.sys` and `winext4.inf` to `dist`. Windows must have test signing
+enabled to load a test-signed driver; `install.bat` does that.
 
 ## Installing
 
-Copy the contents of `dist/` (`winext4.sys`, `winext4.inf`, `install.bat`, `uninstall.bat`)
+Copy the contents of `dist` (`winext4.sys`, `winext4.inf`, `install.bat`, `uninstall.bat`)
 into one folder on the Windows machine (for example `C:\winext4`).
 
 1. Back up the disks you want to use. To try the driver without writing anything, set the
@@ -113,30 +113,27 @@ into one folder on the Windows machine (for example `C:\winext4`).
    otherwise changing the boot configuration can trigger BitLocker recovery.
 3. Turn off Secure Boot in the UEFI firmware settings. Windows doesn't allow test signing
    while Secure Boot is on.
-4. From an elevated prompt, turn on test signing and restart:
-
-   ```
-   bcdedit /set testsigning on
-   shutdown /r /t 0
-   ```
-
-5. Turn off hibernation and Fast Startup (`powercfg /h off` turns off both): WinExt4 mounts
+4. Turn off hibernation and Fast Startup (`powercfg /h off` turns off both): WinExt4 mounts
    read-only while hibernation is on.
-6. Optionally exclude the install folder and the installed driver from Microsoft Defender so it
+5. Optionally exclude the install folder and the installed driver from Microsoft Defender so it
    doesn't quarantine the freshly built binary (PowerShell):
    `Add-MpPreference -ExclusionPath C:\opt\bin,C:\Windows\System32\drivers\winext4.sys`
-7. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
+6. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
    automatically requests Administrator privileges via UAC):
 
    ```
-   install.bat
+   install.bat [--uid N]
    ```
+
+   It turns on test signing and asks for a Linux user id (unless `--uid` gives it; 1000 by
+   default): the owner of the files created on ext4, and their group. Files get mode 644 and
+   directories 755.
 
    This copies `winext4.sys`, `winext4.inf`, and `uninstall-winext4.bat` to `C:\opt\bin`,
    adds `C:\opt\bin` to the system `PATH` if not already present, and installs `winext4.inf`
    (copying `winext4.sys` to `C:\Windows\System32\drivers` and registering the boot-start
    file system driver).
-8. Restart Windows so the driver comes up the way it will on every later boot (the test
+7. Restart Windows so the driver comes up the way it will on every later boot (the test
    suite does the same). After the restart, `sc query winext4` shows the driver as `RUNNING`
    and ext4 partitions get drive letters when they are attached.
 
@@ -144,7 +141,7 @@ For ext4 inside a LUKS container, also install [WinLUKS](https://github.com/pint
 and open the container with `winluks open` (or the WinLUKS tray icon); WinExt4 then mounts
 the decrypted volume and gives it a drive letter.
 
-To uninstall, run `C:\opt\bin\uninstall-winext4.bat` (or `uninstall.bat` from `dist/` — it
+To uninstall, run `C:\opt\bin\uninstall-winext4.bat` (or `uninstall.bat` from `dist` — it
 also auto-elevates via UAC) and restart. Turn test signing off again with
 `bcdedit /set testsigning off` once no test-signed driver is installed.
 
