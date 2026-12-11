@@ -8,7 +8,9 @@
  * journal and changed the volume in between. Writing on top of that corrupts it. Windows'
  * fast startup makes every "shut down" such a hibernation.
  *
- * So before the system leaves S0, if it can write a hibernation file at all, every volume is
+ * So while hibernation is on, volumes are only mounted read-only (mount.c; refusing them
+ * would make Windows offer to format them). That leaves the ones mounted before it was turned
+ * on, and what Windows caches of the others. So before the system leaves S0, if it can write a hibernation file at all, every volume is
  * dismounted: everything written back, the journal empty, the volume clean. Files still open
  * fail from then on (as after "fsutil volume dismount"); the volume devices and their drive
  * letters stay, and the first access after the resume mounts what is on the disk then. We
@@ -55,7 +57,7 @@ typedef struct {
 C_ASSERT(sizeof(power_caps) == 76);
 
 /* whether Windows can write a hibernation file now; if we can't tell, assume it can */
-static bool hibernation_possible(void) {
+bool e4_hibernation_on(void) {
     power_caps* caps = e4_zalloc(NonPagedPoolNx, sizeof(*caps));
     NTSTATUS Status;
     bool res;
@@ -63,7 +65,11 @@ static bool hibernation_possible(void) {
     if (!caps)
         return true;
     Status = ZwPowerInformation(SystemPowerCapabilities, NULL, 0, caps, sizeof(*caps));
-    res = !NT_SUCCESS(Status) || (caps->SystemS4 && caps->HiberFilePresent);
+    res = !NT_SUCCESS(Status) ||
+          (caps->SystemS4 &&
+           (caps->HiberFilePresent ||
+            /* early in the boot the file isn't there yet */
+            e4_reg_dword_at(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Power", L"HibernateEnabled", 0) != 0));
     e4_free(caps);
     return res;
 }
@@ -177,7 +183,7 @@ static VOID NTAPI power_callback(PVOID context, PVOID arg1, PVOID arg2) {
         ERR("leaving S0 at IRQL %u: can't dismount here\n", KeGetCurrentIrql());
         return;
     }
-    if (!g_e4.dismount_before_sleep || !hibernation_possible()) {
+    if (!e4_hibernation_on()) {
         LOG("leaving S0; the volumes stay mounted\n");
         return;
     }

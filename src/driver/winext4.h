@@ -53,7 +53,6 @@ typedef struct {
     bool automount;                 /* Parameters\AutoMount */
     uint32_t default_uid, default_gid, default_umask;
     bool force_readonly;            /* Parameters\ReadOnly: every volume read-only */
-    bool dismount_before_sleep;     /* Parameters\DismountBeforeSleep */
     bool discard;                   /* freed clusters are TRIMmed (Parameters\Discard, DisableDeleteNotify) */
     volatile LONG64 trims;          /* ranges TRIMmed since load */
     bool allow_svi;                 /* Parameters\SystemVolumeInformation: Windows may make it */
@@ -440,6 +439,8 @@ void e4_shutdown_all(void);
 
 /* power.c */
 NTSTATUS e4_power_init(void);
+bool e4_hibernation_on(void);
+ULONG e4_reg_dword_at(PCWSTR key, PCWSTR name, ULONG def);     /* init.c */
 bool e4_power_mount_begin(void);
 void e4_power_mount_end(void);
 NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp);

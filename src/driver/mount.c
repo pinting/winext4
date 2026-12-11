@@ -226,6 +226,10 @@ static NTSTATUS mount_volume(PIRP Irp) {
 
     RtlZeroMemory(&opts, sizeof(opts));
     opts.readonly = !writable || (real->Characteristics & FILE_READ_ONLY_DEVICE) != 0 || g_e4.force_readonly;
+    if (!opts.readonly && e4_hibernation_on()) {
+        WARN("hibernation (or fast startup) is on: mounting read-only; \"powercfg /hibernate off\" allows writing\n");
+        opts.readonly = true;
+    }
     opts.nodiscard = !g_e4.discard;
     why[0] = 0;
     err = e4_mount(&vcb->kdev, length, sector, &opts, &vcb->fs, why, sizeof(why));

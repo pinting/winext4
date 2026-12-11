@@ -66,17 +66,16 @@ lists every author and project WinExt4 draws on.
   (`fsutil behavior set DisableDeleteNotify 1`).
 * Configuration (`HKLM\SYSTEM\CurrentControlSet\Services\winext4\Parameters`, DWORDs):
   `AutoMount`, `DefaultUid`, `DefaultGid`, `DefaultUmask`, `ReadOnly`,
-  `SystemVolumeInformation`, `Discard`, `DismountBeforeSleep`.
+  `SystemVolumeInformation`, `Discard`.
 
 ## Limitations
 
-* When hibernation is enabled (Windows' default on most machines), every volume is dismounted
-  before Windows sleeps, hibernates or shuts down with fast startup, and mounted again on the
-  first access afterwards: Linux can change the volume while Windows is off, and Windows must
-  not go on with what it remembered (test `E18`). Drive letters stay; files open at that moment
-  have to be opened again. With hibernation off (`powercfg /h off`) volumes stay mounted across
-  sleep. `DismountBeforeSleep` set to 0 turns this off; do that only on a machine where nothing
-  else ever mounts these volumes.
+* While hibernation is on (Windows' default on most machines; fast startup needs it too),
+  volumes are mounted read-only: Linux can change a volume while Windows is off, and Windows
+  must not go on with what it remembered. Turn both off with `powercfg /h off`; volumes are
+  writable from their next mount (restart, or `fsutil volume dismount X:`). Volumes that were
+  mounted before hibernation was turned on are dismounted before Windows sleeps, hibernates or
+  shuts down, and mounted again, read-only, on the first access afterwards (test `E18`).
 * Fast commits (`fast_commit`) are not replayed. A volume whose journal holds fast commits
   of the transaction Linux was running when it went down (changes it confirmed to `fsync`
   after its last full commit) is recovered in memory only and mounted read-only, so that
@@ -121,10 +120,12 @@ into one folder on the Windows machine (for example `C:\winext4`).
    shutdown /r /t 0
    ```
 
-5. Optionally exclude the install folder and the installed driver from Microsoft Defender so it
+5. Turn off hibernation and Fast Startup (`powercfg /h off` turns off both): WinExt4 mounts
+   read-only while hibernation is on.
+6. Optionally exclude the install folder and the installed driver from Microsoft Defender so it
    doesn't quarantine the freshly built binary (PowerShell):
    `Add-MpPreference -ExclusionPath C:\opt\bin,C:\Windows\System32\drivers\winext4.sys`
-6. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
+7. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
    automatically requests Administrator privileges via UAC):
 
    ```
@@ -135,7 +136,7 @@ into one folder on the Windows machine (for example `C:\winext4`).
    adds `C:\opt\bin` to the system `PATH` if not already present, and installs `winext4.inf`
    (copying `winext4.sys` to `C:\Windows\System32\drivers` and registering the boot-start
    file system driver).
-7. Restart Windows so the driver comes up the way it will on every later boot (the test
+8. Restart Windows so the driver comes up the way it will on every later boot (the test
    suite does the same). After the restart, `sc query winext4` shows the driver as `RUNNING`
    and ext4 partitions get drive letters when they are attached.
 

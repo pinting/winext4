@@ -242,8 +242,6 @@ static NTSTATUS dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     return complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
-static ULONG reg_dword_at(PCWSTR key, PCWSTR name, ULONG def);
-
 static ULONG reg_dword(PCWSTR name, ULONG def) {
     UNICODE_STRING path;
     WCHAR buf[300];
@@ -252,10 +250,10 @@ static ULONG reg_dword(PCWSTR name, ULONG def) {
     RtlAppendUnicodeStringToString(&path, &g_e4.regpath);
     RtlAppendUnicodeToString(&path, L"\\Parameters");
     buf[path.Length / sizeof(WCHAR)] = 0;
-    return reg_dword_at(buf, name, def);
+    return e4_reg_dword_at(buf, name, def);
 }
 
-static ULONG reg_dword_at(PCWSTR buf, PCWSTR name, ULONG def) {
+ULONG e4_reg_dword_at(PCWSTR buf, PCWSTR name, ULONG def) {
     ULONG v = def;
     RTL_QUERY_REGISTRY_TABLE q[2];
 
@@ -377,9 +375,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     /* TRIM as NTFS does: on unless turned off here or system-wide (fsutil behavior set
      * DisableDeleteNotify 1) */
     g_e4.discard = reg_dword(L"Discard", 1) != 0 &&
-                   reg_dword_at(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+                   e4_reg_dword_at(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
                                 L"DisableDeleteNotification", 0) == 0;
-    g_e4.dismount_before_sleep = reg_dword(L"DismountBeforeSleep", 1) != 0;
     g_e4.allow_svi = reg_dword(L"SystemVolumeInformation", 0) != 0;
 
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
