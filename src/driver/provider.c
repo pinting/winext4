@@ -458,6 +458,72 @@ static NTSTATUS dismount_fs(e4_voldev* vd, bool force, HANDLE* h) {
     return STATUS_SUCCESS;
 }
 
+/* Nothing mounts on the volume any more (or may again: the close didn't go ahead). What PnP
+ * does to the volume of a device that is being removed; a file system that dismounts keeps it.
+ * VPB_LOCKED alone leaves gaps: it can be set only once the dismount is over, and a mount that
+ * follows a failed verification (IoVerifyVolume: the RAW file system takes any device) doesn't
+ * look at it. A mount on a device that is deleted keeps it for good, and Windows crashes when
+ * it shuts down (PopFlushVolumes finds the device in its list of volumes). */
+static void forbid_mounts(PDEVICE_OBJECT devobj, bool forbid) {
+    KIRQL irql;
+
+    IoAcquireVpbSpinLock(&irql);
+    if (devobj->Vpb) {
+        if (forbid)
+            devobj->Vpb->Flags |= VPB_REMOVE_PENDING;
+        else
+            devobj->Vpb->Flags &= ~VPB_REMOVE_PENDING;
+    }
+    IoReleaseVpbSpinLock(irql);
+}
+
+/* The last thing before the device is deleted: nothing is mounted on it, unless the file
+ * system won't let go, and nothing will be. The I/O manager mounts and verifies with the
+ * DeviceLock held: waits out the one that does so now, and keeps others away until the device
+ * is deleted (end_mounts_done). *h: the handle of the dismount. Returns whether it has the lock. */
+static bool end_mounts(e4_voldev* vd, HANDLE* h) {
+    PDEVICE_OBJECT devobj = vd->devobj;
+
+    for (int tries = 0;; tries++) {
+        LARGE_INTEGER timeout;
+        bool locked, mounted;
+        HANDLE again;
+        KIRQL irql;
+
+        timeout.QuadPart = -10LL * 10000000;    /* (it can't be held that long: nothing reaches the disk) */
+        KeEnterCriticalRegion();
+        locked = KeWaitForSingleObject(&devobj->DeviceLock, Executive, KernelMode, FALSE, &timeout) == STATUS_SUCCESS;
+
+        forbid_mounts(devobj, true);
+        IoAcquireVpbSpinLock(&irql);
+        mounted = devobj->Vpb && (devobj->Vpb->Flags & VPB_MOUNTED);
+        IoReleaseVpbSpinLock(irql);
+
+        if (!mounted || tries == 3) {
+            if (mounted || !locked)
+                LOG("volume %lu: still mounted: %u, locked: %u\n", vd->number, mounted, locked);
+            return locked;
+        }
+
+        if (locked)
+            KeSetEvent(&devobj->DeviceLock, IO_NO_INCREMENT, FALSE);
+        KeLeaveCriticalRegion();
+
+        LOG("volume %lu: mounted again during the close\n", vd->number);
+        dismount_fs(vd, true, &again);
+        if (*h)
+            ZwClose(*h);
+        *h = again;
+        e4_sleep_ms(100);
+    }
+}
+
+static void end_mounts_done(PDEVICE_OBJECT devobj, bool locked) {
+    if (locked)
+        KeSetEvent(&devobj->DeviceLock, IO_NO_INCREMENT, FALSE);
+    KeLeaveCriticalRegion();
+}
+
 static void free_resources(e4_voldev* vd) {
     e4_work* w = InterlockedExchangePointer((PVOID*)&vd->work, NULL);
 
@@ -486,6 +552,7 @@ static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pn
     HANDLE dh = NULL;
     PVOID notify;
     NTSTATUS Status;
+    bool locked;
 
     if (InterlockedCompareExchange(&vd->teardown_started, 1, 0) != 0)
         return STATUS_DEVICE_BUSY;
@@ -500,8 +567,10 @@ static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pn
     } else
         InterlockedCompareExchange(&vd->state, VD_CLOSING, VD_ACTIVE);
 
+    forbid_mounts(devobj, true);
     Status = dismount_fs(vd, force, &dh);
     if (!NT_SUCCESS(Status)) {
+        forbid_mounts(devobj, false);
         if (!device_gone)
             InterlockedExchange(&vd->no_target_relation, 0);
         InterlockedCompareExchange(&vd->state, VD_ACTIVE, VD_CLOSING);
@@ -523,7 +592,9 @@ static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pn
         remember_letter(vd, letter);    /* what it had: a letter changed or removed meanwhile sticks */
 
     ExWaitForRundownProtectionRelease(&vd->rundown);
+    locked = end_mounts(vd, &dh);
     IoDeleteDevice(devobj);
+    end_mounts_done(devobj, locked);
     if (dh)
         ZwClose(dh);
 
