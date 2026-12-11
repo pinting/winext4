@@ -19,6 +19,8 @@ NTKERNELAPI VOID NTAPI KeQuerySystemTimePrecise(PLARGE_INTEGER CurrentTime);
 #define NOMEM_TRIES         10      /* allocations and reads */
 #define NOMEM_TRIES_WRITE   200     /* writes and flushes: 2 s */
 #define NOMEM_ALLOC_MAX     (64 * 1024)
+#define VERIFY_WAIT_MS      100
+#define VERIFY_TRIES        10
 
 static bool no_memory(NTSTATUS st) {
     return st == STATUS_INSUFFICIENT_RESOURCES || st == STATUS_WORKING_SET_QUOTA || st == STATUS_NO_MEMORY ||
@@ -467,7 +469,7 @@ int e4_os_flush(void* dev) {
     NTSTATUS st;
     PIO_STACK_LOCATION sp;
     LONG64 t0 = e4_perf_now();
-    ULONG tries = 0;
+    ULONG tries = 0, verify_tries = 0;
 
 again:
     irp = IoAllocateIrp(d->target->StackSize, FALSE);
@@ -491,6 +493,13 @@ again:
     IoFreeIrp(irp);
     if (nomem_retry(st, true, &tries))
         goto again;
+    /* Windows' disk driver answers so for a removable disk (a USB stick) that let a request
+     * time out. Reads and writes override it (SL_OVERRIDE_VERIFY_VOLUME: the disk driver then
+     * tries again by itself), but a flush can't: it's only to be sent again. */
+    if (st == STATUS_VERIFY_REQUIRED && verify_tries++ < VERIFY_TRIES) {
+        e4_os_sleep_ms(VERIFY_WAIT_MS);
+        goto again;
+    }
     e4_perf_add(&g_e4.dev_count[2], &g_e4.dev_ticks[2], t0);
     /* devices without a cache may not implement flushing */
     if (!NT_SUCCESS(st) && st != STATUS_INVALID_DEVICE_REQUEST && st != STATUS_NOT_SUPPORTED) {
