@@ -56,22 +56,30 @@ typedef struct {
 } power_caps;
 C_ASSERT(sizeof(power_caps) == 76);
 
-/* whether Windows can write a hibernation file now; if we can't tell, assume it can */
+/* whether Windows can write a hibernation file now; if we can't tell, assume it can. (No
+ * allocation: one that fails, under memory pressure or Driver Verifier's low-resources
+ * simulation, turned every mount read-only.) */
 bool e4_hibernation_on(void) {
-    power_caps* caps = e4_zalloc(NonPagedPoolNx, sizeof(*caps));
+    power_caps caps;
     NTSTATUS Status;
-    bool res;
+    ULONG tries = 0;
 
-    if (!caps)
+    for (;;) {
+        RtlZeroMemory(&caps, sizeof(caps));
+        Status = ZwPowerInformation(SystemPowerCapabilities, NULL, 0, &caps, sizeof(caps));
+        if (NT_SUCCESS(Status) || (Status != STATUS_INSUFFICIENT_RESOURCES && Status != STATUS_NO_MEMORY) ||
+            KeGetCurrentIrql() != PASSIVE_LEVEL || tries++ >= 10)
+            break;
+        e4_os_sleep_ms(10);
+    }
+    if (!NT_SUCCESS(Status)) {
+        WARN("can't tell whether hibernation is on (0x%08lx): taken as on\n", Status);
         return true;
-    Status = ZwPowerInformation(SystemPowerCapabilities, NULL, 0, caps, sizeof(*caps));
-    res = !NT_SUCCESS(Status) ||
-          (caps->SystemS4 &&
-           (caps->HiberFilePresent ||
+    }
+    return caps.SystemS4 &&
+           (caps.HiberFilePresent ||
             /* early in the boot the file isn't there yet */
-            e4_reg_dword_at(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Power", L"HibernateEnabled", 0) != 0));
-    e4_free(caps);
-    return res;
+            e4_reg_dword_at(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Power", L"HibernateEnabled", 0) != 0);
 }
 
 /* A mount begins; false: not now. Every true is followed by e4_power_mount_end. */
