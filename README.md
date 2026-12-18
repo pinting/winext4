@@ -127,7 +127,9 @@ into one folder on the Windows machine (for example `C:\winext4`).
    This copies `winext4.sys`, `winext4.inf`, and `uninstall-winext4.bat` to `C:\opt\bin`,
    adds `C:\opt\bin` to the system `PATH` if not already present, and installs `winext4.inf`
    (copying `winext4.sys` to `C:\Windows\System32\drivers` and registering the boot-start
-   file system driver).
+   file system driver). Only administrators may change `C:\opt\bin`, nor rename `C:\opt`:
+   the installer sets that, and stops if it finds a file there that an administrator didn't put
+   there.
 7. Restart Windows so the driver comes up the way it will on every later boot (the test
    suite does the same). After the restart, `sc query winext4` shows the driver as `RUNNING`
    and ext4 partitions get drive letters when they are attached.
