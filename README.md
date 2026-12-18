@@ -10,11 +10,6 @@
 >
 > Everything is provided as is, with no warranty of any kind!
 > It may corrupt your file system! Use at your own risk!
-> As far as the law allows, the authors aren't liable for any damage or
-> loss that comes from using it, data loss included.
-> Not affiliated with or endorsed by any company mentioned here.
-
-![Opening a LUKS2 disk containing an ext4 file system on Windows with WinLUKS and WinExt4](screenshot.png)
 
 WinExt4 reads and writes Linux ext4 (as well as ext2 and ext3) file systems on Windows 10
 and 11 (x64). Plug in a disk with an ext4 partition and it gets a drive letter like any
