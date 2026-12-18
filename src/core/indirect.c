@@ -214,7 +214,8 @@ int e4_ind_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
     uint32_t got;
     err = e4_new_blocks(h, in, goal, n, false, &pblk, &got);
     if (!err && pblk + got > 0x100000000ull) {
-        e4_free_blocks(h, in, pblk, got);
+        if (e4_free_blocks(h, in, pblk, got))
+            e4_write_failed(fs, E4_ERR_NOSPC, "giving back blocks a block map can't hold");
         err = E4_ERR_NOSPC; /* block maps hold 32-bit block numbers */
     }
     if (!err) {

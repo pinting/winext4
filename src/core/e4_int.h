@@ -184,6 +184,8 @@ struct e4_fs {
     uint64_t reserved_clusters; /* promised to files that grew in the cache (delayed allocation) */
     uint8_t **pend[3];          /* per group: clusters freed by a transaction that may still be replayed
                                  * (running, committing, the one left in the log) */
+    uint8_t *pend_all[3];       /* per generation, a bit per group: all its clusters wait (no memory
+                                 * was there for its map: e4_tx_pending_free) */
     uint32_t last_group;        /* where the last new file went */
     uint32_t next_generation;
 
@@ -407,6 +409,7 @@ struct e4_tx {
     struct e4_fs *fs;
     uint32_t credits;
     uint32_t tid;
+    uint32_t dirtied;           /* buffers it has changed (e4_tx_end_err) */
 };
 
 /* starts a handle for an operation that changes at most credits blocks */
@@ -414,6 +417,11 @@ int e4_tx_begin(struct e4_fs *fs, uint32_t credits, struct e4_tx *h);
 /* the buffer's contents changed (or will before the handle ends) */
 int e4_tx_dirty(struct e4_tx *h, struct e4_buf *b);
 int e4_tx_end(struct e4_tx *h);
+/* ends the handle of an operation that ended with err, and returns err or the end's error:
+ * an operation that fails without memory, on an I/O error or on damage after changing
+ * buffers leaves its half-done change in the running transaction, which must then never
+ * be committed: the volume becomes read-only (Linux's journal abort) */
+int e4_tx_end_err(struct e4_tx *h, int err);
 /* remembers clusters freed by the running transaction: not reused before it commits */
 int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t count);
 bool e4_tx_unclean(struct e4_fs *fs);

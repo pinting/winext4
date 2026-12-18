@@ -64,7 +64,19 @@ static void dir_link_dec(struct e4_inode *dir) {
 }
 
 /* a symlink's target: in i_block when it fits (a fast symlink), else in a block */
-static int write_target(struct e4_tx *h, struct e4_inode *in, const char *target, unsigned tlen) {
+/* a slow symlink's block, got before the transaction changes anything (NULL: none needed, or
+ * no memory) */
+static uint8_t *target_block(struct e4_fs *fs, const char *target, unsigned tlen) {
+    if (tlen < sizeof(((struct e4_inode_raw *)0)->i_block))
+        return NULL;
+    uint8_t *blk = e4_os_zalloc(fs->block_size);
+    if (blk)
+        e4_memcpy(blk, target, tlen);
+    return blk;
+}
+
+/* blk: target_block's */
+static int write_target(struct e4_tx *h, struct e4_inode *in, const char *target, unsigned tlen, const uint8_t *blk) {
     struct e4_fs *fs = in->fs;
     struct e4_inode_raw *r = e4_raw(in);
     if (tlen < sizeof(r->i_block)) {
@@ -77,16 +89,8 @@ static int write_target(struct e4_tx *h, struct e4_inode *in, const char *target
     struct e4_map m;
     e4_inode_set_size(in, tlen); /* a slow symlink from now on */
     int err = e4_map_alloc(h, in, 0, 1, false, &m);
-    if (!err) {
-        uint8_t *blk = e4_os_zalloc(fs->block_size);
-        if (!blk)
-            err = E4_ERR_NOMEM;
-        else {
-            e4_memcpy(blk, target, tlen);
-            err = e4_dev_write(fs, m.pblk, 1, blk, 0);
-            e4_os_free(blk);
-        }
-    }
+    if (!err)
+        err = e4_dev_write(fs, m.pblk, 1, blk, 0);
     return err;
 }
 
@@ -114,11 +118,17 @@ int e4_create(struct e4_inode *dir, const char *name, unsigned len, const struct
     if (err != E4_ERR_NOENT)
         return err ? err : E4_ERR_EXIST;
 
+    uint8_t *tblk = NULL;
+    if (type == E4_S_IFLNK && !(tblk = target_block(fs, a->target, a->target_len)) &&
+        a->target_len >= sizeof(e4_raw(dir)->i_block))
+        return E4_ERR_NOMEM;
     bool nospc_retried = false;
 retry_create:
     err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
-    if (err)
+    if (err) {
+        e4_os_free(tblk);
         return err;
+    }
     err = e4_inode_new(&h, dir, a->mode, a->uid, a->gid, &in);
     if (err)
         goto out;
@@ -130,7 +140,7 @@ retry_create:
         break;
     case E4_S_IFLNK:
         e4_inode_set_links(in, 1);
-        err = write_target(&h, in, a->target, a->target_len);
+        err = write_target(&h, in, a->target, a->target_len, tblk);
         break;
     case E4_S_IFCHR:
     case E4_S_IFBLK:
@@ -160,10 +170,8 @@ retry_create:
         dir_link_inc(dir);
     e4_inode_touch(dir, E4_T_MTIME | E4_T_CTIME);
     err = e4_inode_write(&h, dir);
-out:;
-    int e2 = e4_tx_end(&h);
-    if (!err)
-        err = e2;
+out:
+    err = e4_tx_end_err(&h, err);
     if (err) {
         e4_iput(in);
         in = NULL;
@@ -172,8 +180,10 @@ out:;
             if (!e4_release_frees(fs))
                 goto retry_create;
         }
+        e4_os_free(tblk);
         return err;
     }
+    e4_os_free(tblk);
     *out = in;
     return 0;
 }
@@ -211,8 +221,7 @@ int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inod
         e4_inode_touch(dir, E4_T_MTIME | E4_T_CTIME);
         err = e4_inode_write(&h, dir);
     }
-    int e2 = e4_tx_end(&h);
-    return err ? err : e2;
+    return e4_tx_end_err(&h, err);
 }
 
 /* one name of in less; at zero it becomes an orphan until its last reference goes */
@@ -265,8 +274,7 @@ int e4_unlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_in
         e4_inode_touch(dir, E4_T_MTIME | E4_T_CTIME);
         err = e4_inode_write(&h, dir);
     }
-    int e2 = e4_tx_end(&h);
-    return err ? err : e2;
+    return e4_tx_end_err(&h, err);
 }
 
 /* whether dir is anc or below it (walking ".." up to the root) */
@@ -409,8 +417,7 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
         e4_inode_touch(ndir, E4_T_MTIME | E4_T_CTIME);
         err = e4_inode_write(&h, ndir);
     }
-    int e2 = e4_tx_end(&h);
-    return err ? err : e2;
+    return e4_tx_end_err(&h, err);
 }
 
 /* flags users may change (Linux: EXT4_FL_USER_MODIFIABLE, without the ones this driver
@@ -452,10 +459,8 @@ int e4_setattr(struct e4_inode *in, const struct e4_setattr *sa) {
         err = e4_quota_prepare(&h, uid, gid, pid);
         if (!err)
             err = e4_quota_transfer(in, uid, gid, pid);
-        if (err) {
-            e4_tx_end(&h);
-            return err;
-        }
+        if (err)
+            return e4_tx_end_err(&h, err);
         r->i_uid = (uint16_t)uid;
         r->i_uid_high = (uint16_t)(uid >> 16);
         r->i_gid = (uint16_t)gid;
@@ -478,8 +483,7 @@ int e4_setattr(struct e4_inode *in, const struct e4_setattr *sa) {
     else if (sa->mask & ~(E4_SET_ATIME | E4_SET_MTIME | E4_SET_CRTIME))
         e4_inode_touch(in, E4_T_CTIME);
     err = e4_inode_write(&h, in);
-    int e2 = e4_tx_end(&h);
-    return err ? err : e2;
+    return e4_tx_end_err(&h, err);
 }
 
 int e4_tick(struct e4_fs *fs) {
@@ -529,16 +533,22 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     if (err)
         return err;
     struct e4_tx h;
+    uint8_t *tblk = target_block(fs, target, tlen);
+    if (!tblk && tlen >= sizeof(e4_raw(in)->i_block))
+        return E4_ERR_NOMEM;
     /* a directory is gone before the target's block is there: that one must not be missing */
     if (was_dir) {
         err = e4_reserve_clusters(fs, 4);
-        if (err)
+        if (err) {
+            e4_os_free(tblk);
             return err;
+        }
     }
     err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
     if (err) {
         if (was_dir)
             e4_unreserve_clusters(fs, 4);
+        e4_os_free(tblk);
         return err;
     }
     if (was_dir) {
@@ -564,15 +574,18 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
         e4_raw(in)->i_mode = in->mode;
         if (was_dir)
             e4_unreserve_clusters(fs, 4);
-        err = write_target(&h, in, target, tlen);
+        err = write_target(&h, in, target, tlen, tblk);
         if (err && was_dir) {
             /* (the last block went to someone else after all) an empty file: not what was
              * asked for, but not a directory without blocks either */
             in->mode = (uint16_t)(E4_S_IFREG | 0644);
             e4_raw(in)->i_mode = in->mode;
             e4_inode_set_size(in, 0);
-            e4_inode_write(&h, in);
-            e4_dir_set(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
+            int e = e4_inode_write(&h, in);
+            if (!e)
+                e = e4_dir_set(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
+            if (e)
+                err = e; /* (a half-done change: e4_tx_end_err) */
         }
     } else if (was_dir)
         e4_unreserve_clusters(fs, 4);
@@ -582,6 +595,6 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     }
     if (!err)
         err = e4_dir_set(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
-    int e2 = e4_tx_end(&h);
-    return err ? err : e2;
+    e4_os_free(tblk);
+    return e4_tx_end_err(&h, err);
 }

@@ -106,6 +106,18 @@ void e4_bc_shrink(struct e4_fs *fs, bool all) {
     e4_os_mutex_unlock(fs->bc.lock);
 }
 
+/* takes the least recently used buffer nobody uses off the cache, for reuse; bc->lock held */
+static struct e4_buf *recycle(struct e4_bcache *bc) {
+    for (struct e4_buf *b = bc->lru.lru_next; b != &bc->lru; b = b->lru_next) {
+        if (b->refs || (e4_buf_flags(b) & (E4_BUF_DIRTY | E4_BUF_PINNED)))
+            continue;
+        lru_del(b);
+        unhash(bc, b);
+        return b;
+    }
+    return NULL;
+}
+
 /* finds or creates the buffer, referenced */
 static int lookup(struct e4_fs *fs, uint64_t blk, struct e4_buf **out) {
     struct e4_bcache *bc = &fs->bc;
@@ -141,8 +153,16 @@ static int lookup(struct e4_fs *fs, uint64_t blk, struct e4_buf **out) {
         /* allocate buffer header + block payload together outside the lock, then look again */
         size_t hdr = (sizeof(*nb) + 15u) & ~(size_t)15u;
         nb = e4_os_alloc(hdr + fs->block_size);
-        if (!nb)
-            return E4_ERR_NOMEM;
+        if (!nb) {
+            /* no memory: a block nobody uses makes room, so that reading metadata in the
+             * middle of an operation fails only when the whole cache is in use (Linux's
+             * buffer allocations there don't fail) */
+            e4_os_mutex_lock(bc->lock);
+            nb = recycle(bc);
+            e4_os_mutex_unlock(bc->lock);
+            if (!nb)
+                return E4_ERR_NOMEM;
+        }
         e4_memset(nb, 0, sizeof(*nb));
         nb->data = (uint8_t *)nb + hdr;
         nb->blk = blk;

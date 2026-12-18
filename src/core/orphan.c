@@ -251,11 +251,10 @@ static int finish(struct e4_fs *fs, struct e4_inode *in) {
     err = e4_tx_begin(fs, 8, &h);
     if (err)
         return err;
-    err = e4_orphan_del(&h, in);
-    int e2 = e4_tx_end(&h);
+    err = e4_tx_end_err(&h, e4_orphan_del(&h, in));
     if (!err)
         E4_LOG("orphan inode %u truncated to %llu bytes", in->ino, (unsigned long long)in->size);
-    return err ? err : e2;
+    return err;
 }
 
 int e4_orphan_recover(struct e4_fs *fs) {
@@ -307,9 +306,7 @@ int e4_orphan_recover(struct e4_fs *fs) {
             if (!err) {
                 err = of_set(&h, s, 0);
                 fs->orphan_used[s >> 3] &= (uint8_t)~(1u << (s & 7));
-                int e2 = e4_tx_end(&h);
-                if (!err)
-                    err = e2;
+                err = e4_tx_end_err(&h, err);
             }
             continue;
         }

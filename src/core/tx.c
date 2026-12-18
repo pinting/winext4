@@ -30,6 +30,7 @@ struct e4_txn {
     uint32_t resv;              /* the credits of its open handles */
     uint32_t *pend_groups;      /* groups with clusters freed by this transaction */
     uint32_t npend, pend_cap;
+    uint32_t nall;              /* groups it holds back whole (fs->pend_all[pidx]) */
 };
 
 struct e4_jwriter {
@@ -75,6 +76,9 @@ int e4_tx_init(struct e4_fs *fs) {
     fs->pend[2] = e4_os_zalloc(fs->groups * sizeof(uint8_t *));
     if (!fs->pend[0] || !fs->pend[1] || !fs->pend[2])
         return E4_ERR_NOMEM;
+    for (int k = 0; k < 3; k++)
+        if (!(fs->pend_all[k] = e4_os_zalloc((fs->groups + 7) / 8)))
+            return E4_ERR_NOMEM;
     if (!fs->commit_ms)
         fs->commit_ms = 5000;
     /* without a journal: keep transactions to a few MiB of metadata */
@@ -134,6 +138,10 @@ static void release_pending(struct e4_fs *fs, struct e4_txn *t) {
         p[g] = NULL;
     }
     t->npend = 0;
+    if (t->nall) {
+        e4_memset(fs->pend_all[t->pidx], 0, (fs->groups + 7) / 8);
+        t->nall = 0;
+    }
 }
 
 void e4_tx_free(struct e4_fs *fs) {
@@ -159,13 +167,16 @@ void e4_tx_free(struct e4_fs *fs) {
         e4_os_free(fs->jw->held);
         fs->jw->held = NULL;
     }
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < 3; k++) {
         if (fs->pend[k]) {
             for (uint32_t g = 0; g < fs->groups; g++)
                 e4_os_free(fs->pend[k][g]);
             e4_os_free(fs->pend[k]);
             fs->pend[k] = NULL;
         }
+        e4_os_free(fs->pend_all[k]);
+        fs->pend_all[k] = NULL;
+    }
     if (fs->tx_lock)
         e4_os_lock_free(fs->tx_lock);
     if (fs->commit_lock)
@@ -191,6 +202,7 @@ int e4_write_failed(struct e4_fs *fs, int err, const char *what) {
 int e4_tx_begin(struct e4_fs *fs, uint32_t credits, struct e4_tx *h) {
     h->fs = fs;
     h->credits = credits;
+    h->dirtied = 0;
     if (fs->readonly)
         return E4_ERR_ROFS;
     for (;;) {
@@ -225,6 +237,7 @@ int e4_tx_begin(struct e4_fs *fs, uint32_t credits, struct e4_tx *h) {
 
 int e4_tx_dirty(struct e4_tx *h, struct e4_buf *b) {
     struct e4_fs *fs = h->fs;
+    h->dirtied++;
     e4_os_lock_excl(fs->txlist_lock);
     struct e4_txn *t = fs->running;
     if (b->tx_tid != t->tid) {
@@ -251,20 +264,29 @@ int e4_tx_end(struct e4_tx *h) {
     return 0;
 }
 
+int e4_tx_end_err(struct e4_tx *h, int err) {
+    /* other errors (no space, a name that exists...) come before any change, or after
+     * complete steps */
+    if (h->dirtied && (err == E4_ERR_NOMEM || err == E4_ERR_IO || err == E4_ERR_CORRUPT))
+        e4_write_failed(h->fs, err, "an operation that had changed metadata");
+    int e2 = e4_tx_end(h);
+    return err ? err : e2;
+}
+
 int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t count) {
     struct e4_fs *fs = h->fs;
     int err = 0;
     e4_os_lock_excl(fs->txlist_lock);
     struct e4_txn *t = fs->running;
     uint8_t **p = fs->pend[t->pidx];
+    if (fs->pend_all[t->pidx][group >> 3] & (1u << (group & 7)))
+        goto out; /* the whole group waits already */
     if (!p[group]) {
         if (t->npend == t->pend_cap) {
             uint32_t nc = t->pend_cap ? t->pend_cap * 2 : 16;
             uint32_t *ng = e4_os_alloc(nc * sizeof(*ng));
-            if (!ng) {
-                err = E4_ERR_NOMEM;
-                goto out;
-            }
+            if (!ng)
+                goto whole;
             if (t->npend)
                 e4_memcpy(ng, t->pend_groups, t->npend * sizeof(*ng));
             e4_os_free(t->pend_groups);
@@ -272,14 +294,19 @@ int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t
             t->pend_cap = nc;
         }
         p[group] = e4_os_zalloc((fs->clusters_per_group + 7) / 8);
-        if (!p[group]) {
-            err = E4_ERR_NOMEM;
-            goto out;
-        }
+        if (!p[group])
+            goto whole;
         t->pend_groups[t->npend++] = group;
     }
     for (uint32_t i = first; i < first + count && i < fs->clusters_per_group; i++)
         p[group][i >> 3] |= (uint8_t)(1u << (i & 7));
+    goto out;
+whole:
+    /* no memory for the group's map: none of its free clusters is reused while this
+     * transaction may be replayed (so freeing, done halfway in an operation, doesn't fail;
+     * they aren't discarded either) */
+    fs->pend_all[t->pidx][group >> 3] |= (uint8_t)(1u << (group & 7));
+    t->nall++;
 out:
     e4_os_unlock(fs->txlist_lock);
     return err;
@@ -293,7 +320,7 @@ bool e4_tx_is_pending(struct e4_fs *fs, uint32_t group, uint32_t cluster) {
     e4_os_lock_shared(fs->txlist_lock);
     for (int k = 0; k < 3 && !r; k++) {
         const uint8_t *m = fs->pend[k][group];
-        if (m && (m[cluster >> 3] & (1u << (cluster & 7))))
+        if ((m && (m[cluster >> 3] & (1u << (cluster & 7)))) || (fs->pend_all[k][group >> 3] & (1u << (group & 7))))
             r = true;
     }
     e4_os_unlock(fs->txlist_lock);
@@ -719,7 +746,7 @@ int e4_commit(struct e4_fs *fs) {
         /* quota slots for ids that had none, in the transaction about to close (a
          * handle that ignores the size limit: this may run from e4_tx_begin) */
         e4_os_lock_shared(fs->tx_lock);
-        struct e4_tx ph = {fs, 64, fs->running->tid};
+        struct e4_tx ph = {fs, 64, fs->running->tid, 0};
         err = e4_quota_prepare_pending(&ph);
         e4_os_unlock(fs->tx_lock);
         if (err == E4_ERR_NOMEM)
@@ -740,6 +767,13 @@ int e4_commit(struct e4_fs *fs) {
     }
     e4_os_lock_excl(fs->tx_lock);
     t = fs->running;
+    if (fs->write_error) {
+        /* a handle that ended meanwhile left a half-done change in it (e4_tx_end_err) */
+        e4_os_unlock(fs->tx_lock);
+        e4_os_unlock(fs->commit_lock);
+        e4_os_free(next);
+        return E4_ERR_IO;
+    }
     if (t->nbufs == 0 && !__atomic_load_n(&fs->sb_dirty, __ATOMIC_RELAXED)) {
         __atomic_store_n(&fs->last_commit_ms, e4_os_ticks_ms(), __ATOMIC_RELAXED);
         e4_os_unlock(fs->tx_lock);
@@ -747,7 +781,7 @@ int e4_commit(struct e4_fs *fs) {
         e4_os_free(next);
         return 0;
     }
-    struct e4_tx h = {fs, 1, t->tid};
+    struct e4_tx h = {fs, 1, t->tid, 0};
     err = super_to_buffer(fs, &h);
     if (!err) {
         fr = e4_os_zalloc((size_t)t->nbufs * sizeof(*fr));
@@ -919,7 +953,8 @@ bool e4_frees_pending(struct e4_fs *fs) {
     if (!fs->pend[0] || !fs->running)
         return false;
     e4_os_lock_shared(fs->txlist_lock);
-    r = fs->running->npend || (fs->jw && fs->jw->held && fs->jw->held->npend);
+    r = fs->running->npend || fs->running->nall ||
+        (fs->jw && fs->jw->held && (fs->jw->held->npend || fs->jw->held->nall));
     e4_os_unlock(fs->txlist_lock);
     return r;
 }

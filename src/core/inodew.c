@@ -158,16 +158,26 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     uint32_t ino;
     int err;
 
-    err = e4_new_inode_nr(h, dir, (mode & E4_S_IFMT) == E4_S_IFDIR, &ino);
-    if (err)
-        return err;
+    /* the memory first: after the number is taken, a failure leaves a change to undo */
     in = e4_os_zalloc(sizeof(*in));
     if (!in)
-        goto nomem;
+        return E4_ERR_NOMEM;
     in->raw = e4_os_zalloc(e4_max(fs->inode_size, (uint32_t)sizeof(struct e4_inode_raw)));
     in->lock = e4_os_lock_new();
-    if (!in->raw || !in->lock)
-        goto nomem;
+    if (!in->raw || !in->lock) {
+        if (in->lock)
+            e4_os_lock_free(in->lock);
+        e4_os_free(in->raw);
+        e4_os_free(in);
+        return E4_ERR_NOMEM;
+    }
+    err = e4_new_inode_nr(h, dir, (mode & E4_S_IFMT) == E4_S_IFDIR, &ino);
+    if (err) {
+        e4_os_lock_free(in->lock);
+        e4_os_free(in->raw);
+        e4_os_free(in);
+        return err;
+    }
     in->fs = fs;
     in->ino = ino;
     in->refs = 1;
@@ -231,25 +241,20 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     }
     *out = in;
     return 0;
-nomem:
-    if (in) {
-        if (in->lock)
-            e4_os_lock_free(in->lock);
-        e4_os_free(in->raw);
-        e4_os_free(in);
-    }
-    e4_free_inode_nr(h, ino, (mode & E4_S_IFMT) == E4_S_IFDIR);
-    return E4_ERR_NOMEM;
 }
 
-/* gives up a new inode inside the handle that made it (it never got a name) */
+/* gives up a new inode inside the handle that made it (it never got a name); if that
+ * fails, the handle's changes must not be committed: the volume becomes read-only */
 void e4_inode_discard(struct e4_tx *h, struct e4_inode *in) {
     uint32_t budget = 1u << 20;
+    int err = 0;
     if ((in->flags & E4_EXTENTS_FL) && !(in->flags & E4_INLINE_DATA_FL) && !e4_fast_symlink(in))
-        e4_ext_remove(h, in, 0, UINT32_MAX, false, &budget);
+        err = e4_ext_remove(h, in, 0, UINT32_MAX, false, &budget);
     else if (e4_is_reg(in) || e4_is_dir(in))
-        e4_ind_remove(h, in, 0, UINT32_MAX, &budget);
-    e4_xattr_delete_inode(h, in);
+        err = e4_ind_remove(h, in, 0, UINT32_MAX, &budget);
+    int e = e4_xattr_delete_inode(h, in);
+    if (!err)
+        err = e;
     e4_raw(in)->i_links_count = 0;
     int64_t s;
     uint32_t ns;
@@ -257,9 +262,15 @@ void e4_inode_discard(struct e4_tx *h, struct e4_inode *in) {
     e4_raw(in)->i_dtime = (uint32_t)s;
     in->size = 0;
     in->dying = true; /* iput only frees the memory */
-    e4_inode_write(h, in);
+    e = e4_inode_write(h, in);
+    if (!err)
+        err = e;
     e4_quota_charge(in, 0, -1);
-    e4_free_inode_nr(h, in->ino, e4_is_dir(in));
+    e = e4_free_inode_nr(h, in->ino, e4_is_dir(in));
+    if (!err)
+        err = e;
+    if (err)
+        e4_write_failed(h->fs, err > 0 ? E4_ERR_CORRUPT : err, "giving up a new inode");
     e4_iput(in);
 }
 
@@ -303,6 +314,5 @@ int e4_inode_evict(struct e4_inode *in) {
         e4_quota_charge(in, 0, -1);
         err = e4_free_inode_nr(&h, in->ino, e4_is_dir(in));
     }
-    int e2 = e4_tx_end(&h);
-    return err ? err : e2;
+    return e4_tx_end_err(&h, err);
 }

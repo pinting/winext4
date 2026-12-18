@@ -160,8 +160,14 @@ int e4_map_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
         err = e4_ext_remove(h, in, lblk, lblk + n, true, &budget);
         if (err > 0)
             err = E4_ERR_CORRUPT;
-        if (!err)
+        if (!err) {
             err = e4_ext_insert(h, in, lblk, p, n, false);
+            /* (no room for the new extent: no space for a tree block, or no memory) the
+             * blocks go back as they were, into the place the removal left, or else this
+             * operation's changes must not be committed */
+            if (err && e4_ext_insert(h, in, lblk, p, n, true))
+                e4_write_failed(in->fs, err, "converting unwritten blocks");
+        }
         if (err)
             return err;
         m->len = n;
@@ -187,10 +193,9 @@ int e4_free_range(struct e4_inode *in, uint32_t from, uint32_t to) {
             rc = e4_ind_remove(&h, in, from, to, &budget);
         else
             rc = e4_ext_remove(&h, in, from, to, false, &budget);
-        err = rc < 0 ? rc : e4_inode_write(&h, in);
-        int e2 = e4_tx_end(&h);
-        if (err || e2)
-            return err ? err : e2;
+        err = e4_tx_end_err(&h, rc < 0 ? rc : e4_inode_write(&h, in));
+        if (err)
+            return err;
     } while (rc > 0);
     return 0;
 }
@@ -220,9 +225,12 @@ static int write_blocks(struct e4_fs *fs, uint64_t pblk, uint32_t n, const uint8
     return write_blocks_flags(fs, pblk, n, src, bounce, 0);
 }
 
-/* one block partly replaced: the rest is the old contents (keep_old) or zeros */
-static int write_partial(struct e4_fs *fs, uint64_t pblk, uint32_t at, const uint8_t *src, uint32_t n, bool keep_old) {
-    uint8_t *blk = e4_os_alloc(fs->block_size);
+/* one block partly replaced: the rest is the old contents (keep_old) or zeros; in scratch,
+ * a block's worth of memory, or NULL (inside a transaction a failure is a change to undo:
+ * there the caller gets the memory before it) */
+static int write_partial(struct e4_fs *fs, uint64_t pblk, uint32_t at, const uint8_t *src, uint32_t n, bool keep_old,
+                         uint8_t *scratch) {
+    uint8_t *blk = scratch ? scratch : e4_os_alloc(fs->block_size);
     int err = 0;
     if (!blk)
         return E4_ERR_NOMEM;
@@ -237,13 +245,14 @@ static int write_partial(struct e4_fs *fs, uint64_t pblk, uint32_t at, const uin
             e4_memset(blk + at, 0, n);
         err = e4_dev_write(fs, pblk, 1, blk, 0);
     }
-    e4_os_free(blk);
+    if (!scratch)
+        e4_os_free(blk);
     return err;
 }
 
 /* zeros [from, end of its block) if that block is mapped data: bytes past the end of a file
  * must read as zeros when it grows */
-static int zero_tail(struct e4_inode *in, uint64_t from) {
+static int zero_tail(struct e4_inode *in, uint64_t from, uint8_t *scratch) {
     struct e4_fs *fs = in->fs;
     uint32_t at = (uint32_t)(from & (fs->block_size - 1));
     if (!at || (in->flags & E4_INLINE_DATA_FL) || (from >> fs->block_bits) >= max_blocks(in))
@@ -252,7 +261,7 @@ static int zero_tail(struct e4_inode *in, uint64_t from) {
     int err = e4_bmap(in, (uint32_t)(from >> fs->block_bits), 1, &m);
     if (err || m.kind != E4_MAP_DATA)
         return err;
-    return write_partial(fs, m.pblk, at, NULL, fs->block_size - at, true);
+    return write_partial(fs, m.pblk, at, NULL, fs->block_size - at, true, scratch);
 }
 
 static int check_data_write(struct e4_inode *in) {
@@ -372,7 +381,7 @@ int e4_write_inplace(struct e4_inode *in, uint64_t off, const void *buf, size_t 
 int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, size_t *done) {
     struct e4_fs *fs = in->fs;
     const uint8_t *src = buf;
-    uint8_t *bounce = NULL;
+    uint8_t *bounce = NULL, *scratch = NULL;
     uint32_t bs = fs->block_size, mask = bs - 1;
     int err;
 
@@ -403,7 +412,7 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
                 err = 0;
                 if (at || n < bs) {
                     uint32_t k = (uint32_t)e4_min((size_t)(bs - at), n);
-                    err = write_partial(fs, pb, at, src, k, true);
+                    err = write_partial(fs, pb, at, src, k, true, scratch);
                     pos = k;
                     pb++;
                 }
@@ -414,7 +423,7 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
                     pb += full;
                 }
                 if (!err && pos < n)
-                    err = write_partial(fs, pb, 0, src + pos, (uint32_t)(n - pos), true);
+                    err = write_partial(fs, pb, 0, src + pos, (uint32_t)(n - pos), true, scratch);
                 if (err)
                     break;
                 src += n;
@@ -425,6 +434,18 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
             }
         }
 
+        /* the memory a chunk may need, before its transaction changes anything: partly
+         * written blocks, whole blocks from an unaligned buffer */
+        if (!scratch && (at || ((off + len) & mask) || (off > in->size && (in->size & mask))) &&
+            !(scratch = e4_os_alloc(bs))) {
+            err = E4_ERR_NOMEM;
+            break;
+        }
+        if (!bounce && ((uintptr_t)(src + (at ? bs - at : 0)) & 7) && len >= (size_t)bs &&
+            !(bounce = e4_os_alloc((size_t)e4_max(1u, (64u << 10) >> fs->block_bits) << fs->block_bits))) {
+            err = E4_ERR_NOMEM;
+            break;
+        }
         struct e4_tx h;
         err = e4_tx_begin(fs, CHUNK_CREDITS, &h);
         if (err)
@@ -433,7 +454,7 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
             err = e4_inline_convert(&h, in);
         /* growing from inside a block: the old tail must be zeros */
         if (!err && off > in->size)
-            err = zero_tail(in, in->size);
+            err = zero_tail(in, in->size, scratch);
         bool fresh = false;
         if (!err) {
             err = e4_bmap(in, lblk, want, &m);
@@ -452,7 +473,7 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
             uint64_t pb = m.pblk;
             if (at || n < bs) {
                 uint32_t k = (uint32_t)e4_min((size_t)(bs - at), n);
-                err = write_partial(fs, pb, at, src, k, old);
+                err = write_partial(fs, pb, at, src, k, old, scratch);
                 pos = k;
                 pb++;
             }
@@ -463,7 +484,7 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
                 pb += full;
             }
             if (!err && pos < n)
-                err = write_partial(fs, pb, 0, src + pos, (uint32_t)(n - pos), old);
+                err = write_partial(fs, pb, 0, src + pos, (uint32_t)(n - pos), old, scratch);
             if (!err && m.kind == E4_MAP_UNWRITTEN) {
                 struct e4_map cm;
                 uint32_t touched = (uint32_t)(((uint64_t)at + n + mask) >> fs->block_bits);
@@ -474,9 +495,7 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
         if (!err && off + n > in->size)
             e4_inode_set_size(in, off + n);
         int e1 = n || fresh ? e4_inode_write(&h, in) : 0;
-        int e2 = e4_tx_end(&h);
-        if (!err)
-            err = e1 ? e1 : e2;
+        err = e4_tx_end_err(&h, err ? err : e1);
         if (err == E4_ERR_NOSPC && !nospc_retried && e4_frees_pending(fs)) {
             nospc_retried = true;
             if (!e4_release_frees(fs))
@@ -491,6 +510,7 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
         *done += n;
     }
     e4_os_free(bounce);
+    e4_os_free(scratch);
     return *done ? 0 : err;
 }
 
@@ -509,13 +529,19 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
     if (size && ((size - 1) >> fs->block_bits) >= max_blocks(in))
         return E4_ERR_FBIG;
     uint64_t old = in->size;
+    uint8_t *scratch = NULL; /* (zero_tail's, before the transaction changes anything) */
+    if ((e4_min(size, old) & (fs->block_size - 1)) && !(scratch = e4_os_alloc(fs->block_size)))
+        return E4_ERR_NOMEM;
     err = e4_tx_begin(fs, CHUNK_CREDITS, &h);
-    if (err)
+    if (err) {
+        e4_os_free(scratch);
         return err;
+    }
     if (in->flags & E4_INLINE_DATA_FL)
         err = e4_inline_convert(&h, in);
     if (!err)
-        err = zero_tail(in, e4_min(size, old));
+        err = zero_tail(in, e4_min(size, old), scratch);
+    e4_os_free(scratch);
     bool shrink = size < old;
     if (!err && shrink)
         err = e4_orphan_add(&h, in); /* a crash in the middle: the mount finishes it */
@@ -524,9 +550,9 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
         e4_inode_touch(in, E4_T_MTIME | E4_T_CTIME);
         err = e4_inode_write(&h, in);
     }
-    int e2 = e4_tx_end(&h);
-    if (err || e2)
-        return err ? err : e2;
+    err = e4_tx_end_err(&h, err);
+    if (err)
+        return err;
     if (!shrink)
         return 0;
     uint64_t from = (size + fs->block_size - 1) >> fs->block_bits;
@@ -539,8 +565,7 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
     if (err)
         return err;
     err = e4_orphan_del(&h, in);
-    e2 = e4_tx_end(&h);
-    return err ? err : e2;
+    return e4_tx_end_err(&h, err);
 }
 
 int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode) {
@@ -567,10 +592,9 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
         err = e4_tx_begin(fs, CHUNK_CREDITS, &h);
         if (err)
             return err;
-        err = e4_inline_convert(&h, in);
-        int e2 = e4_tx_end(&h);
-        if (err || e2)
-            return err ? err : e2;
+        err = e4_tx_end_err(&h, e4_inline_convert(&h, in));
+        if (err)
+            return err;
     }
     uint64_t end = off + len;
     if (mode & (E4_FALLOC_PUNCH | E4_FALLOC_ZERO)) {
@@ -591,7 +615,7 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
                 return err;
             if (m.kind == E4_MAP_DATA) {
                 err = write_partial(fs, m.pblk, (uint32_t)(part[k].s & mask), NULL, (uint32_t)(part[k].t - part[k].s),
-                                    true);
+                                    true, NULL);
                 if (err)
                     return err;
             }
@@ -609,6 +633,13 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
     uint8_t *zero = NULL;
     bool nospc_retried = false;
     while (lb < le) {
+        /* (before the transaction changes anything) */
+        if (!zero && block_mapped_only(in) &&
+            !(zero = e4_os_zalloc((size_t)CHUNK_BLOCKS << fs->block_bits > (1u << 20) ? (1u << 20)
+                                                                                     : (size_t)CHUNK_BLOCKS << fs->block_bits))) {
+            err = E4_ERR_NOMEM;
+            break;
+        }
         struct e4_tx h;
         err = e4_tx_begin(fs, CHUNK_CREDITS, &h);
         if (err)
@@ -619,11 +650,6 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
         if (!err && m.kind == E4_MAP_HOLE) {
             err = e4_map_alloc(&h, in, (uint32_t)lb, e4_min(m.len, want), !block_mapped_only(in), &m);
             if (!err && block_mapped_only(in)) {
-                if (!zero)
-                    zero = e4_os_zalloc((size_t)CHUNK_BLOCKS << fs->block_bits > (1u << 20) ? (1u << 20)
-                                                                                           : (size_t)CHUNK_BLOCKS << fs->block_bits);
-                if (!zero)
-                    err = E4_ERR_NOMEM;
                 uint32_t per = (1u << 20) >> fs->block_bits;
                 for (uint32_t i = 0; !err && i < m.len; i += per)
                     err = e4_dev_write(fs, m.pblk + i, e4_min(per, m.len - i), zero, 0);
@@ -634,9 +660,7 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
         if (!err && !(mode & E4_FALLOC_KEEP_SIZE) && grown > in->size)
             e4_inode_set_size(in, grown);
         int e1 = err ? 0 : e4_inode_write(&h, in);
-        int e2 = e4_tx_end(&h);
-        if (!err)
-            err = e1 ? e1 : e2;
+        err = e4_tx_end_err(&h, err ? err : e1);
         if (err == E4_ERR_NOSPC && !nospc_retried && e4_frees_pending(fs)) {
             nospc_retried = true;
             if (!e4_release_frees(fs))
@@ -673,9 +697,7 @@ int e4_mark_written(struct e4_inode *in, uint64_t off, uint64_t len) {
             if (!err)
                 n = e4_max(m.len, 1u);
             int e1 = err ? 0 : e4_inode_write(&h, in);
-            int e2 = e4_tx_end(&h);
-            if (!err)
-                err = e1 ? e1 : e2;
+            err = e4_tx_end_err(&h, err ? err : e1);
         }
         lb += n;
     }

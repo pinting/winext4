@@ -783,8 +783,8 @@ int e4_ext_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
     }
     err = e4_ext_insert(h, in, lblk, pblk, got, unwritten);
     if (err) {
-        if (!forced)
-            e4_free_blocks(h, in, pblk, got);
+        if (!forced && e4_free_blocks(h, in, pblk, got))
+            e4_write_failed(fs, err, "giving back blocks that couldn't be mapped");
         return err;
     }
     m->lblk = lblk;

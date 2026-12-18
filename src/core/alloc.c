@@ -318,6 +318,12 @@ static bool find_run(struct e4_fs *fs, uint32_t group, const uint8_t *bm, uint32
 
     if (fs->pend[0]) {
         e4_os_lock_shared(fs->txlist_lock);
+        uint8_t gbit = (uint8_t)(1u << (group & 7));
+        if ((fs->pend_all[0][group >> 3] | fs->pend_all[1][group >> 3] | fs->pend_all[2][group >> 3]) & gbit) {
+            /* every free cluster of the group waits (e4_tx_pending_free) */
+            e4_os_unlock(fs->txlist_lock);
+            return false;
+        }
         p0 = fs->pend[0][group];
         p1 = fs->pend[1][group];
         p2 = fs->pend[2][group];

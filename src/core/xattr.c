@@ -875,8 +875,7 @@ int e4_xattr_set(struct e4_inode *in, int index, const char *name, unsigned len,
         e4_inode_touch(in, E4_T_CTIME);
         err = e4_inode_write(&h, in);
     }
-    int e2 = e4_tx_end(&h);
-    return err ? err : e2;
+    return e4_tx_end_err(&h, err);
 }
 
 int e4_xattr_delete_inode(struct e4_tx *h, struct e4_inode *in) {
