@@ -260,6 +260,7 @@ static int finish(struct e4_fs *fs, struct e4_inode *in) {
 int e4_orphan_recover(struct e4_fs *fs) {
     int err = 0;
     unsigned n = 0;
+    bool left = false; /* orphans that couldn't be read now stay where they are */
 
     while (fs->sb.s_last_orphan && !err) {
         uint32_t ino = fs->sb.s_last_orphan;
@@ -272,8 +273,16 @@ int e4_orphan_recover(struct e4_fs *fs) {
         }
         struct e4_inode *in;
         err = e4_iget_flags(fs, ino, true, &in);
+        if (err == E4_ERR_NOMEM || err == E4_ERR_IO) {
+            /* no memory, an I/O error: the list stays for the next mount (dropped, its
+             * inodes would never be freed) */
+            E4_WARN("orphan inode %u can't be read now (%s): left for the next mount", ino, e4_strerror(err));
+            left = true;
+            err = 0;
+            break;
+        }
         if (err) {
-            E4_WARN("orphan inode %u can't be read (%s): orphan list dropped", ino, e4_strerror(err));
+            E4_WARN("orphan inode %u is damaged or free (%s): orphan list dropped", ino, e4_strerror(err));
             fs->sb.s_last_orphan = 0;
             __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
             err = 0;
@@ -299,7 +308,13 @@ int e4_orphan_recover(struct e4_fs *fs) {
         uint32_t ino = e4_le32(b->data + (s % fs->orphan_per_block) * 4);
         e4_brelse(b);
         struct e4_inode *in;
-        if (ino < fs->first_ino || ino > fs->inodes_count || e4_iget_flags(fs, ino, true, &in)) {
+        int ierr = ino < fs->first_ino || ino > fs->inodes_count ? E4_ERR_CORRUPT : e4_iget_flags(fs, ino, true, &in);
+        if (ierr == E4_ERR_NOMEM || ierr == E4_ERR_IO) {
+            E4_WARN("orphan inode %u can't be read now (%s): left for the next mount", ino, e4_strerror(ierr));
+            left = true;
+            continue;
+        }
+        if (ierr) {
             struct e4_tx h;
             E4_WARN("orphan file slot %u names a bad inode %u: cleared", s, ino);
             err = e4_tx_begin(fs, 4, &h);
@@ -315,7 +330,7 @@ int e4_orphan_recover(struct e4_fs *fs) {
         err = finish(fs, in);
         e4_iput(in);
     }
-    if (!err && (fs->sb.s_feature_ro_compat & E4_RO_COMPAT_ORPHAN_PRESENT)) {
+    if (!err && !left && (fs->sb.s_feature_ro_compat & E4_RO_COMPAT_ORPHAN_PRESENT)) {
         e4_os_lock_excl(fs->sb_lock);
         fs->sb.s_feature_ro_compat &= ~E4_RO_COMPAT_ORPHAN_PRESENT;
         __atomic_and_fetch(&fs->ro_compat, ~(uint32_t)E4_RO_COMPAT_ORPHAN_PRESENT, __ATOMIC_RELAXED);
