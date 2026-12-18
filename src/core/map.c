@@ -270,7 +270,9 @@ static int check_data_write(struct e4_inode *in) {
         return err;
     if (e4_is_dir(in))
         return E4_ERR_ISDIR;
-    if (!e4_is_reg(in) && !e4_is_lnk(in))
+    /* (a symlink's data is its target: written whole by e4_make_symlink, and changed in
+     * part it isn't one any more) */
+    if (!e4_is_reg(in))
         return E4_ERR_INVAL;
     if (in->flags & (E4_IMMUTABLE_FL | E4_VERITY_FL))
         return E4_ERR_PERM;
