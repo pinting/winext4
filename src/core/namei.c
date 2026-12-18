@@ -123,13 +123,23 @@ int e4_create(struct e4_inode *dir, const char *name, unsigned len, const struct
         a->target_len >= sizeof(e4_raw(dir)->i_block))
         return E4_ERR_NOMEM;
     bool nospc_retried = false;
-retry_create:
+retry_create:;
+    struct e4_inode *mem = e4_inode_mem(fs); /* (before the transaction changes anything) */
+    if (!mem) {
+        e4_os_free(tblk);
+        return E4_ERR_NOMEM;
+    }
     err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
     if (err) {
+        e4_inode_mem_free(mem);
         e4_os_free(tblk);
         return err;
     }
-    err = e4_inode_new(&h, dir, a->mode, a->uid, a->gid, &in);
+    err = e4_dir_add_prepare(&h, dir);
+    if (err)
+        e4_inode_mem_free(mem);
+    else
+        err = e4_inode_new(&h, dir, a->mode, a->uid, a->gid, mem, &in);
     if (err)
         goto out;
     struct e4_inode_raw *r = e4_raw(in);
@@ -379,7 +389,9 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
     unsigned ft = e4_mode_to_ft(src->mode);
     if (recase) {
         /* remove first: both names fold to the same entry */
-        err = e4_dir_remove(&h, odir, oname, olen, NULL);
+        err = e4_dir_add_prepare(&h, ndir);
+        if (!err)
+            err = e4_dir_remove(&h, odir, oname, olen, NULL);
         if (!err) {
             err = e4_dir_add(&h, ndir, nname, nlen, src->ino, ft);
             if (err)

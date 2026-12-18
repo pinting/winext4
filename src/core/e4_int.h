@@ -463,8 +463,10 @@ void e4_inode_set_iblocks(struct e4_inode *in, uint64_t sectors);
 /* encodes the in-memory fields into raw and copies the inode into its table block */
 int e4_inode_write(struct e4_tx *h, struct e4_inode *in);
 /* a new inode (links 0) in the icache, referenced */
+struct e4_inode *e4_inode_mem(struct e4_fs *fs);
+void e4_inode_mem_free(struct e4_inode *in);
 int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t uid, uint32_t gid,
-                 struct e4_inode **out);
+                 struct e4_inode *mem, struct e4_inode **out);
 /* gives up a new inode inside the handle that made it; drops the reference */
 void e4_inode_discard(struct e4_tx *h, struct e4_inode *in);
 #define E4_T_ATIME  1
@@ -539,14 +541,18 @@ int e4_quota_transfer(struct e4_inode *in, uint32_t uid, uint32_t gid, uint32_t 
 int e4_quota_sync(struct e4_tx *h);
 
 /* xattr writing (xattr.c) */
-int e4_xattr_set_int(struct e4_tx *h, struct e4_inode *in, int index, const char *name, unsigned len,
-                     const void *value, size_t vlen, unsigned flags);
+struct e4_xattr_change;
+int e4_xattr_change_new(struct e4_inode *in, int index, const char *name, unsigned len, const void *value,
+                        size_t vlen, unsigned flags, struct e4_xattr_change **out);
+int e4_xattr_change_apply(struct e4_tx *h, struct e4_inode *in, struct e4_xattr_change *c);
+void e4_xattr_change_free(struct e4_xattr_change *c);
 /* drops the xattr block and EA inodes of a deleted inode */
 /* how many EA inodes in's attributes use (in its body and its block) */
 int64_t e4_xattr_ea_inode_refs(struct e4_inode *in);
 int e4_xattr_delete_inode(struct e4_tx *h, struct e4_inode *in);
 
 /* directory writing (dirw.c) */
+int e4_dir_add_prepare(struct e4_tx *h, struct e4_inode *dir);
 int e4_dir_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned len, uint32_t ino, unsigned type);
 int e4_dir_remove(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned len, uint32_t *ino);
 int e4_dir_set(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned len, uint32_t ino, unsigned type);

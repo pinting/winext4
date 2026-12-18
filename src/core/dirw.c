@@ -614,6 +614,12 @@ int e4_dir_inline_convert(struct e4_tx *h, struct e4_inode *dir) {
         err = E4_ERR_NOMEM;
         goto out;
     }
+    /* the inline data's attribute goes once the block is there: worked out now, before
+     * anything changes (NODATA: the data all fits in i_block) */
+    struct e4_xattr_change *xc = NULL;
+    err = e4_xattr_change_new(dir, E4_XATTR_INDEX_SYSTEM, E4_XATTR_INLINE_NAME, 4, NULL, 0, 0, &xc);
+    if (err == E4_ERR_NODATA)
+        err = 0;
     init_leaf(fs, blk);
     uint32_t size = leaf_size(fs), parent = e4_le32(data);
     struct e4_dirent *d = (void *)blk;
@@ -662,15 +668,13 @@ int e4_dir_inline_convert(struct e4_tx *h, struct e4_inode *dir) {
             __atomic_or_fetch(&b->flags, E4_BUF_VERIFIED, __ATOMIC_RELAXED);
             err = leaf_dirty(h, dir, b);
             e4_brelse(b);
-            if (!err) {
-                err = e4_xattr_set_int(h, dir, E4_XATTR_INDEX_SYSTEM, E4_XATTR_INLINE_NAME, 4, NULL, 0, 0);
-                if (err == E4_ERR_NODATA)
-                    err = 0;
-            }
+            if (!err && xc)
+                err = e4_xattr_change_apply(h, dir, xc);
             if (!err)
                 err = e4_inode_write(h, dir);
         }
     }
+    e4_xattr_change_free(xc);
     e4_os_free(blk);
 out:
     e4_os_free(data);
@@ -689,6 +693,16 @@ static int check_dir_write(struct e4_inode *dir) {
     if (dir->flags & E4_IMMUTABLE_FL)
         return E4_ERR_PERM;
     return 0;
+}
+
+/* what e4_dir_add would do first, for an operation to do before it changes anything else:
+ * an inline directory becomes a block one (a complete change by itself; e4_dir_add's
+ * conversion, after a new inode was made, would leave a half-done change if it failed) */
+int e4_dir_add_prepare(struct e4_tx *h, struct e4_inode *dir) {
+    int err = check_dir_write(dir);
+    if (err || !(dir->flags & E4_INLINE_DATA_FL))
+        return 0; /* (e4_dir_add says what is wrong) */
+    return e4_dir_inline_convert(h, dir);
 }
 
 int e4_dir_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned len, uint32_t ino, unsigned type) {

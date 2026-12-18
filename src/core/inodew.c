@@ -151,26 +151,41 @@ void e4_ext_init_root(struct e4_inode *in) {
     in->flags |= E4_EXTENTS_FL;
 }
 
+/* a new inode's memory, for e4_inode_new: got before a transaction changes anything */
+struct e4_inode *e4_inode_mem(struct e4_fs *fs) {
+    struct e4_inode *in = e4_os_zalloc(sizeof(*in));
+    if (!in)
+        return NULL;
+    in->raw = e4_os_zalloc(e4_max(fs->inode_size, (uint32_t)sizeof(struct e4_inode_raw)));
+    in->lock = e4_os_lock_new();
+    if (!in->raw || !in->lock) {
+        e4_inode_mem_free(in);
+        return NULL;
+    }
+    return in;
+}
+
+void e4_inode_mem_free(struct e4_inode *in) {
+    if (!in)
+        return;
+    if (in->lock)
+        e4_os_lock_free(in->lock);
+    e4_os_free(in->raw);
+    e4_os_free(in);
+}
+
+/* mem: from e4_inode_mem (taken, whatever happens), or NULL to get it here */
 int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t uid, uint32_t gid,
-                 struct e4_inode **out) {
+                 struct e4_inode *mem, struct e4_inode **out) {
     struct e4_fs *fs = h->fs;
     struct e4_inode *in;
     uint32_t ino;
     int err;
 
     /* the memory first: after the number is taken, a failure leaves a change to undo */
-    in = e4_os_zalloc(sizeof(*in));
+    in = mem ? mem : e4_inode_mem(fs);
     if (!in)
         return E4_ERR_NOMEM;
-    in->raw = e4_os_zalloc(e4_max(fs->inode_size, (uint32_t)sizeof(struct e4_inode_raw)));
-    in->lock = e4_os_lock_new();
-    if (!in->raw || !in->lock) {
-        if (in->lock)
-            e4_os_lock_free(in->lock);
-        e4_os_free(in->raw);
-        e4_os_free(in);
-        return E4_ERR_NOMEM;
-    }
     if (fs->inode_size > E4_GOOD_OLD_INODE_SIZE) {
         uint32_t want = e4_max((uint32_t)fs->want_extra_isize, 32u);
         want = e4_min(want, fs->inode_size - E4_GOOD_OLD_INODE_SIZE);
@@ -185,9 +200,7 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     if (!err)
         err = e4_new_inode_nr(h, dir, (mode & E4_S_IFMT) == E4_S_IFDIR, &ino);
     if (err) {
-        e4_os_lock_free(in->lock);
-        e4_os_free(in->raw);
-        e4_os_free(in);
+        e4_inode_mem_free(in);
         return err;
     }
     in->fs = fs;

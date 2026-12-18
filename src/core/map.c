@@ -283,6 +283,7 @@ static int check_data_write(struct e4_inode *in) {
 
 int e4_inline_convert(struct e4_tx *h, struct e4_inode *in) {
     struct e4_fs *fs = in->fs;
+    struct e4_xattr_change *xc = NULL;
     uint32_t isz;
     uint8_t *data = NULL;
     int err;
@@ -303,6 +304,13 @@ int e4_inline_convert(struct e4_tx *h, struct e4_inode *in) {
         if (err)
             goto out;
     }
+    /* the inline data's attribute goes once the data is in the block: worked out now, before
+     * anything changes (NODATA: it all fit in i_block) */
+    err = e4_xattr_change_new(in, E4_XATTR_INDEX_SYSTEM, E4_XATTR_INLINE_NAME, 4, NULL, 0, 0, &xc);
+    if (err == E4_ERR_NODATA)
+        err = 0;
+    if (err)
+        goto out;
     /* the block first: until its data is there, the file stays inline (on a full volume its
      * contents would be lost) */
     uint32_t old_flags = in->flags, old_block[E4_N_BLOCKS];
@@ -325,14 +333,12 @@ int e4_inline_convert(struct e4_tx *h, struct e4_inode *in) {
         }
         err = e4_dev_write(fs, m.pblk, 1, data, 0);
     }
-    if (!err) {
-        err = e4_xattr_set_int(h, in, E4_XATTR_INDEX_SYSTEM, E4_XATTR_INLINE_NAME, 4, NULL, 0, 0);
-        if (err == E4_ERR_NODATA)
-            err = 0;
-    }
+    if (!err && xc)
+        err = e4_xattr_change_apply(h, in, xc);
     if (!err)
         err = e4_inode_write(h, in);
 out:
+    e4_xattr_change_free(xc);
     e4_os_free(data);
     return err;
 }

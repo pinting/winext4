@@ -492,7 +492,7 @@ static int ea_inode_new(struct e4_tx *h, struct e4_inode *parent, const uint8_t 
                         uint32_t *hash) {
     struct e4_fs *fs = parent->fs;
     struct e4_inode *ea;
-    int err = e4_inode_new(h, NULL, E4_S_IFREG | 0600, e4_inode_uid(parent), e4_inode_gid(parent), &ea);
+    int err = e4_inode_new(h, NULL, E4_S_IFREG | 0600, e4_inode_uid(parent), e4_inode_gid(parent), NULL, &ea);
     if (err)
         return err;
     e4_quota_charge(ea, 0, -1); /* EA inodes are charged to their users instead */
@@ -577,24 +577,19 @@ static int release_block(struct e4_tx *h, struct e4_inode *in, uint64_t blk) {
     return err;
 }
 
-static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uint64_t old_block, bool old_shared) {
+/* iv, bv: room for l->n + 1 pointers each */
+static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uint64_t old_block, bool old_shared,
+                      struct xa **iv, struct xa **bv) {
     struct e4_fs *fs = in->fs;
     uint32_t istart = E4_GOOD_OLD_INODE_SIZE + in->extra_isize;
     bool has_ibody = fs->inode_size > E4_GOOD_OLD_INODE_SIZE && istart + 8 <= fs->inode_size;
     uint32_t iroom = has_ibody ? fs->inode_size - istart - 4 - 4 : 0; /* magic, terminator */
     uint32_t broom = fs->block_size - sizeof(struct e4_xattr_header) - 4;
-    struct xa **iv = NULL, **bv = NULL;
     struct e4_buf *b = NULL;
     uint64_t blk = 0;
     unsigned ni = 0, nb = 0;
     int err = 0;
 
-    iv = e4_os_alloc((l->n + 1) * sizeof(*iv));
-    bv = e4_os_alloc((l->n + 1) * sizeof(*bv));
-    if (!iv || !bv) {
-        err = E4_ERR_NOMEM;
-        goto out;
-    }
     /* system.data first, into the inode */
     uint32_t iused = 0, bused = 0;
     for (int pass = 0; pass < 2; pass++)
@@ -724,8 +719,6 @@ out:
     for (unsigned i = 0; err && i < l->n; i++)
         if (l->a[i].fresh)
             ea_inode_put_locked(h, in, l->a[i].inum);
-    e4_os_free(iv);
-    e4_os_free(bv);
     return err;
 }
 
@@ -755,64 +748,72 @@ int64_t e4_xattr_ea_inode_refs(struct e4_inode *in) {
     return refs;
 }
 
-int e4_xattr_set_int(struct e4_tx *h, struct e4_inode *in, int index, const char *name, unsigned len,
-                     const void *value, size_t vlen, unsigned flags) {
+/* a change to an inode's attributes, worked out (and its memory got) before a transaction
+ * changes anything: e4_xattr_change_new, then e4_xattr_change_apply while the inode's
+ * attributes are as they were, then e4_xattr_change_free */
+struct e4_xattr_change {
+    struct xlist l;
+    struct xa **iv, **bv; /* write_list's */
+    int64_t old_charge, old_refs;
+    uint32_t drop_inum;   /* the old value's EA inode */
+    bool drop_from_block;
+};
+
+void e4_xattr_change_free(struct e4_xattr_change *c) {
+    if (!c)
+        return;
+    xlist_free(&c->l);
+    e4_os_free(c->iv);
+    e4_os_free(c->bv);
+    e4_os_free(c);
+}
+
+int e4_xattr_change_new(struct e4_inode *in, int index, const char *name, unsigned len, const void *value,
+                        size_t vlen, unsigned flags, struct e4_xattr_change **out) {
     struct e4_fs *fs = in->fs;
-    struct xlist l = {0};
     int err;
 
+    *out = NULL;
     if (len == 0 || len > 255)
         return E4_ERR_RANGE;
     if (value && vlen > 65536)
         return E4_ERR_RANGE;
-    err = walk(in, collect_one, &l);
-    if (err < 0) {
-        xlist_free(&l);
-        return err;
-    }
-    int64_t old_refs, old_charge = ea_charge(fs, &l, &old_refs);
-    uint64_t old_block = in->file_acl;
-    bool shared = false;
-    if (old_block) {
-        struct e4_buf *b;
-        err = e4_bread(fs, old_block, &b);
-        if (err) {
-            xlist_free(&l);
-            return err;
-        }
-        shared = ((struct e4_xattr_header *)b->data)->h_refcount > 1;
-        e4_brelse(b);
-    }
+    struct e4_xattr_change *c = e4_os_zalloc(sizeof(*c));
+    if (!c)
+        return E4_ERR_NOMEM;
+    struct xlist *l = &c->l;
+    err = walk(in, collect_one, l);
+    if (err < 0)
+        goto fail;
+    err = 0;
+    c->old_charge = ea_charge(fs, l, &c->old_refs);
     int at = -1;
-    for (unsigned i = 0; i < l.n; i++)
-        if (l.a[i].index == index && l.a[i].nlen == len && !e4_memcmp(l.a[i].name, name, len))
+    for (unsigned i = 0; i < l->n; i++)
+        if (l->a[i].index == index && l->a[i].nlen == len && !e4_memcmp(l->a[i].name, name, len))
             at = (int)i;
     if (at >= 0 && (flags & E4_XATTR_CREATE)) {
-        xlist_free(&l);
-        return E4_ERR_EXIST;
+        err = E4_ERR_EXIST;
+        goto fail;
     }
     if (at < 0 && (!value || (flags & E4_XATTR_REPLACE))) {
-        xlist_free(&l);
-        return E4_ERR_NODATA;
+        err = E4_ERR_NODATA;
+        goto fail;
     }
-    uint32_t drop_inum = 0;
-    bool drop_ours = true;
-    err = 0;
     if (at >= 0) {
-        drop_inum = l.a[at].inum;
-        drop_ours = !(shared && l.a[at].from_block);
-        e4_os_free(l.a[at].value);
-        l.a[at].value = NULL;
+        c->drop_inum = l->a[at].inum;
+        c->drop_from_block = l->a[at].from_block;
+        e4_os_free(l->a[at].value);
+        l->a[at].value = NULL;
         if (!value) {
-            l.a[at] = l.a[l.n - 1];
-            l.n--;
+            l->a[at] = l->a[l->n - 1];
+            l->n--;
         }
     }
     if (value) {
-        struct xa *x = at >= 0 ? &l.a[at] : xlist_add(&l);
+        struct xa *x = at >= 0 ? &l->a[at] : xlist_add(l);
         if (!x) {
-            xlist_free(&l);
-            return E4_ERR_NOMEM;
+            err = E4_ERR_NOMEM;
+            goto fail;
         }
         x->index = (uint8_t)index;
         x->nlen = (uint8_t)len;
@@ -823,35 +824,63 @@ int e4_xattr_set_int(struct e4_tx *h, struct e4_inode *in, int index, const char
         x->from_block = false;
         x->value = e4_os_alloc(vlen ? vlen : 1);
         if (!x->value) {
-            xlist_free(&l);
-            return E4_ERR_NOMEM;
+            err = E4_ERR_NOMEM;
+            goto fail;
         }
         e4_memcpy(x->value, value, vlen);
     }
+    c->iv = e4_os_alloc((l->n + 1) * sizeof(*c->iv));
+    c->bv = e4_os_alloc((l->n + 1) * sizeof(*c->bv));
+    if (!c->iv || !c->bv) {
+        err = E4_ERR_NOMEM;
+        goto fail;
+    }
+    *out = c;
+    return 0;
+fail:
+    e4_xattr_change_free(c);
+    return err;
+}
+
+int e4_xattr_change_apply(struct e4_tx *h, struct e4_inode *in, struct e4_xattr_change *c) {
+    struct e4_fs *fs = in->fs;
+    struct xlist *l = &c->l;
+    int err = 0;
+
+    uint64_t old_block = in->file_acl;
+    bool shared = false;
+    if (old_block) {
+        struct e4_buf *b;
+        err = e4_bread(fs, old_block, &b);
+        if (err)
+            return err;
+        shared = ((struct e4_xattr_header *)b->data)->h_refcount > 1;
+        e4_brelse(b);
+    }
+    bool drop_ours = !(shared && c->drop_from_block);
     /* entries copied out of a shared block take their own EA inode references */
-    for (unsigned i = 0; shared && i < l.n && !err; i++)
-        if (l.a[i].inum && l.a[i].from_block) {
-            err = ea_inode_get(h, in, l.a[i].inum);
-            l.a[i].fresh = !err; /* given back if the block can't be written */
+    for (unsigned i = 0; shared && i < l->n && !err; i++)
+        if (l->a[i].inum && l->a[i].from_block) {
+            err = ea_inode_get(h, in, l->a[i].inum);
+            l->a[i].fresh = !err; /* given back if the block can't be written */
         }
     bool got_all = !err;
     if (!err)
-        err = write_list(h, in, &l, old_block, shared);
-    for (unsigned i = 0; !got_all && i < l.n; i++)
-        if (l.a[i].fresh)
-            ea_inode_put_locked(h, in, l.a[i].inum);
+        err = write_list(h, in, l, old_block, shared, c->iv, c->bv);
+    for (unsigned i = 0; !got_all && i < l->n; i++)
+        if (l->a[i].fresh)
+            ea_inode_put_locked(h, in, l->a[i].inum);
     /* the old value's EA inode, if this inode's copy pointed at one (a shared block kept
      * its own reference) */
-    if (!err && drop_inum && drop_ours)
-        err = ea_inode_put_locked(h, in, drop_inum);
-    int64_t new_refs, diff = ea_charge(fs, &l, &new_refs) - old_charge;
-    if (!err && (diff || new_refs != old_refs)) {
+    if (!err && c->drop_inum && drop_ours)
+        err = ea_inode_put_locked(h, in, c->drop_inum);
+    int64_t new_refs, diff = ea_charge(fs, l, &new_refs) - c->old_charge;
+    if (!err && (diff || new_refs != c->old_refs)) {
         int64_t cur = (int64_t)e4_inode_iblocks(in);
         e4_inode_set_iblocks(in, (uint64_t)(cur + diff < 0 ? 0 : cur + diff));
-        e4_quota_charge(in, diff * 512, new_refs - old_refs);
+        e4_quota_charge(in, diff * 512, new_refs - c->old_refs);
         err = e4_inode_write(h, in);
     }
-    xlist_free(&l);
     return err;
 }
 
@@ -867,10 +896,18 @@ int e4_xattr_set(struct e4_inode *in, int index, const char *name, unsigned len,
         return E4_ERR_PERM; /* inline data is the core's */
     if (index == E4_XATTR_INDEX_ENCRYPTION)
         return E4_ERR_PERM;
-    err = e4_tx_begin(in->fs, 16, &h);
+    /* (worked out before the transaction changes anything) */
+    struct e4_xattr_change *c;
+    err = e4_xattr_change_new(in, index, name, len, value, vlen, flags, &c);
     if (err)
         return err;
-    err = e4_xattr_set_int(&h, in, index, name, len, value, vlen, flags);
+    err = e4_tx_begin(in->fs, 16, &h);
+    if (err) {
+        e4_xattr_change_free(c);
+        return err;
+    }
+    err = e4_xattr_change_apply(&h, in, c);
+    e4_xattr_change_free(c);
     if (!err) {
         e4_inode_touch(in, E4_T_CTIME);
         err = e4_inode_write(&h, in);
