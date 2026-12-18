@@ -678,6 +678,16 @@ int e4_ext_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t 
             ext_set(x, es, ep, s - es, unw);
             err = node_dirty(h, in, leaf);
         } else {
+            /* the tail comes back as an extent next to this one: room for it first (a full
+             * leaf, on a full volume, would lose the tail with the range cut out) */
+            if (leaf->eh->eh_entries >= leaf->eh->eh_max) {
+                err = make_room(h, in, &p);
+                xpath_release(&p);
+                if (err < 0)
+                    break;
+                err = 0;
+                continue; /* the path changed: look again */
+            }
             ext_set(x, es, ep, s - es, unw);
             err = node_dirty(h, in, leaf);
             xpath_release(&p);
