@@ -422,6 +422,7 @@ NTSTATUS e4_get_reparse(e4_fcb* fcb, PIRP Irp, void* out, ULONG outlen, ULONG_PT
 NTSTATUS e4_build_symlink_reparse(e4_fcb* fcb, void** out, ULONG* outlen);
 void e4_fastio_init(void);
 BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni, PDEVICE_OBJECT dev);
+void* e4_mdl_address(PMDL mdl);
 void* e4_user_buffer(PIRP Irp);
 NTSTATUS e4_cc_init(void);
 

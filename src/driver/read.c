@@ -184,7 +184,7 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
                         break;
                 } else {
                     if (!buf) {
-                        buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+                        buf = e4_mdl_address(Irp->MdlAddress);
                         if (!buf) {
                             st = STATUS_INSUFFICIENT_RESOURCES;
                             break;
@@ -197,7 +197,7 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
             if (NT_SUCCESS(st) && pos < n) {
                 /* read the remaining partial tail block (if any) via e4_read */
                 if (!buf)
-                    buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+                    buf = e4_mdl_address(Irp->MdlAddress);
                 if (!buf)
                     st = STATUS_INSUFFICIENT_RESOURCES;
                 else {
@@ -214,7 +214,7 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
                 return st;
             if (pos < len) {
                 if (!buf) {
-                    buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+                    buf = e4_mdl_address(Irp->MdlAddress);
                     if (!buf)
                         return STATUS_INSUFFICIENT_RESOURCES;
                 }
@@ -226,7 +226,7 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
         e4_iunlock(fcb->inode);
     }
 
-    buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+    buf = e4_mdl_address(Irp->MdlAddress);
     if (!buf)
         return STATUS_INSUFFICIENT_RESOURCES;
 

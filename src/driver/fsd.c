@@ -103,10 +103,25 @@ out:
     return Status;
 }
 
+/* an MDL's system address; a mapping that fails where the thread may wait is tried again
+ * for 0.1 s (system PTEs short for a moment, or Driver Verifier's low-resources simulation,
+ * don't fail the request at once) */
+void* e4_mdl_address(PMDL mdl) {
+    ULONG tries = 0;
+    void* va;
+
+    while (!(va = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute))) {
+        if (KeGetCurrentIrql() > APC_LEVEL || ++tries >= 10)
+            return NULL;
+        e4_os_sleep_ms(10);
+    }
+    return va;
+}
+
 /* the caller's buffer: through the MDL when there is one (the volume device does direct
  * I/O), else the user address, which the caller must touch inside __try */
 void* e4_user_buffer(PIRP Irp) {
     if (Irp->MdlAddress)
-        return MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+        return e4_mdl_address(Irp->MdlAddress);
     return Irp->UserBuffer;
 }

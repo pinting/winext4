@@ -305,7 +305,7 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
         }
     }
 
-    buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+    buf = e4_mdl_address(Irp->MdlAddress);
     if (!buf)
         return STATUS_INSUFFICIENT_RESOURCES;
     e4_ilock_excl(fcb->inode);
@@ -684,7 +684,7 @@ again:
                 ExReleaseResourceLite(&fcb->paging);
             }
         }
-        buf = Irp->MdlAddress ? MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute)
+        buf = Irp->MdlAddress ? e4_mdl_address(Irp->MdlAddress)
                               : NULL;
         if (!buf) {
             Status = Irp->MdlAddress ? STATUS_INSUFFICIENT_RESOURCES : STATUS_INVALID_PARAMETER;
