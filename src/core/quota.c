@@ -18,6 +18,7 @@
 #include "e4_int.h"
 
 #define QBLK         E4_QT_BLKSIZE
+#define QBLK_SCRATCH (3 * QBLK) /* an insert's buffers: its own, then find_free_entry's two */
 #define QENTRY       ((uint32_t)sizeof(struct e4_quota_dqblk))
 #define QHDR         ((uint32_t)sizeof(struct e4_quota_block_header))
 #define QPERBLK      ((QBLK - QHDR) / QENTRY)
@@ -75,6 +76,15 @@ static struct dq *dq_add(struct e4_quota *q, uint32_t id) {
     d->next = q->hash[id % QHASH];
     q->hash[id % QHASH] = d;
     return d;
+}
+
+static void dq_del(struct e4_quota *q, struct dq *d) {
+    for (struct dq **pp = &q->hash[d->id % QHASH]; *pp; pp = &(*pp)->next)
+        if (*pp == d) {
+            *pp = d->next;
+            e4_os_free(d);
+            return;
+        }
 }
 
 /* ------------------------------------------------------------------------
@@ -290,6 +300,7 @@ int e4_quota_init(struct e4_fs *fs, char *why, size_t why_len) {
  * ------------------------------------------------------------------------ */
 
 static int get_free_blk(struct e4_tx *h, struct e4_quota *q, uint8_t *buf, uint32_t *out) {
+    struct e4_quota_info old = q->info;
     uint32_t blk;
     int err;
     if (q->info.dqi_free_blk) {
@@ -303,17 +314,21 @@ static int get_free_blk(struct e4_tx *h, struct e4_quota *q, uint8_t *buf, uint3
     }
     e4_memset(buf, 0, QBLK);
     err = qwrite_blk(h, q, blk, buf);
-    if (!err)
-        err = write_info(h, q);
+    if (err) {
+        /* (no space for the file to grow) the header as it was: written later with a block
+         * the file doesn't have, the next mount would find the file damaged */
+        q->info = old;
+        return err;
+    }
+    err = write_info(h, q);
     *out = blk;
     return err;
 }
 
 /* a slot for id in a data block with room; returns its byte offset */
-static int find_free_entry(struct e4_tx *h, struct e4_quota *q, uint32_t id, uint32_t *blk_out, uint32_t *off) {
-    uint8_t *buf = e4_os_alloc(QBLK);
-    if (!buf)
-        return E4_ERR_NOMEM;
+static int find_free_entry(struct e4_tx *h, struct e4_quota *q, uint32_t id, uint8_t *scratch, uint32_t *blk_out,
+                           uint32_t *off) {
+    uint8_t *buf = scratch;
     uint32_t blk;
     int err = 0;
     struct e4_quota_block_header *dh = (void *)buf;
@@ -331,11 +346,7 @@ static int find_free_entry(struct e4_tx *h, struct e4_quota *q, uint32_t id, uin
         goto out;
     if (++dh->dqdh_entries == QPERBLK) {
         /* full: off the free-entry list */
-        uint8_t *nb = e4_os_alloc(QBLK);
-        if (!nb) {
-            err = E4_ERR_NOMEM;
-            goto out;
-        }
+        uint8_t *nb = scratch + QBLK;
         if (dh->dqdh_next_free) {
             err = qread(q, dh->dqdh_next_free, nb);
             ((struct e4_quota_block_header *)nb)->dqdh_prev_free = dh->dqdh_prev_free;
@@ -351,7 +362,6 @@ static int find_free_entry(struct e4_tx *h, struct e4_quota *q, uint32_t id, uin
             q->info.dqi_free_entry = dh->dqdh_next_free;
             err = write_info(h, q);
         }
-        e4_os_free(nb);
         dh->dqdh_next_free = dh->dqdh_prev_free = 0;
         if (err)
             goto out;
@@ -374,14 +384,12 @@ static int find_free_entry(struct e4_tx *h, struct e4_quota *q, uint32_t id, uin
     *blk_out = blk;
     *off = (blk << E4_QT_BLKSIZE_BITS) + QHDR + i * QENTRY;
 out:
-    e4_os_free(buf);
     return err;
 }
 
-static int insert(struct e4_tx *h, struct e4_quota *q, uint32_t id, uint32_t *off) {
-    uint8_t *buf = e4_os_alloc(QBLK);
-    if (!buf)
-        return E4_ERR_NOMEM;
+/* scratch: QBLK_SCRATCH bytes, got before the transaction changes anything */
+static int insert(struct e4_tx *h, struct e4_quota *q, uint32_t id, uint8_t *scratch, uint32_t *off) {
+    uint8_t *buf = scratch;
     uint32_t blk = E4_QT_TREEOFF;
     int err = 0;
     for (int depth = 0; !err && depth < E4_QT_TREEDEPTH; depth++) {
@@ -396,7 +404,7 @@ static int insert(struct e4_tx *h, struct e4_quota *q, uint32_t id, uint32_t *of
                 break;
             }
             uint32_t dblk = 0;
-            err = find_free_entry(h, q, id, &dblk, off);
+            err = find_free_entry(h, q, id, scratch + QBLK, &dblk, off);
             if (err)
                 break;
             ref = dblk;
@@ -405,13 +413,7 @@ static int insert(struct e4_tx *h, struct e4_quota *q, uint32_t id, uint32_t *of
             break;
         }
         if (!ref) {
-            uint8_t *nb = e4_os_alloc(QBLK);
-            if (!nb) {
-                err = E4_ERR_NOMEM;
-                break;
-            }
-            err = get_free_blk(h, q, nb, &ref);
-            e4_os_free(nb);
+            err = get_free_blk(h, q, scratch + QBLK, &ref);
             if (err)
                 break;
             /* re-read: get_free_blk may have shared the buffer's block */
@@ -423,62 +425,108 @@ static int insert(struct e4_tx *h, struct e4_quota *q, uint32_t id, uint32_t *of
         }
         blk = ref;
     }
-    e4_os_free(buf);
     return err;
 }
 
 /* gives id of type a slot in the file if it has none */
-static int prepare_one(struct e4_tx *h, struct e4_quota *q, uint32_t id) {
-    e4_os_lock_shared(q->lock);
+/* an entry for id in memory (one without a slot counts as pending, as add_usage makes them);
+ * *added: made now */
+static int reserve(struct e4_quota *q, uint32_t id, bool *added) {
+    *added = false;
+    e4_os_lock_excl(q->lock);
     struct dq *d = dq_find(q, id);
-    bool have = d && d->off;
+    if (!d && (d = dq_add(q, id))) {
+        __atomic_add_fetch(&q->pending, 1, __ATOMIC_RELAXED);
+        *added = true;
+    }
     e4_os_unlock(q->lock);
-    if (have)
-        return 0;
-    e4_os_lock_excl(q->tree_lock);
-    e4_os_lock_shared(q->lock);
-    d = dq_find(q, id);
-    have = d && d->off;
-    e4_os_unlock(q->lock);
+    return d ? 0 : E4_ERR_NOMEM;
+}
+
+/* gives id, reserved, a slot in the file if it has none; scratch: QBLK_SCRATCH bytes */
+static int prepare_one(struct e4_tx *h, struct e4_quota *q, uint32_t id, uint8_t *scratch) {
     int err = 0;
+    e4_os_lock_excl(q->tree_lock);
+    e4_os_lock_excl(q->lock);
+    struct dq *d = dq_find(q, id);
+    if (!d && (d = dq_add(q, id))) {
+        /* (another insert for id failed and dropped it meanwhile: entries go only under the
+         * tree lock) */
+        __atomic_add_fetch(&q->pending, 1, __ATOMIC_RELAXED);
+    }
+    bool have = !d || d->off != 0;
+    if (!d)
+        err = E4_ERR_NOMEM;
+    e4_os_unlock(q->lock);
     if (!have) {
         uint32_t off = 0;
-        err = insert(h, q, id, &off);
+        err = insert(h, q, id, scratch, &off);
+        e4_os_lock_excl(q->lock);
         if (!err) {
-            e4_os_lock_excl(q->lock);
-            d = dq_find(q, id);
-            if (!d)
-                d = dq_add(q, id);
-            else if (!d->off)
-                __atomic_sub_fetch(&q->pending, 1, __ATOMIC_RELAXED);
-            if (d) {
-                d->off = off;
-                d->dirty = true;
-            } else
-                err = E4_ERR_NOMEM;
-            e4_os_unlock(q->lock);
+            d->off = off;
+            d->dirty = true;
+            __atomic_sub_fetch(&q->pending, 1, __ATOMIC_RELAXED);
         }
+        e4_os_unlock(q->lock);
     }
     e4_os_unlock(q->tree_lock);
     return err;
 }
 
+/* gives up an entry reserve made, unless it got a slot or usage meanwhile (left pending, the
+ * commit would insert it, or fail to on a full volume) */
+static void unreserve(struct e4_quota *q, uint32_t id) {
+    e4_os_lock_excl(q->tree_lock);
+    e4_os_lock_excl(q->lock);
+    struct dq *d = dq_find(q, id);
+    if (d && !d->off && !d->d.dqb_curspace && !d->d.dqb_curinodes) {
+        dq_del(q, d);
+        __atomic_sub_fetch(&q->pending, 1, __ATOMIC_RELAXED);
+    }
+    e4_os_unlock(q->lock);
+    e4_os_unlock(q->tree_lock);
+}
+
+static bool has_slot(struct e4_quota *q, uint32_t id) {
+    e4_os_lock_shared(q->lock);
+    struct dq *d = dq_find(q, id);
+    bool have = d && d->off;
+    e4_os_unlock(q->lock);
+    return have;
+}
+
+/* slots for the ids an inode is to be charged to. The memory first, for all of them: an
+ * insert that fails halfway leaves the file changed */
 int e4_quota_prepare(struct e4_tx *h, uint32_t uid, uint32_t gid, uint32_t projid) {
     uint32_t id[3] = {uid, gid, projid};
+    bool need[3] = {false, false, false}, added[3] = {false, false, false}, any = false;
     for (int t = 0; t < 3; t++)
-        if (h->fs->quota[t]) {
-            int err = prepare_one(h, h->fs->quota[t], id[t]);
-            if (err)
-                return err;
-        }
-    return 0;
+        if (h->fs->quota[t] && !has_slot(h->fs->quota[t], id[t]))
+            need[t] = any = true;
+    if (!any)
+        return 0;
+    uint8_t *scratch = e4_os_alloc(QBLK_SCRATCH);
+    int err = scratch ? 0 : E4_ERR_NOMEM;
+    for (int t = 0; t < 3 && !err; t++)
+        if (need[t])
+            err = reserve(h->fs->quota[t], id[t], &added[t]);
+    for (int t = 0; t < 3 && !err; t++)
+        if (need[t])
+            err = prepare_one(h, h->fs->quota[t], id[t], scratch);
+    for (int t = 0; t < 3 && err; t++)
+        if (added[t])
+            unreserve(h->fs->quota[t], id[t]);
+    e4_os_free(scratch);
+    return err;
 }
 
 /* slots for ids that got usage without one (only if the files missed ids): before a
  * commit closes the transaction, in a handle of its own */
 int e4_quota_prepare_pending(struct e4_tx *h) {
     struct e4_fs *fs = h->fs;
-    for (int t = 0; t < 3; t++) {
+    uint8_t *scratch = NULL;
+    int err = 0;
+    for (int t = 0; t < 3 && !err; t++) {
         struct e4_quota *q = fs->quota[t];
         while (q && __atomic_load_n(&q->pending, __ATOMIC_RELAXED)) {
             uint32_t id = 0;
@@ -491,12 +539,17 @@ int e4_quota_prepare_pending(struct e4_tx *h) {
             e4_os_unlock(q->lock);
             if (!found)
                 break;
-            int err = prepare_one(h, q, id);
+            if (!scratch && !(scratch = e4_os_alloc(QBLK_SCRATCH))) {
+                err = E4_ERR_NOMEM;
+                break;
+            }
+            err = prepare_one(h, q, id, scratch);
             if (err)
-                return err;
+                break;
         }
     }
-    return 0;
+    e4_os_free(scratch);
+    return err;
 }
 
 bool e4_quota_has_pending(struct e4_fs *fs) {

@@ -171,7 +171,19 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
         e4_os_free(in);
         return E4_ERR_NOMEM;
     }
-    err = e4_new_inode_nr(h, dir, (mode & E4_S_IFMT) == E4_S_IFDIR, &ino);
+    if (fs->inode_size > E4_GOOD_OLD_INODE_SIZE) {
+        uint32_t want = e4_max((uint32_t)fs->want_extra_isize, 32u);
+        want = e4_min(want, fs->inode_size - E4_GOOD_OLD_INODE_SIZE);
+        in->extra_isize = (uint16_t)(want & ~3u);
+    }
+    uint32_t projid = 0;
+    if (dir && (dir->flags & E4_PROJINHERIT_FL) && fs->inode_size > E4_GOOD_OLD_INODE_SIZE &&
+        E4_FITS_IN_INODE(in->extra_isize, i_projid))
+        projid = e4_inode_projid(dir);
+    /* the quota slots too (a slot without usage is a complete change) */
+    err = e4_quota_prepare(h, uid, gid, projid);
+    if (!err)
+        err = e4_new_inode_nr(h, dir, (mode & E4_S_IFMT) == E4_S_IFDIR, &ino);
     if (err) {
         e4_os_lock_free(in->lock);
         e4_os_free(in->raw);
@@ -190,12 +202,8 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     r->i_uid_high = (uint16_t)(uid >> 16);
     r->i_gid = (uint16_t)gid;
     r->i_gid_high = (uint16_t)(gid >> 16);
-    if (fs->inode_size > E4_GOOD_OLD_INODE_SIZE) {
-        uint32_t want = e4_max((uint32_t)fs->want_extra_isize, 32u);
-        want = e4_min(want, fs->inode_size - E4_GOOD_OLD_INODE_SIZE);
-        in->extra_isize = (uint16_t)(want & ~3u);
+    if (fs->inode_size > E4_GOOD_OLD_INODE_SIZE)
         r->i_extra_isize = in->extra_isize;
-    }
     e4_os_lock_excl(fs->alloc_lock);
     if (!fs->next_generation) {
         int64_t s;
@@ -212,9 +220,8 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     unsigned type = mode & E4_S_IFMT;
     if ((fs->incompat & E4_INCOMPAT_EXTENTS) && (type == E4_S_IFREG || type == E4_S_IFDIR || type == E4_S_IFLNK))
         e4_ext_init_root(in);
-    if (dir && (dir->flags & E4_PROJINHERIT_FL) && fs->inode_size > E4_GOOD_OLD_INODE_SIZE &&
-        E4_FITS_IN_INODE(in->extra_isize, i_projid))
-        r->i_projid = e4_inode_projid(dir);
+    if (projid)
+        r->i_projid = projid;
     in->csum_seed = fs->csum ? e4_inode_seed(fs, ino, r->i_generation) : 0;
     e4_inode_touch(in, E4_T_ATIME | E4_T_MTIME | E4_T_CTIME | E4_T_CRTIME);
 
