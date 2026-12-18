@@ -303,9 +303,10 @@ int e4_inline_convert(struct e4_tx *h, struct e4_inode *in) {
         if (err)
             goto out;
     }
-    err = e4_xattr_set_int(h, in, E4_XATTR_INDEX_SYSTEM, E4_XATTR_INLINE_NAME, 4, NULL, 0, 0);
-    if (err && err != E4_ERR_NODATA)
-        goto out;
+    /* the block first: until its data is there, the file stays inline (on a full volume its
+     * contents would be lost) */
+    uint32_t old_flags = in->flags, old_block[E4_N_BLOCKS];
+    e4_memcpy(old_block, e4_raw(in)->i_block, sizeof(old_block));
     in->flags &= ~E4_INLINE_DATA_FL;
     if (fs->incompat & E4_INCOMPAT_EXTENTS)
         e4_ext_init_root(in);
@@ -314,8 +315,20 @@ int e4_inline_convert(struct e4_tx *h, struct e4_inode *in) {
     if (n) {
         struct e4_map m;
         err = e4_map_alloc(h, in, 0, 1, false, &m);
-        if (!err)
-            err = e4_dev_write(fs, m.pblk, 1, data, 0);
+        if (err) {
+            in->flags = old_flags;
+            e4_memcpy(e4_raw(in)->i_block, old_block, sizeof(old_block));
+            int e = e4_inode_write(h, in); /* (if the allocation wrote the inode) */
+            if (e)
+                e4_write_failed(fs, e, "keeping a file inline");
+            goto out;
+        }
+        err = e4_dev_write(fs, m.pblk, 1, data, 0);
+    }
+    if (!err) {
+        err = e4_xattr_set_int(h, in, E4_XATTR_INDEX_SYSTEM, E4_XATTR_INLINE_NAME, 4, NULL, 0, 0);
+        if (err == E4_ERR_NODATA)
+            err = 0;
     }
     if (!err)
         err = e4_inode_write(h, in);

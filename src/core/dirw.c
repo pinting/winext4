@@ -636,11 +636,11 @@ int e4_dir_inline_convert(struct e4_tx *h, struct e4_inode *dir) {
         o += e4_rec_len(s->rec_len, bs);
     }
     if (!err) {
-        err = e4_xattr_set_int(h, dir, E4_XATTR_INDEX_SYSTEM, E4_XATTR_INLINE_NAME, 4, NULL, 0, 0);
-        if (err == E4_ERR_NODATA)
-            err = 0;
-    }
-    if (!err) {
+        /* the block first: until it is there, the directory stays inline (on a full volume
+         * it would be left without its entries) */
+        uint32_t old_flags = dir->flags, old_block[E4_N_BLOCKS];
+        uint64_t old_size = dir->size;
+        e4_memcpy(old_block, e4_raw(dir)->i_block, sizeof(old_block));
         dir->flags &= ~E4_INLINE_DATA_FL;
         if (fs->incompat & E4_INCOMPAT_EXTENTS)
             e4_ext_init_root(dir);
@@ -650,14 +650,26 @@ int e4_dir_inline_convert(struct e4_tx *h, struct e4_inode *dir) {
         uint32_t lb;
         struct e4_buf *b;
         err = append_block(h, dir, &lb, &b);
-        if (!err) {
+        if (err) {
+            dir->flags = old_flags;
+            e4_memcpy(e4_raw(dir)->i_block, old_block, sizeof(old_block));
+            dir->size = old_size;
+            int e = e4_inode_write(h, dir); /* (if the allocation wrote the inode) */
+            if (e)
+                e4_write_failed(fs, e, "keeping a directory inline");
+        } else {
             e4_memcpy(b->data, blk, bs);
             __atomic_or_fetch(&b->flags, E4_BUF_VERIFIED, __ATOMIC_RELAXED);
             err = leaf_dirty(h, dir, b);
             e4_brelse(b);
+            if (!err) {
+                err = e4_xattr_set_int(h, dir, E4_XATTR_INDEX_SYSTEM, E4_XATTR_INLINE_NAME, 4, NULL, 0, 0);
+                if (err == E4_ERR_NODATA)
+                    err = 0;
+            }
+            if (!err)
+                err = e4_inode_write(h, dir);
         }
-        if (!err)
-            err = e4_inode_write(h, dir);
     }
     e4_os_free(blk);
 out:
