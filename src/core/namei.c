@@ -570,12 +570,23 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
             err = e4_dir_count_dec(&h, in->ino);
     }
     if (!err) {
+        /* a file that can't get its target stays what it was */
+        uint16_t old_mode = in->mode;
+        uint32_t old_flags = in->flags;
+        uint32_t old_block[E4_N_BLOCKS];
+        e4_memcpy(old_block, e4_raw(in)->i_block, sizeof(old_block));
         in->mode = (uint16_t)(E4_S_IFLNK | 0777);
         e4_raw(in)->i_mode = in->mode;
         if (was_dir)
             e4_unreserve_clusters(fs, 4);
         err = write_target(&h, in, target, tlen, tblk);
-        if (err && was_dir) {
+        if (err && !was_dir) {
+            in->mode = old_mode;
+            e4_raw(in)->i_mode = old_mode;
+            in->flags = old_flags;
+            e4_memcpy(e4_raw(in)->i_block, old_block, sizeof(old_block));
+            e4_inode_set_size(in, 0);
+        } else if (err) {
             /* (the last block went to someone else after all) an empty file: not what was
              * asked for, but not a directory without blocks either */
             in->mode = (uint16_t)(E4_S_IFREG | 0644);
