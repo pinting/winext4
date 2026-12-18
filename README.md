@@ -17,6 +17,10 @@ other volume. It works through Windows' mount manager, PnP and cache manager dir
 without a separate helper program, service or tray tool. The test suite lives in
 [volume-drivers](https://github.com/pinting/volume-drivers).
 
+**NTFS vs. LUKS + ext4 on Samsung SSD 970 EVO Plus 1TB NVMe**
+
+![Samsung SSD 970 EVO 1TB WinLUKS and WinExt4](screenshot.png)
+
 ## Credits
 
 WinExt4 is a layered rewrite of Ext4Fsd and builds on twenty years of work by the
