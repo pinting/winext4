@@ -13,12 +13,11 @@
 NTKERNELAPI VOID NTAPI KeQuerySystemTimePrecise(PLARGE_INTEGER CurrentTime);
 
 /* Memory the system is short of for a moment doesn't fail a file operation half way, or (in
- * the journal) make the volume read-only: small allocations, device reads and above all
- * writes are tried again for a while. (Large allocations have their own fallbacks.) */
+ * the journal) make the volume read-only: device reads and above all writes are tried
+ * again for a while (small allocations: e4_alloc). */
 #define NOMEM_WAIT_MS       10
-#define NOMEM_TRIES         10      /* allocations and reads */
+#define NOMEM_TRIES         10      /* reads */
 #define NOMEM_TRIES_WRITE   200     /* writes and flushes: 2 s */
-#define NOMEM_ALLOC_MAX     (64 * 1024)
 #define VERIFY_WAIT_MS      100
 #define VERIFY_TRIES        10
 
@@ -36,16 +35,11 @@ static bool nomem_retry(NTSTATUS st, bool write, ULONG* tries) {
     return true;
 }
 
+/* (e4_alloc tries small allocations again) */
 static void* pool_alloc(size_t size, bool zero) {
-    ULONG tries = 0;
-    void* p;
-
     if (size == 0)
         size = 1;
-    do
-        p = zero ? e4_zalloc(PagedPool, size) : e4_alloc(PagedPool, size);
-    while (!p && size <= NOMEM_ALLOC_MAX && nomem_retry(STATUS_NO_MEMORY, false, &tries));
-    return p;
+    return zero ? e4_zalloc(PagedPool, size) : e4_alloc(PagedPool, size);
 }
 
 void* e4_os_alloc(size_t size) { return pool_alloc(size, false); }

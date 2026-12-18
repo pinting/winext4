@@ -22,16 +22,26 @@ typedef struct {
     SIZE_T pad;
 } pool_header;
 
+/* Memory the system is short of for a moment doesn't fail a file operation: a small
+ * allocation that fails where the thread may wait is tried again for 0.1 s. (Large ones
+ * have their own fallbacks.) */
+#define ALLOC_RETRY_MAX     (64 * 1024)
+#define ALLOC_TRIES         10
+#define ALLOC_WAIT_MS       10
+
 void* e4_alloc(POOL_TYPE type, SIZE_T size) {
     pool_header* h;
+    ULONG tries = 0;
 
     if (size > ((SIZE_T)-1) - sizeof(pool_header))
         return NULL;
     if (type == NonPagedPool)
         type = NonPagedPoolNx;
-    h = ExAllocatePoolWithTag(type, size + sizeof(pool_header), E4_TAG);
-    if (!h)
-        return NULL;
+    while (!(h = ExAllocatePoolWithTag(type, size + sizeof(pool_header), E4_TAG))) {
+        if (size > ALLOC_RETRY_MAX || KeGetCurrentIrql() > APC_LEVEL || ++tries >= ALLOC_TRIES)
+            return NULL;
+        e4_os_sleep_ms(ALLOC_WAIT_MS);
+    }
     h->size = size;
     InterlockedIncrement64(&g_e4.pool_allocations);
     InterlockedAdd64(&g_e4.pool_bytes, (LONG64)size);
