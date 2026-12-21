@@ -108,11 +108,13 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
             if (!e4_cached_attr(c->vcb->fs, ino, &a, &open_size, &xattrs) ||
                 (xattrs && want_ea && !a.encrypted && !e4_reparse_tag(a.mode))) {
                 err = e4_iget(c->vcb->fs, ino, &in);
+                if (err == E4_ERR_NOMEM)
+                    return err; /* (the next call starts with this entry) */
                 if (err) {
                     /* a damaged entry: leave it out rather than fail the listing */
                     WARN("directory %u: entry %u: %s\n", c->dir->ino, ino, e4_strerror(err));
                     c->ccb->cookie = next;
-                    return err == E4_ERR_NOMEM ? err : 0;
+                    return 0;
                 }
                 e4_getattr(in, &a);
                 open_size = e4_open_size(in);
@@ -342,11 +344,13 @@ static NTSTATUS query_directory(e4_vcb* vcb, PIRP Irp) {
     e4_iunlock(fcb->inode);
     e4_free(c.name);
 
-    if (!NT_SUCCESS(c.fault))
+    /* the cookie is past the entries that are in the buffer: they are returned, and the next
+     * call meets the error again */
+    if (!NT_SUCCESS(c.fault) && !(c.count && c.fault == STATUS_INSUFFICIENT_RESOURCES))
         Status = c.fault;
     if (!NT_SUCCESS(Status))
         goto out;
-    if (err < 0) {
+    if (err < 0 && !c.count) {
         Status = e4_status(err);
         goto out;
     }

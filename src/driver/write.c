@@ -566,6 +566,10 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     }
 
 generic:
+    /* too many dirty pages: wait here, with no lock held, until the disk has caught up (as the
+     * I/O manager's fast path does; without it a big copy to a slow disk fills the memory) */
+    if (!nocache)
+        CcCanIWrite(fo, len, TRUE, FALSE);
 again:
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     e4_fcb_async_drain(fcb);
@@ -823,11 +827,11 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
         zero_cached_tail(fcb, fo, old, size);
     /* shrinking: nothing past the new end stays in memory (the cache map's purge doesn't
      * reach a data section without one), and its page is read anew with zeros past it */
-    if (NT_SUCCESS(Status) && size < old) {
-        if (fcb->alloc_valid_end > size)
-            fcb->alloc_valid_end = size;
+    if (NT_SUCCESS(Status) && size < old)
         drop_eof_page(fcb, size, true);
-    }
+    /* (also when it failed half-way, and when only blocks past the end were freed) */
+    if (fcb->alloc_valid_end > size)
+        fcb->alloc_valid_end = size;
     e4_fcb_refresh(fcb);
     return Status;
 }

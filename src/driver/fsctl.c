@@ -60,6 +60,15 @@ static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* 
     if (!out)
         return STATUS_INSUFFICIENT_RESOURCES;
 
+    /* written, but still without blocks (in ext2/3's block maps, and through a mapping): not
+     * holes for whoever copies only what this returns */
+    if (!(vcb->flags & VCB_READONLY) && fcb->alloc_valid_end < (uint64_t)fcb->header.FileSize.QuadPart) {
+        Status = e4_flush_file(fcb);
+        if (!NT_SUCCESS(Status)) {
+            e4_free(out);
+            return Status;
+        }
+    }
     size = (uint64_t)fcb->header.FileSize.QuadPart;
     start = (uint64_t)q.FileOffset.QuadPart;
     end = min(size, start + (uint64_t)q.Length.QuadPart);
