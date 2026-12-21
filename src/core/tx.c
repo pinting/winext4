@@ -827,7 +827,7 @@ int e4_commit(struct e4_fs *fs) {
     if (fs->jw && fs->jw->seq != t->tid) {
         /* transaction ids follow the journal's sequence */
         t->tid = fs->jw->seq;
-        next->tid = t->tid + 1;
+        next->tid = t->tid + 1 ? t->tid + 1 : 1; /* (0: on no list) */
     }
     __atomic_store_n(&fs->running, next, __ATOMIC_RELEASE);
     e4_os_unlock(fs->txlist_lock);

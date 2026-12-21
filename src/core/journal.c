@@ -61,7 +61,7 @@ static int jread(struct jrec *j, uint32_t lblk, uint8_t *buf) {
 
 static uint32_t wrap(struct jrec *j, uint32_t b) {
     if (b >= j->last)
-        b -= j->last - j->first;
+        b = j->first + (b - j->first) % (j->last - j->first);
     return b;
 }
 
@@ -255,11 +255,12 @@ static int replay_tag(struct jrec *j, const uint8_t *tag, uint64_t blk, uint32_t
 static int one_pass(struct jrec *j, int pass) {
     uint32_t next_tid = be32(j->jsb.s_sequence);
     uint32_t next_block = be32(j->jsb.s_start);
-    uint64_t last_commit_time = 0;
+    uint64_t last_commit_time = 0, walked = 0;
     bool check_time = false;
     int err;
 
-    for (;;) {
+    /* (once around at most: a damaged log of descriptors without a commit has no end) */
+    for (; walked < j->last - j->first; walked++) {
         if (pass != PASS_SCAN && tid_geq(next_tid, j->end_tid))
             break;
         uint32_t this_block = next_block;
@@ -290,6 +291,7 @@ static int one_pass(struct jrec *j, int pass) {
                 for_each_tag(j, j->buf, NULL, NULL, &count);
             }
             next_block = wrap(j, next_block + count);
+            walked += count;
         } else if (type == JBD2_COMMIT_BLOCK) {
             if (pass == PASS_SCAN) {
                 const struct jbd2_commit_header *c = (const void *)j->buf;
