@@ -179,6 +179,9 @@ typedef struct e4_voldev {
     PVOID pnp_notify;
     EX_RUNDOWN_REF rundown;
     void* work;                         /* preallocated work item (provider.c) */
+    void* query;                        /* closed for a removal that may still be cancelled: the work
+                                         * item that opens it again then (has a reference on devobj) */
+    bool is_disk;                       /* lower_path is a whole disk's */
     LIST_ENTRY list;
 } e4_voldev;
 

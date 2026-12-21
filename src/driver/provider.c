@@ -368,6 +368,26 @@ static bool queue_vd_work(e4_voldev* vd, bool td, bool unregister, PVOID notify)
  * PnP on the device underneath
  * ------------------------------------------------------------------------ */
 
+/* What became of the removal this volume was closed for (teardown left vd->query). If something
+ * else on the disk wouldn't let go (a file open on another partition), the volume comes back: the
+ * disk stays, and nothing would announce it again. */
+static bool removal_decided(e4_voldev* vd, bool cancelled, bool complete) {
+    e4_work* w;
+
+    if (!cancelled && !complete)
+        return false;
+    w = InterlockedExchangePointer((PVOID*)&vd->query, NULL);
+    if (!w)
+        return false;
+    LOG("volume %lu: the removal it was closed for %s\n", vd->number, cancelled ? "was cancelled: opening it again" : "is done");
+    if (!cancelled) {
+        e4_free(w->path.Buffer);
+        w->path.Buffer = NULL;
+    }
+    IoQueueWorkItem(w->item, work_routine, DelayedWorkQueue, w);
+    return true;
+}
+
 static NTSTATUS __stdcall target_callback(PVOID NotificationStructure, PVOID Context) {
     TARGET_DEVICE_REMOVAL_NOTIFICATION* n = NotificationStructure;
     e4_voldev* vd = Context;
@@ -382,6 +402,9 @@ static NTSTATUS __stdcall target_callback(PVOID NotificationStructure, PVOID Con
             LOG("volume %lu: vetoing removal (%08lx)\n", vd->number, Status);
             return STATUS_UNSUCCESSFUL;
         }
+    } else if (removal_decided(vd, IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_CANCELLED) != 0,
+                               IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE) != 0)) {
+        /* (the volume was closed already) */
     } else if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE)) {
         if (InterlockedCompareExchange(&vd->teardown_started, 0, 0))
             return STATUS_SUCCESS;
@@ -608,7 +631,19 @@ static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pn
 
     if (notify) {
         if (in_pnp_callback) {
-            if (!queue_vd_work(vd, false, true, notify))
+            /* registered until it's known whether the device really goes (removal_decided) */
+            e4_work* w = InterlockedExchangePointer((PVOID*)&vd->work, NULL);
+
+            if (w) {
+                w->vd = vd;
+                w->unregister = true;
+                w->notify = notify;
+                w->path = vd->lower_path;
+                w->is_disk = vd->is_disk;
+                vd->lower_path.Buffer = NULL;
+                ObReferenceObject(devobj);
+                InterlockedExchangePointer((PVOID*)&vd->query, w);
+            } else if (!queue_vd_work(vd, false, true, notify))
                 ERR("volume %lu: couldn't queue unregistration\n", vd->number);
         } else
             IoUnregisterPlugPlayNotificationEx(notify);
@@ -812,6 +847,7 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
         goto fail;
     RtlCopyMemory(vd->lower_path.Buffer, path->Buffer, path->Length);
     vd->lower_path.Length = vd->lower_path.MaximumLength = path->Length;
+    vd->is_disk = is_disk;
     vd->lower_fo = fo;
     fo = NULL;
     vd->lower_dev = dev;
