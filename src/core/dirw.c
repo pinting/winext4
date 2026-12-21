@@ -769,15 +769,15 @@ int e4_dir_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned
 }
 
 /* one pass over the candidate blocks: exact names, or casefolded ones (folded != NULL) */
-static int find_pass(struct e4_inode *dir, const char *name, unsigned len, const char *folded, int flen, char *scratch,
-                     struct e4_buf **out, uint32_t *off, uint32_t *prev) {
+static int find_pass(struct e4_inode *dir, bool linear, const char *name, unsigned len, const char *folded, int flen,
+                     char *scratch, struct e4_buf **out, uint32_t *off, uint32_t *prev) {
     struct e4_fs *fs = dir->fs;
     uint32_t last = (uint32_t)(dir->size >> fs->block_bits);
     struct wpath p = {0};
     bool dx = false, special = len <= 2 && name[0] == '.' && (len == 1 || name[1] == '.');
     int err = 0;
 
-    if (e4_dir_is_dx(dir) && !special) {
+    if (e4_dir_is_dx(dir) && !special && !linear) {
         struct e4_dx_hash hh;
         if (wprobe(dir, name, len, &p, &hh) == 0)
             dx = true;
@@ -834,11 +834,9 @@ static int find_pass(struct e4_inode *dir, const char *name, unsigned len, const
     return err ? err : E4_ERR_NOENT;
 }
 
-/* finds the entry of name (the exact name first, then a casefolded match): its block
- * (referenced), offset and the previous entry's offset (UINT32_MAX: first) */
-static int find_entry(struct e4_inode *dir, const char *name, unsigned len, struct e4_buf **out, uint32_t *off,
-                      uint32_t *prev) {
-    int err = find_pass(dir, name, len, NULL, -1, NULL, out, off, prev);
+static int find_exact_or_folded(struct e4_inode *dir, bool linear, const char *name, unsigned len, struct e4_buf **out,
+                                uint32_t *off, uint32_t *prev) {
+    int err = find_pass(dir, linear, name, len, NULL, -1, NULL, out, off, prev);
     if (err != E4_ERR_NOENT || !e4_dir_casefolded(dir))
         return err;
     char *scratch = e4_os_alloc(2 * E4_CF_MAX);
@@ -846,8 +844,20 @@ static int find_entry(struct e4_inode *dir, const char *name, unsigned len, stru
         return E4_ERR_NOMEM;
     int flen = e4_casefold(dir->fs, name, len, scratch + E4_CF_MAX, E4_CF_MAX);
     if (flen >= 0)
-        err = find_pass(dir, name, len, scratch + E4_CF_MAX, flen, scratch, out, off, prev);
+        err = find_pass(dir, linear, name, len, scratch + E4_CF_MAX, flen, scratch, out, off, prev);
     e4_os_free(scratch);
+    return err;
+}
+
+/* finds the entry of name (the exact name first, then a casefolded match): its block
+ * (referenced), offset and the previous entry's offset (UINT32_MAX: first) */
+static int find_entry(struct e4_inode *dir, const char *name, unsigned len, struct e4_buf **out, uint32_t *off,
+                      uint32_t *prev) {
+    int err = find_exact_or_folded(dir, false, name, len, out, off, prev);
+    /* the callers looked the name up: it's there. Names of one hash can go on in the leaves of
+     * the next index node, where the search by hash above doesn't follow them */
+    if (err == E4_ERR_NOENT && e4_dir_is_dx(dir))
+        err = find_exact_or_folded(dir, true, name, len, out, off, prev);
     return err;
 }
 
