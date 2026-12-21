@@ -387,11 +387,16 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
     if (err)
         return err;
     unsigned ft = e4_mode_to_ft(src->mode);
+    /* both directories first: an inline one that needs a block the volume doesn't have would
+     * leave the file with both names */
+    err = e4_dir_add_prepare(&h, ndir);
+    if (!err && odir != ndir)
+        err = e4_dir_add_prepare(&h, odir);
+    if (err)
+        return e4_tx_end_err(&h, err);
     if (recase) {
         /* remove first: both names fold to the same entry */
-        err = e4_dir_add_prepare(&h, ndir);
-        if (!err)
-            err = e4_dir_remove(&h, odir, oname, olen, NULL);
+        err = e4_dir_remove(&h, odir, oname, olen, NULL);
         if (!err) {
             err = e4_dir_add(&h, ndir, nname, nlen, src->ino, ft);
             if (err)
@@ -562,6 +567,14 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
             e4_unreserve_clusters(fs, 4);
         e4_os_free(tblk);
         return err;
+    }
+    /* the last step sets the entry's type: an inline directory gets its block now */
+    err = e4_dir_add_prepare(&h, dir);
+    if (err) {
+        if (was_dir)
+            e4_unreserve_clusters(fs, 4);
+        e4_os_free(tblk);
+        return e4_tx_end_err(&h, err);
     }
     if (was_dir) {
         uint32_t budget = 1u << 20;
