@@ -779,7 +779,18 @@ int e4_shutdown(struct e4_fs *fs) {
     return err;
 }
 
-void e4_abandon(struct e4_fs *fs) {
+uint32_t e4_super_ident(const void *raw) {
+    const struct e4_super *sb = raw;
+    uint32_t c = e4_crc32c(~0u, sb->s_uuid, sizeof(sb->s_uuid));
+
+    c = e4_crc32c(c, &sb->s_magic, sizeof(sb->s_magic));
+    c = e4_crc32c(c, &sb->s_mkfs_time, sizeof(sb->s_mkfs_time));
+    c = e4_crc32c(c, &sb->s_mtime, sizeof(sb->s_mtime));
+    c = e4_crc32c(c, &sb->s_mnt_count, sizeof(sb->s_mnt_count));
+    return e4_crc32c(c, &sb->s_lastcheck, sizeof(sb->s_lastcheck));
+}
+
+void e4_abandon(struct e4_fs *fs, const char *why) {
     if (fs->readonly || !fs->tx_lock)
         return;
     e4_os_lock_excl(fs->tx_lock);
@@ -789,7 +800,7 @@ void e4_abandon(struct e4_fs *fs) {
     e4_os_lock_excl(fs->commit_lock);
     fs->readonly = true;
     e4_os_unlock(fs->commit_lock);
-    e4_snprintf(fs->ro_reason, sizeof(fs->ro_reason), "the volume is being overwritten");
+    e4_strlcpy(fs->ro_reason, why, sizeof(fs->ro_reason));
 }
 
 int e4_unmount(struct e4_fs *fs) {

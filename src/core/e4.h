@@ -85,7 +85,10 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
 int e4_shutdown(struct e4_fs *fs);
 /* The volume is someone else's now (a formatter's): nothing is written any more, what isn't
  * on disk yet is lost. */
-void e4_abandon(struct e4_fs *fs);
+void e4_abandon(struct e4_fs *fs, const char *why);
+/* a number that tells the volume whose superblock (raw, 1 KiB) this is from others, and from
+ * itself once anything else has mounted or checked it: it doesn't change during a mount of ours */
+uint32_t e4_super_ident(const void *raw);
 /* Writes everything back and frees the fs; every inode must have been put. */
 int e4_unmount(struct e4_fs *fs);
 

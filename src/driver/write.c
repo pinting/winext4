@@ -951,6 +951,15 @@ static void tick_all(void) {
     for (vcb = e4_vcb_next(NULL); vcb; vcb = e4_vcb_next(vcb)) {
         int err;
 
+        if (!vcb->kdev.override_verify) {
+            bool lost;
+
+            FsRtlEnterFileSystem();
+            lost = e4_medium_lost(vcb);
+            FsRtlExitFileSystem();
+            if (lost)
+                continue;
+        }
         if (vcb->flags & (VCB_DISMOUNTED | VCB_READONLY | VCB_LOCKED | VCB_SHUTDOWN))
             continue;
         FsRtlEnterFileSystem();

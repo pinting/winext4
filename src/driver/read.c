@@ -40,7 +40,7 @@ NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write) {
     /* a formatter or a checker at work on the locked volume: the file system writes nothing
      * over it from now on, not even at the dismount, and goes when the lock does */
     if (write && !(vcb->flags & (VCB_RAW | VCB_DISMOUNTED))) {
-        e4_abandon(vcb->fs);
+        e4_abandon(vcb->fs, "the volume is being overwritten");
         e4_vcb_set(vcb, VCB_RAW | VCB_READONLY);
     }
 

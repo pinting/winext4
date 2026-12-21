@@ -106,9 +106,22 @@ typedef struct e4_kdev {
     PDEVICE_OBJECT target;      /* top of the volume's stack */
     PFILE_OBJECT fo;            /* optional file object for the IRPs */
     ULONG sector;
-    BOOLEAN override_verify;    /* SL_OVERRIDE_VERIFY_VOLUME (during mount/verify) */
+    /* SL_OVERRIDE_VERIFY_VOLUME: always, but on a mounted volume whose medium can be changed.
+     * There the disk's STATUS_VERIFY_REQUIRED is answered by a look at the medium: */
+    BOOLEAN override_verify;
+    volatile LONG gone;         /* it's another one, or none: nothing is read or written any more */
+    uint32_t ident;             /* e4_super_ident of the volume mounted */
+    KEVENT verify_gate;         /* one looks at a time */
+    PDEVICE_OBJECT verify_dev[2];   /* referenced: where Windows sets DO_VERIFY_VOLUME */
     volatile LONG io_errors;
 } e4_kdev;
+
+/* whether Windows wants the medium looked at */
+static inline bool e4_kdev_doubt(const e4_kdev* d) {
+    return !d->override_verify && (((d->verify_dev[0] ? d->verify_dev[0]->Flags : 0) |
+                                    (d->verify_dev[1] ? d->verify_dev[1]->Flags : 0)) & DO_VERIFY_VOLUME);
+}
+bool e4_kdev_same_medium(e4_kdev* d);
 
 void* e4_alloc(POOL_TYPE type, SIZE_T size);
 void* e4_zalloc(POOL_TYPE type, SIZE_T size);
@@ -431,6 +444,7 @@ NTSTATUS e4_cc_init(void);
 
 /* mount.c */
 NTSTATUS e4_dismount(e4_vcb* vcb);
+bool e4_medium_lost(e4_vcb* vcb);
 /* drops a reference in open_files: the volume may be gone then */
 void e4_vcb_release(e4_vcb* vcb);
 /* the mounted volume after prev (NULL: the first), referenced; prev is released */

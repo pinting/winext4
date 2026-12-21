@@ -189,12 +189,69 @@ static NTSTATUS io_chunk(e4_kdev* d, UCHAR major, uint64_t off, void* buf, ULONG
     return st;
 }
 
+/* Windows' disk driver wants the medium verified after a change of it, but also when a request
+ * to a removable disk (a USB stick) timed out. So is it still the one that was mounted? If not,
+ * the volume is gone: nothing of it may reach the new one, and e4_medium_lost dismounts it. */
+bool e4_kdev_same_medium(e4_kdev* d) {
+    e4_kdev probe = { .target = d->target, .fo = d->fo, .sector = d->sector, .override_verify = TRUE };
+    ULONG len = d->sector > 4096 ? d->sector : 4096;
+    PDEVICE_OBJECT dev = IoGetDeviceToVerify(PsGetCurrentThread());
+    NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
+    bool same = false;
+    uint8_t* buf;
+
+    IoSetDeviceToVerify(PsGetCurrentThread(), NULL);
+    KeWaitForSingleObject(&d->verify_gate, Executive, KernelMode, FALSE, NULL);
+    if (d->gone) {
+        KeSetEvent(&d->verify_gate, IO_NO_INCREMENT, FALSE);
+        return false;
+    }
+    buf = e4_alloc(NonPagedPoolNx, len);
+    /* after a reset the device may need a moment; one without a medium says so */
+    for (ULONG tries = 0; buf && tries < VERIFY_TRIES; tries++) {
+        st = io_chunk(&probe, IRP_MJ_READ, 0, buf, len, 0);
+        if (NT_SUCCESS(st) || st == STATUS_NO_MEDIA_IN_DEVICE || st == STATUS_NO_SUCH_DEVICE ||
+            st == STATUS_DEVICE_DOES_NOT_EXIST || st == STATUS_DEVICE_REMOVED || st == STATUS_DELETE_PENDING ||
+            st == STATUS_DEVICE_NOT_CONNECTED)
+            break;
+        e4_os_sleep_ms(VERIFY_WAIT_MS);
+    }
+    if (NT_SUCCESS(st))
+        same = e4_super_ident(buf + 1024) == d->ident;
+    e4_free(buf);
+    if (same) {
+        /* it is: the devices that insist are told, as every file system does */
+        for (int i = 0; i < 2; i++)
+            if (d->verify_dev[i])
+                d->verify_dev[i]->Flags &= ~DO_VERIFY_VOLUME;
+        if (dev)
+            dev->Flags &= ~DO_VERIFY_VOLUME;
+        LOG("the disk wanted its medium verified: it's the same one\n");
+    } else if (!no_memory(st)) {
+        InterlockedExchange(&d->gone, 1);
+        WARN("the medium was changed or taken out (0x%08lx)\n", st);
+    }
+    KeSetEvent(&d->verify_gate, IO_NO_INCREMENT, FALSE);
+    return same;
+}
+
+/* true if a request that failed with st is to be sent again: the medium is the same */
+static bool verify_retry(e4_kdev* d, NTSTATUS st, ULONG* tries) {
+    if (st != STATUS_VERIFY_REQUIRED || d->override_verify || !e4_kdev_same_medium(d))
+        return false;
+    if ((*tries)++ >= VERIFY_TRIES)
+        return false;
+    if (*tries > 1)
+        e4_os_sleep_ms(VERIFY_WAIT_MS);
+    return true;
+}
+
 /* Zero-relock MDL transfer using a caller-owned locked MDL (IoBuildPartialMdl, no
  * MmProbeAndLockPages / MmUnlockPages / MmGetSystemAddressForMdlSafe). */
 NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, ULONG mdl_off, ULONG len, unsigned flags) {
     PUCHAR base = (PUCHAR)MmGetMdlVirtualAddress(orig_mdl);
     bool write = major != IRP_MJ_READ;
-    ULONG tries = 0;
+    ULONG tries = 0, verify_tries = 0;
 
     while (len) {
         ULONG n = min(len, (ULONG)IO_CHUNK);
@@ -208,6 +265,10 @@ NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, UL
             if (nomem_retry(STATUS_NO_MEMORY, write, &tries))
                 continue;
             return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (d->gone) {
+            IoFreeIrp(irp);
+            return STATUS_WRONG_VOLUME;
         }
         pmdl = IoAllocateMdl(base + mdl_off, n, FALSE, FALSE, NULL);
         if (!pmdl) {
@@ -247,7 +308,7 @@ NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, UL
         IoFreeMdl(pmdl);
         IoFreeIrp(irp);
         if (!NT_SUCCESS(st)) {
-            if (nomem_retry(st, write, &tries))
+            if (nomem_retry(st, write, &tries) || verify_retry(d, st, &verify_tries))
                 continue;
             InterlockedIncrement(&d->io_errors);
             InterlockedIncrement64(&g_e4.io_errors);
@@ -277,6 +338,24 @@ typedef struct e4_async_ctx {
     bool update_pos;
 } e4_async_ctx;
 
+/* completes the request of an asynchronous transfer */
+static void async_finish(e4_async_ctx* c, NTSTATUS st) {
+    ULONG_PTR info = NT_SUCCESS(st) ? c->success_info : 0;
+
+    if (NT_SUCCESS(st)) {
+        if (c->update_pos && c->fo)
+            c->fo->CurrentByteOffset.QuadPart = (LONGLONG)c->file_off + (LONGLONG)info;
+        if (c->mark_modified && c->fo)
+            InterlockedOr((volatile LONG*)&c->fo->Flags, FO_FILE_MODIFIED);
+    } else {
+        ERR("async %s of %lu bytes failed: 0x%08lx", c->major == IRP_MJ_READ ? "read" : "write", c->total_len, st);
+    }
+    e4_fcb_async_end(c->fcb);
+    c->orig_irp->IoStatus.Status = st;
+    c->orig_irp->IoStatus.Information = info;
+    IoCompleteRequest(c->orig_irp, NT_SUCCESS(st) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);
+}
+
 static NTSTATUS __stdcall async_io_done(PDEVICE_OBJECT dev, PIRP sub_irp, PVOID Context) {
     e4_async_ctx* ctx = Context;
     PMDL pmdl = sub_irp->MdlAddress;
@@ -296,26 +375,10 @@ static NTSTATUS __stdcall async_io_done(PDEVICE_OBJECT dev, PIRP sub_irp, PVOID 
     IoFreeIrp(sub_irp);
 
     if (InterlockedDecrement(&ctx->remaining) == 0) {
-        NTSTATUS final_st = (NTSTATUS)ctx->status;
-        PIRP orig_irp = ctx->orig_irp;
-        e4_fcb* fcb = ctx->fcb;
-        PFILE_OBJECT fo = ctx->fo;
-        ULONG_PTR info = NT_SUCCESS(final_st) ? ctx->success_info : 0;
+        e4_async_ctx done = *ctx;
 
-        if (NT_SUCCESS(final_st)) {
-            if (ctx->update_pos && fo)
-                fo->CurrentByteOffset.QuadPart = (LONGLONG)ctx->file_off + (LONGLONG)info;
-            if (ctx->mark_modified && fo)
-                InterlockedOr((volatile LONG*)&fo->Flags, FO_FILE_MODIFIED);
-        } else {
-            ERR("async %s of %lu bytes failed: 0x%08lx", ctx->major == IRP_MJ_READ ? "read" : "write",
-                ctx->total_len, final_st);
-        }
         e4_free(ctx);
-        e4_fcb_async_end(fcb);
-        orig_irp->IoStatus.Status = final_st;
-        orig_irp->IoStatus.Information = info;
-        IoCompleteRequest(orig_irp, NT_SUCCESS(final_st) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);
+        async_finish(&done, (NTSTATUS)done.status);
     }
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -414,6 +477,21 @@ NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJE
     ULONG tries = 0;
     NTSTATUS st;
 
+    /* a medium that can be changed: the disk may refuse any request until somebody has looked at
+     * it, which a completion routine can't. (Such disks take one request at a time anyway.) */
+    if (!d->override_verify) {
+        e4_async_ctx c = { .fcb = fcb, .orig_irp = orig_irp, .fo = fo, .file_off = file_off, .total_len = total_len,
+                           .success_info = success_info, .major = major, .mark_modified = mark_modified,
+                           .update_pos = update_pos };
+
+        IoMarkIrpPending(orig_irp);
+        st = STATUS_SUCCESS;
+        for (ULONG i = 0; i < nruns && NT_SUCCESS(st); i++)
+            st = e4_kdev_mdl_io(d, major, runs[i].disk_off, orig_irp->MdlAddress, runs[i].mdl_off, runs[i].len, flags);
+        async_finish(&c, st);
+        return STATUS_PENDING;
+    }
+
     do
         st = mdl_io_async(d, fcb, orig_irp, fo, major, runs, nruns, file_off, total_len, success_info, flags,
                           mark_modified, update_pos);
@@ -423,15 +501,18 @@ NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJE
 
 static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsigned flags) {
     uint8_t* p = buf;
-    ULONG tries = 0;
+    ULONG tries = 0, verify_tries = 0;
     LONG64 t0 = e4_perf_now();
     int k = major == IRP_MJ_READ ? 0 : 1;
 
     InterlockedAdd64(&g_e4.dev_bytes[k], (LONG64)len);
     while (len) {
         ULONG n = (ULONG)min(len, (size_t)IO_CHUNK);
-        NTSTATUS st = io_chunk(d, major, off, p, n, flags);
-        if (nomem_retry(st, major != IRP_MJ_READ, &tries))
+        NTSTATUS st;
+        if (d->gone)
+            return E4_ERR_IO;
+        st = io_chunk(d, major, off, p, n, flags);
+        if (nomem_retry(st, major != IRP_MJ_READ, &tries) || verify_retry(d, st, &verify_tries))
             continue;
         if (!NT_SUCCESS(st)) {
             InterlockedIncrement(&d->io_errors);
@@ -466,6 +547,8 @@ int e4_os_flush(void* dev) {
     ULONG tries = 0, verify_tries = 0;
 
 again:
+    if (d->gone)
+        return E4_ERR_IO;
     irp = IoAllocateIrp(d->target->StackSize, FALSE);
     if (!irp) {
         if (nomem_retry(STATUS_NO_MEMORY, true, &tries))
@@ -488,9 +571,11 @@ again:
     if (nomem_retry(st, true, &tries))
         goto again;
     /* Windows' disk driver answers so for a removable disk (a USB stick) that let a request
-     * time out. Reads and writes override it (SL_OVERRIDE_VERIFY_VOLUME: the disk driver then
-     * tries again by itself), but a flush can't: it's only to be sent again. */
-    if (st == STATUS_VERIFY_REQUIRED && verify_tries++ < VERIFY_TRIES) {
+     * time out. Reads and writes can override it (SL_OVERRIDE_VERIFY_VOLUME: the disk driver
+     * then tries again by itself), but a flush can't: it's only to be sent again. */
+    if (verify_retry(d, st, &verify_tries))
+        goto again;
+    if (st == STATUS_VERIFY_REQUIRED && d->override_verify && verify_tries++ < VERIFY_TRIES) {
         e4_os_sleep_ms(VERIFY_WAIT_MS);
         goto again;
     }
@@ -517,6 +602,10 @@ int e4_os_discard(void* dev, const uint64_t* r, unsigned n) {
 
     if (!a)
         return 0;   /* this time only */
+    if (d->gone || (e4_kdev_doubt(d) && !e4_kdev_same_medium(d))) {
+        e4_free(a);
+        return 0;
+    }
     RtlZeroMemory(a, len);
     a->Size = sizeof(*a);
     a->Action = DeviceDsmAction_Trim;

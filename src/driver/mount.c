@@ -115,6 +115,9 @@ static USHORT label_utf16(const char* label, WCHAR* out, USHORT max_chars) {
 
 /* what a VCB has besides its volume; the VCB goes with its device */
 static void free_vcb(e4_vcb* vcb) {
+    for (int i = 0; i < 2; i++)
+        if (vcb->kdev.verify_dev[i])
+            ObDereferenceObject(vcb->kdev.verify_dev[i]);
     if (vcb->spare_vpb)
         ExFreePoolWithTag(vcb->spare_vpb, E4_TAG);
     e4_ci_cache_free(vcb);
@@ -199,6 +202,7 @@ static NTSTATUS mount_volume(PIRP Irp) {
     vcb->kdev.target = target;
     vcb->kdev.sector = sector;
     vcb->kdev.override_verify = TRUE;
+    KeInitializeEvent(&vcb->kdev.verify_gate, SynchronizationEvent, TRUE);
     KeInitializeEvent(&vcb->gate, SynchronizationEvent, TRUE);
     ExInitializeResourceLite(&vcb->resource);
     ExInitializeResourceLite(&vcb->ns);
@@ -263,6 +267,21 @@ static NTSTATUS mount_volume(PIRP Irp) {
     vcb->volume_fcb->header.AllocationSize.QuadPart = (LONGLONG)length;
     vcb->volume_fcb->header.ValidDataLength.QuadPart = (LONGLONG)length;
 
+    if (removable) {
+        /* what tells it from another medium: as the mount left it */
+        Status = read_super(&probe_dev, sector, &sb, &sblen);
+        if (!NT_SUCCESS(Status))
+            goto fail;
+        vcb->kdev.ident = e4_super_ident(sb + 1024);
+        e4_free(sb);
+        vcb->kdev.verify_dev[0] = real;
+        if (real->DriverObject == g_e4.drvobj)
+            vcb->kdev.verify_dev[1] = ((e4_voldev*)real->DeviceExtension)->lower_base;
+        for (int i = 0; i < 2; i++)
+            if (vcb->kdev.verify_dev[i])
+                ObReferenceObject(vcb->kdev.verify_dev[i]);
+    }
+
     IoAcquireVpbSpinLock(&irql);
     vpb->DeviceObject = vdo;
     vpb->SerialNumber = (ULONG)vcb->uuid[0] << 24 | (ULONG)vcb->uuid[1] << 16 | (ULONG)vcb->uuid[2] << 8 | vcb->uuid[3];
@@ -279,6 +298,7 @@ static NTSTATUS mount_volume(PIRP Irp) {
 
     vdo->Flags &= ~DO_DEVICE_INITIALIZING;
     real->Flags &= ~DO_VERIFY_VOLUME;
+    vcb->kdev.override_verify = !removable;
 
     LOG("mounted ext4 \"%s\" %02x%02x%02x%02x-...: %llu blocks of %lu%s%s%s%s\n", st.label, st.uuid[0], st.uuid[1],
         st.uuid[2], st.uuid[3], (unsigned long long)st.blocks, st.block_size,
@@ -316,6 +336,9 @@ static NTSTATUS verify_volume(PIRP Irp) {
         return STATUS_INVALID_PARAMETER;
     if (vcb->flags & VCB_DISMOUNTED)
         return STATUS_WRONG_VOLUME;
+    if (!vcb->kdev.override_verify)
+        /* (if it isn't, the commit thread dismounts it: here the I/O manager has the device) */
+        return e4_kdev_same_medium(&vcb->kdev) ? STATUS_SUCCESS : STATUS_WRONG_VOLUME;
 
     Status = read_super(&vcb->kdev, vcb->kdev.sector, &sb, &sblen);
     if (NT_SUCCESS(Status)) {
@@ -627,6 +650,24 @@ NTSTATUS e4_dismount(e4_vcb* vcb) {
     KeSetEvent(&vcb->gate, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&g_e4.reap, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
+}
+
+/* Whether the volume's medium isn't there any more (looked at only if Windows has a doubt):
+ * the volume is dismounted then, without a write. The caller has the VCB referenced and holds
+ * no lock. */
+bool e4_medium_lost(e4_vcb* vcb) {
+    e4_kdev* d = &vcb->kdev;
+
+    if (d->override_verify || (vcb->flags & (VCB_DISMOUNTED | VCB_RAW)))
+        return false;
+    if (!d->gone && e4_kdev_doubt(d))
+        e4_kdev_same_medium(d);
+    if (!d->gone)
+        return false;
+    e4_abandon(vcb->fs, "its medium was changed");
+    e4_vcb_set(vcb, VCB_READONLY);
+    e4_dismount(vcb);
+    return true;
 }
 
 /* ------------------------------------------------------------------------

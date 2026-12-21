@@ -84,6 +84,14 @@ NTSTATUS e4_fsd_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         goto out;
     }
 
+    /* another card in the reader: the open starts over, and finds what is in it now */
+    if (sl->MajorFunction == IRP_MJ_CREATE && !vcb->kdev.override_verify && e4_medium_lost(vcb)) {
+        bool relative = sl->FileObject && sl->FileObject->RelatedFileObject;
+
+        Status = relative ? e4_complete(Irp, STATUS_VOLUME_DISMOUNTED, 0) : e4_complete(Irp, STATUS_REPARSE, IO_REMOUNT);
+        goto out;
+    }
+
     __try {
         LONG64 t0 = e4_perf_now();
         UCHAR major = sl->MajorFunction;
