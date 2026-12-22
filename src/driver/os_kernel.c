@@ -189,6 +189,12 @@ static NTSTATUS io_chunk(e4_kdev* d, UCHAR major, uint64_t off, void* buf, ULONG
     return st;
 }
 
+/* what a device answers that isn't there any more, or has no medium: asking again won't help */
+static bool device_gone(NTSTATUS st) {
+    return st == STATUS_NO_MEDIA_IN_DEVICE || st == STATUS_NO_SUCH_DEVICE || st == STATUS_DEVICE_DOES_NOT_EXIST ||
+           st == STATUS_DEVICE_REMOVED || st == STATUS_DELETE_PENDING || st == STATUS_DEVICE_NOT_CONNECTED;
+}
+
 /* Windows' disk driver wants the medium verified after a change of it, but also when a request
  * to a removable disk (a USB stick) timed out. So is it still the one that was mounted? If not,
  * the volume is gone: nothing of it may reach the new one, and e4_medium_lost dismounts it. */
@@ -210,9 +216,7 @@ bool e4_kdev_same_medium(e4_kdev* d) {
     /* after a reset the device may need a moment; one without a medium says so */
     for (ULONG tries = 0; buf && tries < VERIFY_TRIES; tries++) {
         st = io_chunk(&probe, IRP_MJ_READ, 0, buf, len, 0);
-        if (NT_SUCCESS(st) || st == STATUS_NO_MEDIA_IN_DEVICE || st == STATUS_NO_SUCH_DEVICE ||
-            st == STATUS_DEVICE_DOES_NOT_EXIST || st == STATUS_DEVICE_REMOVED || st == STATUS_DELETE_PENDING ||
-            st == STATUS_DEVICE_NOT_CONNECTED)
+        if (NT_SUCCESS(st) || device_gone(st))
             break;
         e4_os_sleep_ms(VERIFY_WAIT_MS);
     }
@@ -576,8 +580,16 @@ again:
     if (verify_retry(d, st, &verify_tries))
         goto again;
     if (st == STATUS_VERIFY_REQUIRED && d->override_verify && verify_tries++ < VERIFY_TRIES) {
-        e4_os_sleep_ms(VERIFY_WAIT_MS);
-        goto again;
+        /* a read, which can override it, tells whether the disk was pulled out: WinLUKS answers
+         * flushes like this then, and its container stays open for as long as we try */
+        uint8_t* buf = e4_alloc(NonPagedPoolNx, d->sector);
+        bool gone = buf && device_gone(io_chunk(d, IRP_MJ_READ, 0, buf, d->sector, 0));
+
+        e4_free(buf);
+        if (!gone) {
+            e4_os_sleep_ms(VERIFY_WAIT_MS);
+            goto again;
+        }
     }
     e4_perf_add(&g_e4.dev_count[2], &g_e4.dev_ticks[2], t0);
     /* devices without a cache may not implement flushing */

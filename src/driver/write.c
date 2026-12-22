@@ -948,7 +948,7 @@ NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
 /* "Quick removal": how long after a change it's committed. Nobody pulls a disk out this soon,
  * and files copied one after another share their commits (one for each took ten writes to a USB
  * stick per small file). */
-#define SOON_MS  300
+#define SOON_MS  100
 
 static KEVENT tick_stop, tick_soon;
 static PVOID tick_thread;
