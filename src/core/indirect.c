@@ -140,6 +140,49 @@ static int ip_dirty(struct e4_tx *h, struct e4_inode *in, struct ipath *p, int l
     return level == 0 ? e4_inode_write(h, in) : e4_tx_dirty(h, p->b[level]);
 }
 
+static bool all_zero(const uint32_t *a, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        if (a[i])
+            return false;
+    return true;
+}
+
+/* frees the pointer blocks of a path that are empty, from the deepest one up; returns how many or an error */
+static int ip_prune(struct e4_tx *h, struct e4_inode *in, struct ipath *p) {
+    int freed = 0;
+
+    for (int k = 3; k >= 1; k--) {
+        if (!p->b[k])
+            continue;
+        if (!all_zero((const uint32_t *)p->b[k]->data, in->fs->block_size / 4))
+            break;
+        uint64_t blk = p->b[k]->blk;
+        ip_arr(in, p, k - 1)[p->off[k - 1]] = 0;
+        int err = ip_dirty(h, in, p, k - 1);
+        e4_brelse(p->b[k]);
+        p->b[k] = NULL;
+        if (!err)
+            err = e4_free_blocks(h, in, blk, 1);
+        if (err)
+            return err;
+        freed++;
+    }
+    return freed;
+}
+
+/* no space for what the path was made for: its new pointer blocks go again. Returns the error */
+static int ip_undo(struct e4_tx *h, struct e4_inode *in, struct ipath *p, int err) {
+    if (err == E4_ERR_NOSPC || err == E4_ERR_DQUOT) {
+        int rc = ip_prune(h, in, p);
+        if (rc > 0)
+            rc = e4_inode_write(h, in);     /* (its count of blocks) */
+        if (rc < 0)
+            err = rc;
+    }
+    ip_release(p);
+    return err;
+}
+
 /* walks to lblk; with h, missing pointer blocks are allocated. Returns 1 if a pointer
  * block is missing (without h). */
 static int ip_walk(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, struct ipath *p) {
@@ -190,10 +233,8 @@ int e4_ind_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
     struct e4_fs *fs = in->fs;
     struct ipath p;
     int err = ip_walk(h, in, lblk, &p);
-    if (err) {
-        ip_release(&p);
-        return err;
-    }
+    if (err)
+        return ip_undo(h, in, &p, err);
     int l = p.depth - 1;
     uint32_t *arr = ip_arr(in, &p, l), at = p.off[l];
     if (arr[at]) {
@@ -222,8 +263,9 @@ int e4_ind_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
         for (uint32_t i = 0; i < got; i++)
             arr[at + i] = (uint32_t)(pblk + i);
         err = ip_dirty(h, in, &p, l);
-    }
-    ip_release(&p);
+        ip_release(&p);
+    } else
+        err = ip_undo(h, in, &p, err);
     if (err)
         return err;
     m->lblk = lblk;
@@ -233,17 +275,9 @@ int e4_ind_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
     return 0;
 }
 
-static bool all_zero(const uint32_t *a, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++)
-        if (a[i])
-            return false;
-    return true;
-}
-
 int e4_ind_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t to, uint32_t *budget) {
     struct e4_fs *fs = in->fs;
-    uint32_t per = fs->block_size / 4;
-    uint64_t lblk = from;
+    uint64_t lblk = from, looked = 0;
     int err = 0;
 
     while (lblk < to) {
@@ -256,6 +290,22 @@ int e4_ind_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t 
         if (m.kind == E4_MAP_HOLE) {
             if (m.len == 0)
                 break;
+            /* a pointer block without any pointers (left behind when the volume got full) looks like a hole too */
+            struct ipath e;
+            err = ip_walk(NULL, in, (uint32_t)lblk, &e);
+            if (err == E4_ERR_FBIG)
+                break;      /* past what a block map can hold */
+            struct e4_buf *last = e.b[3] ? e.b[3] : e.b[2] ? e.b[2] : e.b[1];
+            if (err >= 0 && last && last->blk != looked) {
+                looked = last->blk;
+                err = ip_prune(h, in, &e);
+                if (err > 0)
+                    (*budget)--;
+            }
+            ip_release(&e);
+            if (err < 0)
+                return err;
+            err = 0;
             lblk += m.len;
             continue;
         }
@@ -274,17 +324,10 @@ int e4_ind_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t 
         if (!err)
             err = e4_free_blocks(h, in, m.pblk, n);
         /* pointer blocks left empty go too */
-        for (int k = l; !err && k >= 1; k--) {
-            if (!all_zero((const uint32_t *)p.b[k]->data, per))
-                break;
-            uint64_t blk = p.b[k]->blk;
-            uint32_t *up = ip_arr(in, &p, k - 1);
-            up[p.off[k - 1]] = 0;
-            err = ip_dirty(h, in, &p, k - 1);
-            e4_brelse(p.b[k]);
-            p.b[k] = NULL;
-            if (!err)
-                err = e4_free_blocks(h, in, blk, 1);
+        if (!err) {
+            err = ip_prune(h, in, &p);
+            if (err > 0)
+                err = 0;
         }
         ip_release(&p);
         if (err)
