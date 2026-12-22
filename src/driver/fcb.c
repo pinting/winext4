@@ -112,9 +112,14 @@ static void fcb_free(e4_fcb* fcb) {
 
 /* the attributes from the inode (the sizes Windows sees are the header's) */
 void e4_fcb_refresh(e4_fcb* fcb) {
+    struct e4_attr attr;
+
     if (!fcb->inode)
         return;
-    e4_getattr(fcb->inode, &fcb->attr);
+    /* made aside: e4_getattr zeroes what it fills, and other threads look at the type and the
+     * flags with no lock held (a write by one had the other's fail, the file being "no file") */
+    e4_getattr(fcb->inode, &attr);
+    fcb->attr = attr;
     fcb->is_dir = (fcb->attr.mode & E4_S_IFMT) == E4_S_IFDIR;
 }
 
