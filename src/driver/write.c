@@ -938,15 +938,19 @@ NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
 }
 
 /* ------------------------------------------------------------------------
- * The commit thread: e4_tick about once a second on every writable volume, and freeing the
- * dismounted volumes
+ * The commit thread: e4_tick about once a second on every writable volume, the commits of
+ * volumes whose disk may be pulled out at any time, and freeing the dismounted volumes
  * ------------------------------------------------------------------------ */
 
 #define TICK_MS  1000
 #define REAP_MS  20     /* how soon to look again for a dismounted volume's last users ... */
 #define REAP_FAST 50    /* ... so many times after one went; then at every tick */
+/* "Quick removal": how long after a change it's committed. Nobody pulls a disk out this soon,
+ * and files copied one after another share their commits (one for each took ten writes to a USB
+ * stick per small file). */
+#define SOON_MS  300
 
-static KEVENT tick_stop;
+static KEVENT tick_stop, tick_soon;
 static PVOID tick_thread;
 
 static void tick_all(void) {
@@ -968,7 +972,12 @@ static void tick_all(void) {
         if (vcb->flags & (VCB_DISMOUNTED | VCB_READONLY | VCB_LOCKED | VCB_SHUTDOWN))
             continue;
         FsRtlEnterFileSystem();
-        err = e4_tick(vcb->fs);
+        if (InterlockedExchange(&vcb->commit_soon, 0) && e4_commit_pending(vcb->fs)) {
+            err = e4_commit(vcb->fs);
+            if (!err)
+                err = e4_os_flush(&vcb->kdev);
+        } else
+            err = e4_tick(vcb->fs);
         FsRtlExitFileSystem();
         if (err && e4_readonly(vcb->fs)) {
             ERR("the volume went read-only: %s\n", e4_strerror(err));
@@ -977,8 +986,13 @@ static void tick_all(void) {
     }
 }
 
+void e4_commit_soon(e4_vcb* vcb) {
+    if (!vcb->commit_soon && !InterlockedExchange(&vcb->commit_soon, 1))
+        KeSetEvent(&tick_soon, IO_NO_INCREMENT, FALSE);
+}
+
 static void __stdcall tick_main(PVOID ctx) {
-    PVOID events[2] = { &tick_stop, &g_e4.reap };
+    PVOID events[3] = { &tick_stop, &g_e4.reap, &tick_soon };
     ULONGLONG next = KeQueryInterruptTime() + TICK_MS * 10000ULL;
     ULONG fast = 0;
 
@@ -991,9 +1005,13 @@ static void __stdcall tick_main(PVOID ctx) {
         timeout.QuadPart = now >= next ? 0 : -(LONGLONG)(next - now);
         if (fast && timeout.QuadPart < -REAP_MS * 10000LL)
             timeout.QuadPart = -REAP_MS * 10000LL;
-        Status = KeWaitForMultipleObjects(2, events, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
+        Status = KeWaitForMultipleObjects(3, events, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
         if (Status == STATUS_WAIT_0)
             break;
+        if (Status == STATUS_WAIT_2) {
+            next = min(next, KeQueryInterruptTime() + SOON_MS * 10000ULL);
+            continue;
+        }
         if (Status == STATUS_WAIT_1)
             fast = REAP_FAST;
         else if (fast)
@@ -1013,6 +1031,7 @@ void e4_tick_start(void) {
     NTSTATUS Status;
 
     KeInitializeEvent(&tick_stop, NotificationEvent, FALSE);
+    KeInitializeEvent(&tick_soon, SynchronizationEvent, FALSE);
     Status = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, tick_main, NULL);
     if (!NT_SUCCESS(Status)) {
         ERR("commit thread: %08lx\n", Status);

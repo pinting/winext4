@@ -246,8 +246,10 @@ typedef struct e4_vcb {
     EX_PUSH_LOCK fcb_hash_lock;         /* changes take it exclusive (with resource): a
                                          * look takes it shared instead of the resource */
     LIST_ENTRY ccbs;                    /* every open file object's CCB (resource) */
-    bool quick_removal;                 /* a hotplug disk without a write cache policy: the
-                                         * last handle of a changed file writes everything */
+    bool quick_removal;                 /* a hotplug disk without a write cache policy: a file's
+                                         * data is written when its handle is closed, and the
+                                         * metadata right after (e4_commit_soon) */
+    volatile LONG commit_soon;
     volatile LONG open_files;           /* file objects referencing the volume */
     volatile LONG open_handles;
     volatile LONG flags;                /* VCB_*: e4_vcb_set, e4_vcb_clear */
@@ -295,6 +297,9 @@ typedef struct e4_fcb {
     ULONG attributes;                   /* FILE_ATTRIBUTE_* */
     bool is_dir, is_volume;
     bool sparse;                        /* FSCTL_SET_SPARSE or holes on disk */
+    /* FSCTL_SET_SPARSE: what the attribute says. Not for holes alone: any file made longer
+     * has some, and Windows won't attach a virtual disk whose file is "sparse" */
+    bool sparse_attr;
     uint64_t prealloc_end;              /* preallocated tail end (freed on final cleanup) */
     uint64_t alloc_valid_end;           /* [0, alloc_valid_end) has no holes (main held excl to update) */
     KSPIN_LOCK async_lock;              /* protects async_io + async_done */
@@ -412,6 +417,7 @@ NTSTATUS e4_apply_eas(e4_fcb* fcb, const FILE_FULL_EA_INFORMATION* eas, ULONG le
 NTSTATUS e4_set_symlink(e4_fcb* fcb, e4_ccb* ccb, const void* rp, ULONG len);
 void e4_vcb_label_changed(e4_vcb* vcb);
 void e4_tick_start(void);
+void e4_commit_soon(e4_vcb* vcb);       /* by the commit thread, in a moment */
 void e4_tick_stop(void);
 
 /* dispatch routines */

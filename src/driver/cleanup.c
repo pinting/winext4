@@ -81,7 +81,6 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     e4_fcb* fcb = fo ? fo->FsContext : NULL;
     e4_ccb* ccb = fo ? fo->FsContext2 : NULL;
     bool writable = !(vcb->flags & VCB_READONLY);
-    bool mutated = false;
 
     if (!fcb || fcb->type != E4_NODE_FCB)
         return e4_complete(Irp, STATUS_SUCCESS, 0);
@@ -97,7 +96,6 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     e4_fcb_async_drain(fcb);
     if (writable && fcb->inode && !fcb->is_volume) {
         if ((fo->Flags & FO_FILE_MODIFIED) && !fcb->deleted) {
-            mutated = true;
             touch_modified(fcb, ccb);
             if (ccb) {
                 ULONG filter = FILE_NOTIFY_CHANGE_LAST_WRITE;
@@ -114,7 +112,6 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
             RtlCopyMemory(fcb->del_name, ccb->name8, ccb->name8_len);
         }
         if (ccb && ccb->posix_delete) {
-            mutated = true;
             ccb->posix_delete = false;
             fcb->delete_pending = false;
             delete_now(vcb, fcb, fo, ccb, ccb->parent, ccb->name8, ccb->name8_len, fcb->handles <= 1);
@@ -125,7 +122,6 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     if (fcb->handles == 0 && fcb->delete_pending) {
         fcb->delete_pending = false;
         if (writable && !fcb->deleted) {
-            mutated = true;
             delete_now(vcb, fcb, fo, ccb, fcb->del_parent, fcb->del_name, fcb->del_len, true);
         }
     } else if (fcb->handles == 0 && fcb->deleted) {
@@ -134,7 +130,6 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         uint64_t bs = vcb->block_size;
         uint64_t rounded = ((uint64_t)fcb->header.FileSize.QuadPart + bs - 1) & ~(bs - 1);
         if (fcb->prealloc_end > rounded) {
-            mutated = true;
             e4_ilock_excl(fcb->inode);
             e4_fcb_async_drain(fcb);
             e4_fallocate(fcb->inode, rounded, fcb->prealloc_end - rounded, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
@@ -160,14 +155,9 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     /* a deleted file's inode goes with its FCB, at the close: requests on it may still run */
     ExReleaseResourceLite(&fcb->main);
 
-    /* ... and the metadata with it (only when this handle actually mutated the volume) */
-    if (mutated && writable && vcb->quick_removal && vcb->fs && e4_commit_pending(vcb->fs)) {
-        int err = e4_commit(vcb->fs);
-        if (!err)
-            err = e4_os_flush(&vcb->kdev);
-        if (err)
-            WARN("commit at close failed: %s\n", e4_strerror(err));
-    }
+    /* ... and the metadata soon after it, together with what else changes meanwhile */
+    if (writable && vcb->quick_removal && vcb->fs && e4_commit_pending(vcb->fs))
+        e4_commit_soon(vcb);
 
     fo->Flags |= FO_CLEANUP_COMPLETE;
     InterlockedDecrement(&vcb->open_handles);
