@@ -394,6 +394,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     DriverObject->DriverUnload = NULL;
     e4_fastio_init();
     DriverObject->FastIoDispatch = &g_e4.fast_io;
+    Status = e4_section_init(DriverObject);
+    if (!NT_SUCCESS(Status)) {
+        ERR("section callbacks: %08lx\n", Status);
+        goto fail;
+    }
 
     Status = create_control_device(DriverObject);
     if (!NT_SUCCESS(Status)) {

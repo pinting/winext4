@@ -234,6 +234,44 @@ static BOOLEAN __stdcall fast_mdl_read(PFILE_OBJECT fo, PLARGE_INTEGER off, ULON
     return FsRtlMdlReadDev(fo, off, len, key, mdl, iosb, dev);
 }
 
+/* A section is about to be made of the file, or flushed: it's locked for that, as Windows would do by itself. If it is
+ * to be written through, it needs blocks: see e4_alloc_grown. */
+static NTSTATUS NTAPI acquire_for_section(PFS_FILTER_CALLBACK_DATA data, PVOID* context) {
+    PFSRTL_COMMON_FCB_HEADER header = data->FileObject->FsContext;
+    ULONG protection = data->Parameters.AcquireForSectionSynchronization.PageProtection;
+    e4_fcb* fcb = fast_fcb(data->FileObject);
+    NTSTATUS Status;
+
+    UNREFERENCED_PARAMETER(context);
+    if (header && header->Resource)
+        ExAcquireResourceExclusiveLite(header->Resource, TRUE);
+    if (fcb && data->Parameters.AcquireForSectionSynchronization.SyncType == SyncTypeCreateSection &&
+        (protection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) {
+        Status = e4_alloc_grown(fcb);
+        if (!NT_SUCCESS(Status)) {
+            ExReleaseResourceLite(header->Resource);
+            return Status;
+        }
+    }
+    return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
+}
+
+static void __stdcall release_for_section(PFILE_OBJECT fo) {
+    PFSRTL_COMMON_FCB_HEADER header = fo->FsContext;
+
+    if (header && header->Resource)
+        ExReleaseResourceLite(header->Resource);
+}
+
+NTSTATUS e4_section_init(PDRIVER_OBJECT DriverObject) {
+    FS_FILTER_CALLBACKS callbacks;
+
+    RtlZeroMemory(&callbacks, sizeof(callbacks));
+    callbacks.SizeOfFsFilterCallbacks = sizeof(callbacks);
+    callbacks.PreAcquireForSectionSynchronization = acquire_for_section;
+    return FsRtlRegisterFileSystemFilterCallbacks(DriverObject, &callbacks);
+}
+
 void e4_fastio_init(void) {
     FAST_IO_DISPATCH* f = &g_e4.fast_io;
 
@@ -252,6 +290,7 @@ void e4_fastio_init(void) {
     f->FastIoUnlockAllByKey = fast_unlock_all_by_key;
     f->MdlRead = fast_mdl_read;
     f->MdlReadComplete = FsRtlMdlReadCompleteDev;
+    f->ReleaseFileForNtCreateSection = release_for_section;
     e4_cc_init();
 }
 

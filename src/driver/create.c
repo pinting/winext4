@@ -687,9 +687,10 @@ opened:
                 e4_ilock_excl(fcb->inode);
                 err = e4_fallocate(fcb->inode, 0, alloc, E4_FALLOC_KEEP_SIZE);
                 e4_iunlock(fcb->inode);
-                if (err && err != E4_ERR_UNSUPP)
+                if (err && err != E4_ERR_UNSUPP) {
                     Status = create_status(err);
-                else {
+                    e4_undo_prealloc(fcb, 0, alloc);
+                } else {
                     if (!err)
                         fcb->prealloc_end = (alloc + bs - 1) & ~(bs - 1);
                     e4_fcb_refresh(fcb);

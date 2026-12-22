@@ -218,7 +218,8 @@ static NTSTATUS set_disposition(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_cc
  * Sizes
  * ------------------------------------------------------------------------ */
 
-static NTSTATUS set_eof(e4_fcb* fcb, PFILE_OBJECT fo, PIO_STACK_LOCATION sl, uint64_t size) {
+static NTSTATUS set_eof(e4_fcb* fcb, PFILE_OBJECT fo, PIO_STACK_LOCATION sl, uint64_t size, bool for_mapping) {
+    uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
     NTSTATUS Status;
 
     if (fcb->is_dir || (fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
@@ -231,6 +232,11 @@ static NTSTATUS set_eof(e4_fcb* fcb, PFILE_OBJECT fo, PIO_STACK_LOCATION sl, uin
     if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
         return STATUS_ACCESS_DENIED;
     Status = e4_truncate_file(fcb, fo, size);
+    if (NT_SUCCESS(Status) && for_mapping && size > old) {
+        Status = e4_alloc_grown(fcb);
+        if (!NT_SUCCESS(Status))
+            e4_truncate_file(fcb, fo, old);
+    }
     if (NT_SUCCESS(Status)) {
         e4_note_write(fcb, fo);
         fo->Flags |= FO_FILE_SIZE_CHANGED;
@@ -267,9 +273,10 @@ static NTSTATUS set_allocation(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t alloc) {
             e4_ilock_excl(fcb->inode);
             err = e4_fallocate(fcb->inode, size, alloc - size, E4_FALLOC_KEEP_SIZE);
             e4_iunlock(fcb->inode);
-            if (err && err != E4_ERR_UNSUPP)
+            if (err && err != E4_ERR_UNSUPP) {
                 Status = core_status(err);
-            else if (!err && aligned > fcb->prealloc_end)
+                e4_undo_prealloc(fcb, size, alloc);
+            } else if (!err && aligned > fcb->prealloc_end)
                 fcb->prealloc_end = aligned;
             e4_fcb_refresh(fcb);
         } else if (aligned < cur_alloc) {
@@ -782,7 +789,9 @@ again:
             Status = STATUS_INVALID_PARAMETER;
             break;
         }
-        Status = set_eof(fcb, fo, sl, (uint64_t)((FILE_END_OF_FILE_INFORMATION*)buf)->EndOfFile.QuadPart);
+        /* (a paging request that doesn't come from the lazy writer: CreateFileMapping makes the file longer) */
+        Status = set_eof(fcb, fo, sl, (uint64_t)((FILE_END_OF_FILE_INFORMATION*)buf)->EndOfFile.QuadPart,
+                         (Irp->Flags & IRP_PAGING_IO) != 0);
         if (NT_SUCCESS(Status) && !sl->Parameters.SetFile.AdvanceOnly)
             e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED);
         break;

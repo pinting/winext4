@@ -5,6 +5,7 @@
  * file object goes away). */
 
 #include "winext4.h"
+#include "ondisk.h"
 
 /* discards cached data of a deleted file (nothing left to write back) */
 static void purge_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
@@ -21,13 +22,29 @@ static void purge_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
     }
 }
 
+/* The blocks of a deleted file that nobody has open go at once, as programs expect that look for free space next.
+ * The inode goes with its FCB, at the close: Windows may keep a file object of the file for seconds. */
+static void free_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
+    purge_deleted(fcb, fo);
+    if (fcb->is_dir || fcb->is_volume || !fcb->inode || (fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG ||
+        (fcb->vcb->flags & VCB_READONLY))
+        return;
+    e4_fcb_refresh(fcb);
+    if (fcb->attr.alloc_bytes) {
+        NTSTATUS Status = e4_truncate_file(fcb, fo, 0); /* (what fails is done at the close) */
+        if (!NT_SUCCESS(Status))
+            WARN("freeing deleted inode %u: %08lx, %llu bytes, size %llu\n", fcb->ino, Status, fcb->attr.alloc_bytes,
+                 fcb->header.FileSize.QuadPart);
+    }
+}
+
 static bool want_unlinked(e4_fcb* fcb) { return fcb->deleted && !fcb->is_dir && fcb->sop.DataSectionObject; }
 
 static void purge_unlinked(e4_fcb* fcb, void* ctx) {
     UNREFERENCED_PARAMETER(ctx);
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     if (!fcb->handles)
-        purge_deleted(fcb, NULL);
+        free_deleted(fcb, NULL);
     ExReleaseResourceLite(&fcb->main);
 }
 
@@ -54,6 +71,8 @@ static void delete_now(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, u
     }
     if (fcb->is_dir || fcb->attr.links == 0)
         fcb->deleted = true;
+    if (fcb->deleted && last_handle)
+        free_deleted(fcb, fo);
     if (ccb)
         e4_notify(vcb, &ccb->name, fcb->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
                   FILE_ACTION_REMOVED);
@@ -116,7 +135,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
             unlinked = true;
         }
     } else if (fcb->handles == 0 && fcb->deleted) {
-        purge_deleted(fcb, fo);
+        free_deleted(fcb, fo);
     } else if (fcb->handles == 0 && writable && !fcb->is_dir && !fcb->is_volume && fcb->inode && fcb->prealloc_end) {
         uint64_t bs = vcb->block_size;
         uint64_t rounded = ((uint64_t)fcb->header.FileSize.QuadPart + bs - 1) & ~(bs - 1);

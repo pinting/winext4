@@ -44,6 +44,21 @@ static bool has_holes(struct e4_inode* in, uint32_t bbits, uint64_t off, uint64_
     return false;
 }
 
+/* Preallocating [off, end) failed: the blocks it did get past the file's end go back, or nobody could use them for as
+ * long as the file is there. main held exclusively */
+void e4_undo_prealloc(e4_fcb* fcb, uint64_t off, uint64_t end) {
+    uint64_t mask = fcb->vcb->block_size - 1;
+    uint64_t used = max(fcb->attr.size, (uint64_t)fcb->header.FileSize.QuadPart);
+    uint64_t from = max(max(off & ~mask, (used + mask) & ~mask), fcb->prealloc_end);
+
+    end = (end + mask) & ~mask;
+    if (from >= end)
+        return;
+    e4_ilock_excl(fcb->inode);
+    e4_fallocate(fcb->inode, from, end - from, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
+    e4_iunlock(fcb->inode);
+}
+
 /* allocates the holes of a cached write as unwritten extents */
 static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
     struct e4_inode* in = fcb->inode;
@@ -65,6 +80,8 @@ static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
         else if (!err && off <= fcb->alloc_valid_end && end > fcb->alloc_valid_end)
             fcb->alloc_valid_end = end;
         e4_iunlock(in);
+        if (!NT_SUCCESS(Status))
+            e4_undo_prealloc(fcb, off, end);
         return Status;
     }
 
@@ -89,6 +106,8 @@ static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
         fcb->alloc_valid_end = end;
     }
     e4_iunlock(in);
+    if (!NT_SUCCESS(Status))
+        e4_undo_prealloc(fcb, off, end);
     return Status;
 }
 
@@ -804,6 +823,7 @@ out:
 /* SetEndOfFile and overwrites; main held exclusively */
 NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
+    struct e4_attr attr;
     LARGE_INTEGER ls;
     NTSTATUS Status = STATUS_SUCCESS;
     bool dropped = true;
@@ -828,7 +848,12 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     }
     e4_ilock_excl(fcb->inode);
     e4_fcb_async_drain(fcb);
+    e4_getattr(fcb->inode, &attr);
     err = e4_truncate(fcb->inode, size);
+    /* cached data that the file has blocks for, but that wasn't written yet, lay past the end that the disk knows:
+     * that was moved up to the new one, and now the blocks past it go */
+    if (!err && size < old && attr.size < size)
+        err = e4_truncate(fcb->inode, size);
     e4_iunlock(fcb->inode);
     if (err) {
         Status = core_status(err);
@@ -852,8 +877,36 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     /* (also when it failed half-way, and when only blocks past the end were freed) */
     if (fcb->alloc_valid_end > size)
         fcb->alloc_valid_end = size;
+    if (NT_SUCCESS(Status) && size > old)
+        fcb->grown_from = min(fcb->grown_from, old);
+    else if (fcb->grown_from >= size)
+        fcb->grown_from = ~0ULL;
     e4_fcb_refresh(fcb);
     return Status;
+}
+
+/* A program writes into a mapped view without being told of a full disk: once the pages are to be written, there
+ * is nobody left to tell, and the data is lost. NTFS gives a file its clusters when it is made longer. Here,
+ * cached writes allocate their blocks, and what a program has made longer gets them when it is mapped for writing.
+ * (Holes from before, as in a disk image that Linux made, stay.) main held exclusively. */
+NTSTATUS e4_alloc_grown(e4_fcb* fcb) {
+    uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart, from = fcb->grown_from;
+    int err;
+
+    if (from >= size || fcb->sparse_attr || fcb->is_dir || fcb->is_volume || !fcb->inode || fcb->deleted ||
+        (fcb->vcb->flags & VCB_READONLY))
+        return STATUS_SUCCESS;
+    e4_ilock_excl(fcb->inode);
+    err = e4_fallocate(fcb->inode, from, size - from, E4_FALLOC_KEEP_SIZE);
+    e4_iunlock(fcb->inode);
+    if (!err) {
+        fcb->grown_from = ~0ULL;
+        if (from <= fcb->alloc_valid_end)
+            fcb->alloc_valid_end = max(fcb->alloc_valid_end, size);
+    }
+    e4_fcb_refresh(fcb);
+    /* (block maps can't hold unwritten blocks: the paging writes allocate) */
+    return !err || err == E4_ERR_UNSUPP ? STATUS_SUCCESS : core_status(err);
 }
 
 /* removes the name (parent, name) of fcb's inode */

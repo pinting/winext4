@@ -303,6 +303,9 @@ typedef struct e4_fcb {
     bool sparse_attr;
     uint64_t prealloc_end;              /* preallocated tail end (freed on final cleanup) */
     uint64_t alloc_valid_end;           /* [0, alloc_valid_end) has no holes (main held excl to update) */
+    /* From here to its end, the file was made longer (SetEndOfFile) without blocks of its own, or nowhere:
+     * ~0. Holes that were there before aren't meant: see e4_alloc_grown */
+    uint64_t grown_from;
     /* when the file was last written, where the inode doesn't say so yet (0: it does): e4_note_write */
     volatile LONG64 wrote_mtime, wrote_ctime;
     KSPIN_LOCK async_lock;              /* protects async_io + async_done */
@@ -415,6 +418,8 @@ void e4_ci_cache_free(e4_vcb* vcb);
 
 /* changes (write.c, fileinfo.c) */
 NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
+NTSTATUS e4_alloc_grown(e4_fcb* fcb);
+void e4_undo_prealloc(e4_fcb* fcb, uint64_t off, uint64_t end);
 NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* name, unsigned len);
 NTSTATUS e4_flush_file(e4_fcb* fcb);
 NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit);
@@ -460,6 +465,7 @@ NTSTATUS e4_fsd_pnp(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_get_reparse(e4_fcb* fcb, PIRP Irp, void* out, ULONG outlen, ULONG_PTR* written);
 NTSTATUS e4_build_symlink_reparse(e4_fcb* fcb, void** out, ULONG* outlen);
 void e4_fastio_init(void);
+NTSTATUS e4_section_init(PDRIVER_OBJECT DriverObject);
 BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni, PDEVICE_OBJECT dev);
 void* e4_mdl_address(PMDL mdl);
 void* e4_user_buffer(PIRP Irp);

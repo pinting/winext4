@@ -543,8 +543,13 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
     err = check_data_write(in);
     if (err)
         return err;
-    if (size == in->size)
-        return 0;
+    if (size == in->size) {
+        /* like Linux: what's been allocated past the end goes (such as for cached data that wasn't written yet) */
+        if (in->flags & (E4_INLINE_DATA_FL | E4_APPEND_FL))
+            return 0;
+        return e4_free_range(in, (uint32_t)e4_min((size + fs->block_size - 1) >> fs->block_bits, (uint64_t)UINT32_MAX),
+                             UINT32_MAX);
+    }
     if (in->flags & E4_APPEND_FL)
         return E4_ERR_PERM;
     if (size && ((size - 1) >> fs->block_bits) >= max_blocks(in))

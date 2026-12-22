@@ -140,6 +140,7 @@ static e4_fcb* fcb_alloc(e4_vcb* vcb) {
     fcb->type = E4_NODE_FCB;
     fcb->vcb = vcb;
     fcb->refs = 1;
+    fcb->grown_from = ~0ULL;
     ExInitializeResourceLite(&fcb->main);
     ExInitializeResourceLite(&fcb->paging);
     ExInitializeFastMutex(&fcb->header_mutex);
