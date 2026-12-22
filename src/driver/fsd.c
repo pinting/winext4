@@ -55,7 +55,10 @@ static NTSTATUS route(e4_vcb* vcb, PIRP Irp) {
     case IRP_MJ_SHUTDOWN:
         return e4_complete(Irp, STATUS_SUCCESS, 0);
     case IRP_MJ_DEVICE_CONTROL:
-        /* volume IOCTLs go to the device under the file system */
+        /* Volume IOCTLs go to the device under the file system, but only from a handle of the volume: a directory that
+         * answers for its volume looks like a mount point (GetVolumePathName). */
+        if (sl->FileObject && sl->FileObject->FsContext && !((e4_fcb*)sl->FileObject->FsContext)->is_volume)
+            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
         IoSkipCurrentIrpStackLocation(Irp);
         return IoCallDriver(vcb->target, Irp);
     }
