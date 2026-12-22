@@ -293,6 +293,9 @@ typedef int (*e4_filldir)(void *ctx, const char *name, unsigned len, uint32_t in
  * entry, it means the end */
 #define E4_COOKIE_EOF UINT64_MAX
 int e4_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx);
+/* all entries, in the order that is the quickest (next means nothing); 1 if some of the directory
+ * can't be read, after the entries that can */
+int e4_dir_scan(struct e4_inode *dir, e4_filldir fill, void *ctx);
 
 /* exact lookup (casefolded directories: by the casefolded name, like Linux) */
 int e4_lookup(struct e4_inode *dir, const char *name, unsigned len, uint32_t *ino, unsigned *type);

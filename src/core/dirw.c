@@ -573,10 +573,7 @@ static int make_indexed(struct e4_tx *h, struct e4_inode *dir, struct e4_buf *b0
     put_entry(fs, dd, "..", 2, parent, E4_FT_DIR);
     dd->rec_len = rec_len_enc(bs - 12, bs);
     struct e4_dx_root_info *info = (void *)(d + 24);
-    uint8_t v = fs->def_hash;
-    if (v > E4_HASH_TEA)
-        v = E4_HASH_HALF_MD4;
-    info->hash_version = v;
+    info->hash_version = (uint8_t)e4_dx_new_version(fs);
     info->info_length = 8;
     struct e4_dx_countlimit *cl = (void *)(d + 32);
     cl->limit = (uint16_t)root_limit(fs);
@@ -981,8 +978,10 @@ static int empty_cb(void *ctx, const char *name, unsigned len, uint32_t ino, uns
 
 int e4_dir_empty(struct e4_inode *dir) {
     bool empty = true;
-    int err = e4_readdir(dir, 0, empty_cb, &empty);
-    if (err)
+    int err = e4_dir_scan(dir, empty_cb, &empty);
+    if (err < 0)
         return err;
-    return empty ? 0 : E4_ERR_NOTEMPTY;
+    if (!empty)
+        return E4_ERR_NOTEMPTY;
+    return err ? E4_ERR_CORRUPT : 0; /* (what can't be read may have names) */
 }

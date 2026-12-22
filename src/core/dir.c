@@ -197,17 +197,21 @@ static int inline_iter(struct e4_inode *dir, const uint8_t *data, uint32_t size,
  * readdir and lookup
  * ------------------------------------------------------------------------ */
 
-/* linear directories: cookie = byte position of the next entry (0 = start) */
+/* linear directories: cookie = byte position of the next entry (0 = start); 1 if some of it
+ * can't be read */
 static int linear_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx) {
     struct e4_fs *fs = dir->fs;
     uint64_t pos = cookie;
     uint32_t nblocks = (uint32_t)((dir->size + fs->block_size - 1) >> fs->block_bits);
+    int damaged = 0;
 
     for (uint32_t lblk = (uint32_t)(pos >> fs->block_bits); lblk < nblocks; lblk++) {
         struct e4_buf *b;
         int err = e4_dir_bread(dir, lblk, &b);
-        if (err == E4_ERR_CORRUPT)
-            continue; /* reported; the other blocks are still readable */
+        if (err == E4_ERR_CORRUPT) {
+            damaged = 1; /* reported; the other blocks are still readable */
+            continue;
+        }
         if (err)
             return err;
         if (!b)
@@ -233,6 +237,7 @@ static int linear_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill
         for (uint32_t o = 0; o < size;) {
             if (!e4_dirent_ok(fs, b->data, o, size)) {
                 e4_corrupt(fs, "directory entry", dir->ino);
+                damaged = 1;
                 break;
             }
             const struct e4_dirent *d = (const void *)(b->data + o);
@@ -251,10 +256,17 @@ static int linear_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill
         }
         e4_brelse(b);
     }
-    return 0;
+    return damaged;
 }
 
-int e4_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx) {
+/* whether a directory that has no index gets one when it grows (dirw.c) */
+static bool gets_index(struct e4_inode *dir) {
+    return (dir->fs->compat & E4_COMPAT_DIR_INDEX) && !(dir->flags & E4_ENCRYPT_FL) &&
+           ((dir->flags & E4_INLINE_DATA_FL) || dir->size == dir->fs->block_size);
+}
+
+/* scan: from the start, in any order */
+static int list(struct e4_inode *dir, bool scan, uint64_t cookie, e4_filldir fill, void *ctx) {
     if (!e4_is_dir(dir))
         return E4_ERR_NOTDIR;
     if (cookie == E4_COOKIE_EOF)
@@ -266,6 +278,10 @@ int e4_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx
         int err = inline_dir_load(dir, &data, &size);
         if (err)
             return err;
+        if (!scan && gets_index(dir)) {
+            err = e4_dx_list_inline(dir, data, size, cookie, fill, ctx);
+            goto out;
+        }
         if (cookie == 0 && fill(ctx, ".", 1, dir->ino, E4_FT_DIR, 1) != 0)
             goto out;
         if (cookie <= 1 && fill(ctx, "..", 2, e4_le32(data), E4_FT_DIR, 4 + 2) != 0)
@@ -280,9 +296,22 @@ int e4_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx
         if (err != E4_ERR_UNSUPP)
             return err;
         /* not usable as an index: read it as a linear directory */
+    } else if (!scan && gets_index(dir)) {
+        struct e4_buf *b;
+        int err = e4_dir_bread(dir, 0, &b);
+        if (err || !b)
+            return err == E4_ERR_CORRUPT ? 0 : err; /* (as linear_readdir) */
+        return e4_dx_list_block(dir, b, cookie, fill, ctx);
     }
     return linear_readdir(dir, cookie, fill, ctx);
 }
+
+int e4_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx) {
+    int err = list(dir, false, cookie, fill, ctx);
+    return err < 0 ? err : 0;
+}
+
+int e4_dir_scan(struct e4_inode *dir, e4_filldir fill, void *ctx) { return list(dir, true, 0, fill, ctx); }
 
 static int linear_lookup(struct e4_inode *dir, const struct e4_qname *q, uint32_t *ino, unsigned *type) {
     const char *name = q->name;

@@ -374,6 +374,12 @@ int e4_dir_find_in_block(struct e4_inode *dir, const uint8_t *blk, uint32_t size
                          uint32_t *ino, unsigned *type, uint32_t *off);
 int e4_dx_lookup(struct e4_inode *dir, const struct e4_qname *q, uint32_t *ino, unsigned *type);
 int e4_dx_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx);
+/* A directory of one block (b, released here) or kept in its inode, listed as it will be with the
+ * index it gets when it grows, so that a listing can go on across that (as Linux does) */
+int e4_dx_list_block(struct e4_inode *dir, struct e4_buf *b, uint64_t cookie, e4_filldir fill, void *ctx);
+int e4_dx_list_inline(struct e4_inode *dir, const uint8_t *data, uint32_t size, uint64_t cookie, e4_filldir fill, void *ctx);
+/* the hash version (without "unsigned") of a new index */
+int e4_dx_new_version(struct e4_fs *fs);
 /* usable bytes of a leaf block (without the checksum tail) */
 uint32_t e4_dir_leaf_size(struct e4_fs *fs, const uint8_t *blk);
 

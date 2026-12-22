@@ -243,7 +243,9 @@ static int ci_scan(struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, u
         }
         return E4_ERR_NOMEM;
     }
-    err = e4_readdir(dir, 0, ci_scan_cb, &c);
+    err = e4_dir_scan(dir, ci_scan_cb, &c);
+    if (err > 0)
+        err = 0; /* damaged: the names that can be read are found */
     e4_free(c.buf);
     if (build_out) {
         if (err && c.build) {

@@ -418,11 +418,13 @@ NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir) {
     int err;
 
     e4_ilock_shared(dir);
-    err = e4_readdir(dir, 0, any_entry, &found);
+    err = e4_dir_scan(dir, any_entry, &found);
     e4_iunlock(dir);
     if (err < 0)
         return e4_status(err);
-    return found ? STATUS_DIRECTORY_NOT_EMPTY : STATUS_SUCCESS;
+    if (found)
+        return STATUS_DIRECTORY_NOT_EMPTY;
+    return err ? STATUS_FILE_CORRUPT_ERROR : STATUS_SUCCESS; /* (what can't be read may have names) */
 }
 
 e4_ccb* e4_ccb_new(void) {
