@@ -118,9 +118,11 @@ bool e4_readonly(struct e4_fs *fs);
  * ------------------------------------------------------------------------ */
 
 int e4_commit(struct e4_fs *fs);
+/* the same, and file data written before the call is on the medium too (write-through) */
+int e4_sync(struct e4_fs *fs);
 /* whether the commit interval passed with changes pending */
 bool e4_commit_due(struct e4_fs *fs);
-/* whether changes wait for a commit */
+/* whether changes wait for a commit, or for one that another thread is making */
 bool e4_commit_pending(struct e4_fs *fs);
 /* empties the journal (the last transaction's home writes made durable) and releases the
  * clusters its transaction freed */

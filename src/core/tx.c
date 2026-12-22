@@ -724,14 +724,14 @@ static int super_to_buffer(struct e4_fs *fs, struct e4_tx *h) {
     if (fs->csum)
         fs->sb.s_checksum = e4_csum_super(&fs->sb);
     e4_memcpy(b->data + off, &fs->sb, sizeof(fs->sb));
-    __atomic_store_n(&fs->sb_dirty, 0, __ATOMIC_RELAXED); /* (a change from here on is another one) */
+    __atomic_store_n(&fs->sb_dirty, 0, __ATOMIC_RELEASE); /* (a change from here on is another one) */
     e4_os_unlock(fs->sb_lock);
     err = e4_tx_dirty(h, b);
     e4_brelse(b);
     return err;
 }
 
-int e4_commit(struct e4_fs *fs) {
+static int commit(struct e4_fs *fs, bool *wrote) {
     struct e4_txn *t, *next;
     struct frozen *fr = NULL;
     uint8_t *slab = NULL;
@@ -766,9 +766,12 @@ int e4_commit(struct e4_fs *fs) {
         return E4_ERR_NOMEM;
     }
     e4_os_lock_excl(fs->tx_lock);
+    /* (before the running transaction and sb_dirty change: see e4_commit_pending) */
+    __atomic_store_n(&fs->committing, true, __ATOMIC_RELEASE);
     t = fs->running;
     if (fs->write_error) {
         /* a handle that ended meanwhile left a half-done change in it (e4_tx_end_err) */
+        __atomic_store_n(&fs->committing, false, __ATOMIC_RELEASE);
         e4_os_unlock(fs->tx_lock);
         e4_os_unlock(fs->commit_lock);
         e4_os_free(next);
@@ -776,6 +779,7 @@ int e4_commit(struct e4_fs *fs) {
     }
     if (t->nbufs == 0 && !__atomic_load_n(&fs->sb_dirty, __ATOMIC_RELAXED)) {
         __atomic_store_n(&fs->last_commit_ms, e4_os_ticks_ms(), __ATOMIC_RELAXED);
+        __atomic_store_n(&fs->committing, false, __ATOMIC_RELEASE);
         e4_os_unlock(fs->tx_lock);
         e4_os_unlock(fs->commit_lock);
         e4_os_free(next);
@@ -804,6 +808,7 @@ int e4_commit(struct e4_fs *fs) {
     }
     if (err) {
         /* nothing was written: the transaction stays open */
+        __atomic_store_n(&fs->committing, false, __ATOMIC_RELEASE);
         e4_os_unlock(fs->tx_lock);
         e4_os_unlock(fs->commit_lock);
         if (slab)
@@ -885,8 +890,24 @@ int e4_commit(struct e4_fs *fs) {
         e4_os_free(done);
     }
     __atomic_store_n(&fs->last_commit_ms, e4_os_ticks_ms(), __ATOMIC_RELAXED);
+    __atomic_store_n(&fs->committing, false, __ATOMIC_RELEASE);
     e4_os_unlock(fs->commit_lock);
+    *wrote = !err;
     return err;
+}
+
+int e4_commit(struct e4_fs *fs) {
+    bool wrote = false;
+    return commit(fs, &wrote);
+}
+
+/* What was done and written before the call is on the medium when it returns: for write-through. A commit
+ * flushes the device's cache; when there is nothing to commit, or another thread has just done it,
+ * the data still needs a flush of its own. */
+int e4_sync(struct e4_fs *fs) {
+    bool wrote = false;
+    int err = commit(fs, &wrote);
+    return err || wrote ? err : e4_os_flush(fs->dev);
 }
 
 /* Empties the log: the last transaction's home writes made durable, the journal marked
@@ -966,10 +987,13 @@ int e4_release_frees(struct e4_fs *fs) {
     return err;
 }
 
+/* whether a change isn't on the disk yet: in the running transaction, or in one that another thread
+ * is still writing (checked last: that thread sets it before it empties the others) */
 bool e4_commit_pending(struct e4_fs *fs) {
     if (fs->readonly || fs->write_error || !__atomic_load_n(&fs->running, __ATOMIC_ACQUIRE))
         return false;
-    return running_bufs(fs) || __atomic_load_n(&fs->sb_dirty, __ATOMIC_RELAXED) || e4_quota_has_pending(fs);
+    return running_bufs(fs) || __atomic_load_n(&fs->sb_dirty, __ATOMIC_ACQUIRE) || e4_quota_has_pending(fs) ||
+           __atomic_load_n(&fs->committing, __ATOMIC_ACQUIRE);
 }
 
 bool e4_commit_due(struct e4_fs *fs) {

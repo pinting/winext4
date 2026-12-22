@@ -808,6 +808,13 @@ out:
         e4_iput(cur);
     e4_free(path.buf);
     e4_free(scratch);
+    /* a new or emptied file's write-through handle: that is on the disk already when the call returns */
+    if (Status == STATUS_SUCCESS && (r.options & FILE_WRITE_THROUGH) && !target_dir &&
+        Irp->IoStatus.Information != FILE_OPENED && e4_commit_pending(vcb->fs)) {
+        err = e4_commit(vcb->fs);
+        if (err)
+            WARN("committing a new file failed: %s\n", e4_strerror(err));
+    }
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? Irp->IoStatus.Information : (Status == STATUS_REPARSE ? Irp->IoStatus.Information : 0));
 }
 

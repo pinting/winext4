@@ -374,7 +374,7 @@ static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         ExReleaseResourceLite(&fcb->paging);
     }
     if (NT_SUCCESS(st) && (fo->Flags & FO_WRITE_THROUGH)) {
-        err = e4_commit_pending(vcb->fs) ? e4_commit(vcb->fs) : e4_os_flush(&vcb->kdev);
+        err = e4_sync(vcb->fs);
         if (err)
             st = core_status(err);
     }
@@ -465,9 +465,20 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     ULONG tries = 0;
 
     if (sl->MinorFunction & IRP_MN_COMPLETE) {
-        CcMdlWriteComplete(fo, &sl->Parameters.Write.ByteOffset, Irp->MdlAddress);
+        /* (through a write-through handle this writes the data, which can fail) */
+        __try {
+            CcMdlWriteComplete(fo, &sl->Parameters.Write.ByteOffset, Irp->MdlAddress);
+            Status = STATUS_SUCCESS;
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            Status = GetExceptionCode();
+        }
         Irp->MdlAddress = NULL;
-        return e4_complete(Irp, STATUS_SUCCESS, 0);
+        if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH)) {
+            int err = e4_sync(vcb->fs);
+            if (err)
+                Status = core_status(err);
+        }
+        return e4_complete(Irp, Status, 0);
     }
     if (!fcb || fcb->type != E4_NODE_FCB)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
@@ -647,8 +658,7 @@ again:
             goto out;
         /* write-through: the data went to disk with the copy, the metadata and device cache go now */
         if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH)) {
-            bool dirty = e4_commit_pending(vcb->fs);
-            int err = dirty ? e4_commit(vcb->fs) : e4_os_flush(&vcb->kdev);
+            int err = e4_sync(vcb->fs);
             if (err)
                 Status = core_status(err);
         }
@@ -757,8 +767,7 @@ again:
             }
         }
         if (fo->Flags & FO_WRITE_THROUGH) {
-            bool dirty = e4_commit_pending(vcb->fs);
-            err = dirty ? e4_commit(vcb->fs) : e4_os_flush(&vcb->kdev);
+            err = e4_sync(vcb->fs);
             if (err)
                 Status = core_status(err);
         }
@@ -927,7 +936,8 @@ NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, e4_flush_volume(vcb, true), 0);
     Status = e4_flush_file(fcb);
     if (NT_SUCCESS(Status)) {
-        /* the metadata, and the device's cache (overwrites in place need no transaction) */
+        /* the metadata, and the device's cache (overwrites in place need no transaction, and
+         * a USB bridge may ignore the commit block's FUA) */
         err = e4_commit(vcb->fs);
         if (!err)
             err = e4_os_flush(&vcb->kdev);

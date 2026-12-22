@@ -818,5 +818,13 @@ NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
         Status = STATUS_INVALID_PARAMETER;
     }
     ExReleaseResourceLite(&fcb->main);
+    /* a write-through handle (MOVEFILE_WRITE_THROUGH, say): the change is on the disk when the call returns.
+     * (The lazy writer's requests, which come with its own locks held, promise nothing.) */
+    if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH) && !(Irp->Flags & IRP_PAGING_IO) &&
+        !(cls == FileEndOfFileInformation && sl->Parameters.SetFile.AdvanceOnly) && e4_commit_pending(vcb->fs)) {
+        int err = e4_commit(vcb->fs);
+        if (err)
+            Status = core_status(err);
+    }
     return e4_complete(Irp, Status, 0);
 }

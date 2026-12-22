@@ -169,6 +169,7 @@ struct e4_fs {
     uint32_t commit_ms;         /* commit interval */
     uint64_t last_commit_ms;
     volatile long sb_dirty;     /* the superblock changed: write it with the next commit */
+    bool committing;            /* a transaction is being written (atomic) */
     int write_error;            /* a failed write stopped writing: the volume is read-only now */
     uint16_t mount_state;       /* s_state before the mount: restored at unmount */
     volatile int err_pending;   /* a corruption to record in the superblock */

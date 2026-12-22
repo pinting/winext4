@@ -100,7 +100,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     PFILE_OBJECT fo = sl->FileObject;
     e4_fcb* fcb = fo ? fo->FsContext : NULL;
     e4_ccb* ccb = fo ? fo->FsContext2 : NULL;
-    bool writable = !(vcb->flags & VCB_READONLY);
+    bool writable = !(vcb->flags & VCB_READONLY), unlinked = false;
 
     if (!fcb || fcb->type != E4_NODE_FCB)
         return e4_complete(Irp, STATUS_SUCCESS, 0);
@@ -135,6 +135,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
             ccb->posix_delete = false;
             fcb->delete_pending = false;
             delete_now(vcb, fcb, fo, ccb, ccb->parent, ccb->name8, ccb->name8_len, fcb->handles <= 1);
+            unlinked = true;
         }
     }
     IoRemoveShareAccess(fo, &fcb->share);
@@ -143,6 +144,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         fcb->delete_pending = false;
         if (writable && !fcb->deleted) {
             delete_now(vcb, fcb, fo, ccb, fcb->del_parent, fcb->del_name, fcb->del_len, true);
+            unlinked = true;
         }
     } else if (fcb->handles == 0 && fcb->deleted) {
         purge_deleted(fcb, fo);
@@ -175,6 +177,12 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     /* a deleted file's inode goes with its FCB, at the close: requests on it may still run */
     ExReleaseResourceLite(&fcb->main);
 
+    /* a write-through handle: the deletion is on the disk when CloseHandle returns */
+    if (unlinked && (fo->Flags & FO_WRITE_THROUGH) && e4_commit_pending(vcb->fs)) {
+        int err = e4_commit(vcb->fs);
+        if (err)
+            WARN("committing a deletion failed: %s\n", e4_strerror(err));
+    }
     /* ... and the metadata soon after it, together with what else changes meanwhile */
     if (writable && vcb->quick_removal && vcb->fs && e4_commit_pending(vcb->fs))
         e4_commit_soon(vcb);
