@@ -1176,7 +1176,10 @@ static NTSTATUS vd_ioctl(e4_voldev* vd, PIRP Irp) {
 
 /* IRP_MN_QUERY_DEVICE_RELATIONS / TargetDeviceRelation: we aren't a PnP device, so we
  * name the PDO underneath; handle notifications (Explorer) and the file system's volume
- * events go there (see WinLUKS' io.c) */
+ * events go there (see WinLUKS' io.c). Only for a file: attaching a virtual disk (VHDX) kept
+ * on our volume, Windows' vhdmp.sys asks without one and never gives the reference back. Here
+ * that would be the disk itself, whose driver then couldn't unload after the disk's removal:
+ * no NVMe disk started again until the next boot. */
 static NTSTATUS query_target_relation(e4_voldev* vd, PIRP Irp) {
     PDEVICE_OBJECT top;
     PIRP Irp2;
@@ -1185,8 +1188,8 @@ static NTSTATUS query_target_relation(e4_voldev* vd, PIRP Irp) {
     IO_STATUS_BLOCK iosb;
     NTSTATUS Status;
 
-    if (vd->state == VD_DEAD || vd->no_target_relation || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        !ExAcquireRundownProtection(&vd->rundown)) {
+    if (vd->state == VD_DEAD || vd->no_target_relation || !IoGetCurrentIrpStackLocation(Irp)->FileObject ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL || !ExAcquireRundownProtection(&vd->rundown)) {
         Status = Irp->IoStatus.Status;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return Status;
