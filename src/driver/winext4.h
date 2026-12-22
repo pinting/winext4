@@ -250,6 +250,7 @@ typedef struct e4_vcb {
                                          * data is written when its handle is closed, and the
                                          * metadata right after (e4_commit_soon) */
     volatile LONG commit_soon;
+    volatile LONG unpurged;             /* deleted files without a handle may have a section still */
     volatile LONG open_files;           /* file objects referencing the volume */
     volatile LONG open_handles;
     volatile LONG flags;                /* VCB_*: e4_vcb_set, e4_vcb_clear */
@@ -417,6 +418,7 @@ NTSTATUS e4_apply_eas(e4_fcb* fcb, const FILE_FULL_EA_INFORMATION* eas, ULONG le
 NTSTATUS e4_set_symlink(e4_fcb* fcb, e4_ccb* ccb, const void* rp, ULONG len);
 void e4_vcb_label_changed(e4_vcb* vcb);
 void e4_tick_start(void);
+void e4_purge_unlinked(e4_vcb* vcb);     /* by the commit thread */
 void e4_commit_soon(e4_vcb* vcb);       /* by the commit thread, in a moment */
 void e4_tick_stop(void);
 

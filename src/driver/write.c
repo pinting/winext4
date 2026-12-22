@@ -972,6 +972,7 @@ static void tick_all(void) {
         if (vcb->flags & (VCB_DISMOUNTED | VCB_READONLY | VCB_LOCKED | VCB_SHUTDOWN))
             continue;
         FsRtlEnterFileSystem();
+        e4_purge_unlinked(vcb);
         if (InterlockedExchange(&vcb->commit_soon, 0) && e4_commit_pending(vcb->fs)) {
             err = e4_commit(vcb->fs);
             if (!err)

@@ -52,7 +52,27 @@ static void purge_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
             CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE);
         }
         ExReleaseResourceLite(&fcb->paging);
+        if (fcb->sop.DataSectionObject)
+            InterlockedExchange(&fcb->vcb->unpurged, 1);
     }
+}
+
+static bool want_unlinked(e4_fcb* fcb) { return fcb->deleted && !fcb->is_dir && fcb->sop.DataSectionObject; }
+
+static void purge_unlinked(e4_fcb* fcb, void* ctx) {
+    UNREFERENCED_PARAMETER(ctx);
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    if (!fcb->handles)
+        purge_deleted(fcb, NULL);
+    ExReleaseResourceLite(&fcb->main);
+}
+
+/* A file deleted while it was mapped keeps its data for as long as it is, and one replaced by a rename may be
+ * cached. Windows keeps their pages, and with them the file and its blocks, until memory runs short: discard them
+ * once nobody uses them any more. */
+void e4_purge_unlinked(e4_vcb* vcb) {
+    if (InterlockedExchange(&vcb->unpurged, 0))
+        e4_fcb_each(vcb, want_unlinked, purge_unlinked, NULL);
 }
 
 /* the name goes: if no other handle holds the file, its cache goes first */

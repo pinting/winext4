@@ -178,8 +178,10 @@ static NTSTATUS set_disposition(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_cc
         if (!NT_SUCCESS(Status))
             return Status;
     } else if (((flags & FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK) || e4_fcb_links(fcb) <= 1) &&
+               (!(flags & FILE_DISPOSITION_POSIX_SEMANTICS) || fcb->sop.ImageSectionObject) &&
                !MmFlushImageSection(&fcb->sop, MmFlushForDelete))
-        return STATUS_CANNOT_DELETE;    /* a running program; one of its several names may go */
+        /* a running program (one of its several names may go), or, without POSIX semantics, a mapped file */
+        return STATUS_CANNOT_DELETE;
 
     if (flags & FILE_DISPOSITION_ON_CLOSE) {
         ccb->delete_on_close = true;
@@ -628,8 +630,10 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
 
     if (victim && vfcb) {
         e4_fcb_refresh(vfcb);
-        if (vfcb->attr.links == 0)
+        if (vfcb->attr.links == 0) {
             vfcb->deleted = true;
+            InterlockedExchange(&vcb->unpurged, 1);
+        }
     }
     if (!link) {
         UNICODE_STRING old = ccb->name;
