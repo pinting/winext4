@@ -14,12 +14,19 @@
 WinExt4 reads and writes Linux ext4 (as well as ext2 and ext3) file systems on Windows 10
 and 11 (x64). Plug in a disk with an ext4 partition and it gets a drive letter like any
 other volume. It works through Windows' mount manager, PnP and cache manager directly,
-without a separate helper program, service or tray tool. The test suite lives in
-[volume-drivers](https://github.com/pinting/volume-drivers).
+without a separate helper program, service or tray tool.
 
 **NTFS vs. LUKS + ext4 on Samsung SSD 970 EVO Plus 1TB NVMe**
 
 ![Samsung SSD 970 EVO 1TB WinLUKS and WinExt4](screenshot.png)
+
+## Tests and related drivers
+
+WinExt4 is developed and tested as part of [volume-drivers](https://github.com/pinting/volume-drivers): the tests are in
+that repository, not in this one. It also holds the other drivers:
+
+* [WinLUKS](https://github.com/pinting/winluks) (`luks`) opens LUKS1 and LUKS2 containers as Windows volumes.
+* [WinBtrfs](https://github.com/pinting/winbtrfs) (`btrfs`) reads and writes Btrfs. A fork of Mark Harmstone's WinBtrfs.
 
 ## Credits
 
