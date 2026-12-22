@@ -709,6 +709,7 @@ int e4_dir_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned
         return err;
     if (len == 0 || len > E4_NAME_LEN)
         return E4_ERR_NAMETOOLONG;
+    dir->names_added++;
     if (dir->flags & E4_INLINE_DATA_FL) {
         err = e4_dir_inline_convert(h, dir);
         if (err)

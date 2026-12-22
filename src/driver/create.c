@@ -315,27 +315,40 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     e4_fcb* rel_fcb = related ? related->FsContext : NULL;
     e4_ccb* rel_ccb = related ? related->FsContext2 : NULL;
     struct open_req r;
-    UNICODE_STRING name, comp = { 0 };
-    struct pathbuf path = { 0 };
-    struct e4_inode* cur = NULL;
+    UNICODE_STRING name, comp;
+    struct pathbuf path;
+    struct e4_inode* cur;
     struct e4_attr a;
-    e4_fcb* fcb = NULL;
-    e4_ccb* ccb = NULL;
-    WCHAR* found = NULL;
-    char* u8 = NULL;
-    char* name8 = NULL;
-    void* scratch = NULL;
-    int name8_len = 0;
-    uint32_t parent = 0;
+    e4_fcb* fcb;
+    e4_ccb* ccb;
+    WCHAR* found;
+    char* u8;
+    char* name8;
+    void* scratch;
+    int name8_len;
+    uint32_t parent, names = 0;
     ACCESS_MASK granted;
     NTSTATUS Status;
-    bool trailing = false, target_dir = (sl->Flags & SL_OPEN_TARGET_DIRECTORY) != 0, exists = false;
+    bool trailing, target_dir = (sl->Flags & SL_OPEN_TARGET_DIRECTORY) != 0, exists, again;
     void* eas = Irp->AssociatedIrp.SystemBuffer;
-    ULONG ea_len = sl->Parameters.Create.EaLength;
+    ULONG ea_len = sl->Parameters.Create.EaLength, tries = 0;
     USHORT pos, n;
     uint32_t ino;
-    int err, len = 0;
+    int err, len;
 
+from_the_start:
+    /* (again, if the name was created or deleted by someone else meanwhile) */
+    RtlZeroMemory(&comp, sizeof(comp));
+    RtlZeroMemory(&path, sizeof(path));
+    cur = NULL;
+    fcb = NULL;
+    ccb = NULL;
+    found = NULL;
+    u8 = name8 = NULL;
+    scratch = NULL;
+    name8_len = len = 0;
+    parent = 0;
+    trailing = exists = again = false;
     RtlZeroMemory(&r, sizeof(r));
     r.vcb = vcb;
     r.Irp = Irp;
@@ -484,7 +497,7 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     while (pos < n) {
         USHORT end = pos;
         bool last;
-        struct e4_inode* next;
+        struct e4_inode* next = NULL;
         unsigned type;
 
         while (end < n && name.Buffer[end] != L'\\')
@@ -520,6 +533,13 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
             RtlCopyMemory(found, comp.Buffer, comp.Length);
         else if (err == E4_ERR_NOENT && r.ci)
             err = e4_ci_lookup(vcb, cur, &comp, &ino, &type, found);
+        names = e4_dir_names_added(cur);
+        /* (the inode before the lock goes: a name can be deleted after that, and its inode with it) */
+        if (!err && !(last && target_dir)) {
+            err = e4_iget(vcb->fs, ino, &next);
+            if (err == E4_ERR_NOENT)
+                err = E4_ERR_CORRUPT;
+        }
         e4_iunlock(cur);
 
         if (last && target_dir) {
@@ -547,11 +567,6 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
             goto out;
         }
 
-        err = e4_iget(vcb->fs, ino, &next);
-        if (err) {
-            Status = err == E4_ERR_NOENT ? STATUS_FILE_CORRUPT_ERROR : e4_status(err);
-            goto out;
-        }
         /* the name as stored (a case-insensitive match has the on-disk spelling) */
         parent = e4_ino(cur);
         name8_len = e4_name_from_utf16((const uint16_t*)found, comp.Length / sizeof(WCHAR), name8, 256);
@@ -669,8 +684,11 @@ opened:
         ccb->delete_on_close = (r.options & FILE_DELETE_ON_CLOSE) != 0;
         path.buf = NULL;
         Status = attach(&r, fcb, ccb, granted, result != FILE_OPENED);
-        if (!NT_SUCCESS(Status))
+        if (!NT_SUCCESS(Status)) {
+            /* it's deleted already, so its name is free, or another file's */
+            again = Status == STATUS_DELETE_PENDING && fcb->deleted && !(r.options & FILE_OPEN_BY_FILE_ID);
             goto out;
+        }
         if (result != FILE_OPENED) {
             /* overwrite: the data goes, optional initial allocation is reserved, EAs replace old ones */
             ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
@@ -762,23 +780,54 @@ create_new:
         if (!NT_SUCCESS(Status))
             goto out;
 
-        ExAcquireResourceSharedLite(&vcb->ns, TRUE);
-        e4_ilock_excl(cur);
-        err = e4_create(cur, u8, (unsigned)len, &ca, &in);
-        if (!err)
-            e4_ci_cache_add(vcb, e4_ino(cur), comp.Buffer, comp.Length / sizeof(WCHAR));
-        e4_iunlock(cur);
-        ExReleaseResourceLite(&vcb->ns);
-        if (err) {
-            Status = create_status(err);
+        Status = path_append(&path, comp.Buffer, comp.Length);
+        if (!NT_SUCCESS(Status))
+            goto out;
+        ccb = e4_ccb_new();
+        if (!ccb) {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
             goto out;
         }
         parent = e4_ino(cur);
+        e4_ccb_set_name(ccb, path.buf, path.len, path.max);
+        ccb->case_sensitive = !r.ci;
+        ccb->parent = parent;
+        ccb->name8_len = (UCHAR)len;
+        RtlCopyMemory(ccb->name8, u8, len);
+        ccb->delete_on_close = (r.options & FILE_DELETE_ON_CLOSE) != 0;
+        path.buf = NULL;
+
+        ExAcquireResourceSharedLite(&vcb->ns, TRUE);
+        e4_ilock_excl(cur);
+        /* in another spelling, too (e4_create looks for this one itself) */
+        if (r.ci && e4_dir_names_added(cur) != names) {
+            unsigned type;
+            err = e4_ci_lookup(vcb, cur, &comp, &ino, &type, found);
+            err = err ? (err == E4_ERR_NOENT ? 0 : err) : E4_ERR_EXIST;
+        } else
+            err = 0;
+        if (!err)
+            err = e4_create(cur, u8, (unsigned)len, &ca, &in);
+        if (err) {
+            e4_iunlock(cur);
+            ExReleaseResourceLite(&vcb->ns);
+            Status = create_status(err);
+            /* someone else was quicker: then that's the file to open */
+            again = err == E4_ERR_EXIST && r.disposition != FILE_CREATE;
+            goto out;
+        }
+        e4_ci_cache_add(vcb, parent, comp.Buffer, comp.Length / sizeof(WCHAR));
+        /* its creator has it open before anyone else can find it: what others may do with it then is for the
+         * creator to say */
         ino = e4_ino(in);
-        Status = path_append(&path, comp.Buffer, comp.Length);
-        if (NT_SUCCESS(Status))
-            Status = e4_fcb_get(vcb, ino, &fcb);
+        Status = e4_fcb_get(vcb, ino, &fcb);
         e4_iput(in);
+        if (NT_SUCCESS(Status))
+            Status = attach(&r, fcb, ccb, granted, false);
+        if (NT_SUCCESS(Status))
+            reserve_oplock(&r, fcb);
+        e4_iunlock(cur);
+        ExReleaseResourceLite(&vcb->ns);
         if (!NT_SUCCESS(Status))
             goto undo_create;
         if (!mkdir && Irp->Overlay.AllocationSize.QuadPart > 0) {
@@ -789,6 +838,7 @@ create_new:
             e4_iunlock(fcb->inode);
             if (err && err != E4_ERR_UNSUPP) {
                 Status = create_status(err);
+                detach(&r, fcb);
                 goto undo_create;
             }
             if (!err)
@@ -797,30 +847,13 @@ create_new:
         }
         if (ea_len) {
             Status = e4_apply_eas(fcb, eas, ea_len);
-            if (!NT_SUCCESS(Status))
+            if (!NT_SUCCESS(Status)) {
+                detach(&r, fcb);
                 goto undo_create;
-        }
-        ccb = e4_ccb_new();
-        if (!ccb) {
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto undo_create;
-        }
-        e4_ccb_set_name(ccb, path.buf, path.len, path.max);
-        ccb->case_sensitive = !r.ci;
-        ccb->parent = parent;
-        ccb->name8_len = (UCHAR)len;
-        RtlCopyMemory(ccb->name8, u8, len);
-        ccb->delete_on_close = (r.options & FILE_DELETE_ON_CLOSE) != 0;
-        path.buf = NULL;
-        Status = attach(&r, fcb, ccb, granted, false);
-        if (!NT_SUCCESS(Status)) {
-            path.buf = ccb->name.Buffer;
-            ccb->name.Buffer = NULL;
-            goto undo_create;
+            }
         }
         e4_notify(vcb, &ccb->name, mkdir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
                   FILE_ACTION_ADDED);
-        reserve_oplock(&r, fcb);    /* (it's new: nobody else has it open) */
         fcb = NULL;
         ccb = NULL;
         Irp->IoStatus.Information = FILE_CREATED;
@@ -887,6 +920,8 @@ out:
         e4_iput(cur);
     e4_free(path.buf);
     e4_free(scratch);
+    if (again && tries++ < 100)
+        goto from_the_start;
     /* a new or emptied file's write-through handle: that is on the disk already when the call returns */
     if (Status == STATUS_SUCCESS && (r.options & FILE_WRITE_THROUGH) && !target_dir &&
         Irp->IoStatus.Information != FILE_OPENED && e4_commit_pending(vcb->fs)) {

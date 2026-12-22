@@ -311,6 +311,8 @@ int e4_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx
     return err < 0 ? err : 0;
 }
 
+uint32_t e4_dir_names_added(struct e4_inode *dir) { return dir->names_added; }
+
 int e4_dir_scan(struct e4_inode *dir, e4_filldir fill, void *ctx) { return list(dir, true, 0, fill, ctx); }
 
 static int linear_lookup(struct e4_inode *dir, const struct e4_qname *q, uint32_t *ino, unsigned *type) {

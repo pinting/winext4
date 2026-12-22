@@ -287,6 +287,7 @@ struct e4_inode {
     uint64_t file_acl;
     bool bad;                   /* failed validation after load */
     int64_t open_size;          /* the size the OS layer shows while it has the file open, -1: none */
+    uint32_t names_added;       /* to a directory, since it's in memory */
 
     /* writing */
     bool dying;                 /* being deleted at its last reference: iget refuses it */

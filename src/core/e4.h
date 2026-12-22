@@ -296,6 +296,9 @@ int e4_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx
 /* all entries, in the order that is the quickest (next means nothing); 1 if some of the directory
  * can't be read, after the entries that can */
 int e4_dir_scan(struct e4_inode *dir, e4_filldir fill, void *ctx);
+/* changes when a name is added to the directory: one that wasn't there still isn't if it's the same (dir
+ * locked, and referenced in between) */
+uint32_t e4_dir_names_added(struct e4_inode *dir);
 
 /* exact lookup (casefolded directories: by the casefolded name, like Linux) */
 int e4_lookup(struct e4_inode *dir, const char *name, unsigned len, uint32_t *ino, unsigned *type);
