@@ -56,7 +56,8 @@ lists every author and project WinExt4 draws on.
   and partitionless disks (persisted per UUID), safe and surprise PnP removal, sparse files
   (`FSCTL_SET_SPARSE`, `FSCTL_SET_ZERO_DATA`, `FSCTL_QUERY_ALLOCATED_RANGES`), hard links,
   symlinks (`IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_LX_SYMLINK`), POSIX delete/rename,
-  case-sensitive and case-insensitive lookups, `user.*` extended attributes and WSL `$LX*`
+  case-sensitive and case-insensitive lookups, oplocks on files (shared folders: clients can
+  cache), `user.*` extended attributes and WSL `$LX*`
   attributes.
 * TRIM: clusters freed by deletes and truncation are discarded once the journal can no
   longer bring them back (as Linux's `discard` mount option does), so SSDs, thin
