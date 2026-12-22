@@ -517,11 +517,8 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
             e4_inode_set_size(in, off + n);
         int e1 = n || fresh ? e4_inode_write(&h, in) : 0;
         err = e4_tx_end_err(&h, err ? err : e1);
-        if (err == E4_ERR_NOSPC && !nospc_retried && e4_frees_pending(fs)) {
-            nospc_retried = true;
-            if (!e4_release_frees(fs))
-                continue;
-        }
+        if (e4_retry_nospc(fs, err, &nospc_retried))
+            continue;
         if (err)
             break;
         nospc_retried = false;
@@ -687,11 +684,8 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
             e4_inode_set_size(in, grown);
         int e1 = err ? 0 : e4_inode_write(&h, in);
         err = e4_tx_end_err(&h, err ? err : e1);
-        if (err == E4_ERR_NOSPC && !nospc_retried && e4_frees_pending(fs)) {
-            nospc_retried = true;
-            if (!e4_release_frees(fs))
-                continue;
-        }
+        if (e4_retry_nospc(fs, err, &nospc_retried))
+            continue;
         if (err)
             break;
         nospc_retried = false;
@@ -706,6 +700,7 @@ int e4_mark_written(struct e4_inode *in, uint64_t off, uint64_t len) {
     uint32_t mask = fs->block_size - 1;
     uint64_t lb = off >> fs->block_bits, le = (off + len + mask) >> fs->block_bits;
     int err = check_data_write(in);
+    bool nospc_retried = false;
 
     while (!err && lb < le) {
         struct e4_map m;
@@ -724,6 +719,11 @@ int e4_mark_written(struct e4_inode *in, uint64_t off, uint64_t len) {
                 n = e4_max(m.len, 1u);
             int e1 = err ? 0 : e4_inode_write(&h, in);
             err = e4_tx_end_err(&h, err ? err : e1);
+            if (e4_retry_nospc(fs, err, &nospc_retried)) {
+                err = 0;
+                continue;
+            }
+            nospc_retried = false;
         }
         lb += n;
     }

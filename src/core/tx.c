@@ -31,6 +31,7 @@ struct e4_txn {
     uint32_t *pend_groups;      /* groups with clusters freed by this transaction */
     uint32_t npend, pend_cap;
     uint32_t nall;              /* groups it holds back whole (fs->pend_all[pidx]) */
+    uint64_t nclusters;         /* its part of fs->pend_clusters */
 };
 
 struct e4_jwriter {
@@ -138,6 +139,8 @@ static void release_pending(struct e4_fs *fs, struct e4_txn *t) {
         p[g] = NULL;
     }
     t->npend = 0;
+    fs->pend_clusters -= t->nclusters;
+    t->nclusters = 0;
     if (t->nall) {
         e4_memset(fs->pend_all[t->pidx], 0, (fs->groups + 7) / 8);
         t->nall = 0;
@@ -279,6 +282,8 @@ int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t
     e4_os_lock_excl(fs->txlist_lock);
     struct e4_txn *t = fs->running;
     uint8_t **p = fs->pend[t->pidx];
+    t->nclusters += count;
+    fs->pend_clusters += count;
     if (fs->pend_all[t->pidx][group >> 3] & (1u << (group & 7)))
         goto out; /* the whole group waits already */
     if (!p[group]) {
@@ -967,17 +972,13 @@ bool e4_checkpoint_due(struct e4_fs *fs) {
     return e4_os_ticks_ms() - __atomic_load_n(&fs->last_commit_ms, __ATOMIC_RELAXED) >= fs->commit_ms;
 }
 
-/* clusters freed but not reusable yet (an allocation short of space retries after
- * e4_release_frees) */
-bool e4_frees_pending(struct e4_fs *fs) {
-    bool r;
-    if (!fs->pend[0] || !fs->running)
-        return false;
+/* clusters freed but not reusable yet: by the running transaction, by one that is being committed, and by
+ * the one left in the log */
+static uint64_t frees_pending(struct e4_fs *fs) {
     e4_os_lock_shared(fs->txlist_lock);
-    r = fs->running->npend || fs->running->nall ||
-        (fs->jw && fs->jw->held && (fs->jw->held->npend || fs->jw->held->nall));
+    uint64_t n = fs->pend_clusters;
     e4_os_unlock(fs->txlist_lock);
-    return r;
+    return n;
 }
 
 int e4_release_frees(struct e4_fs *fs) {
@@ -985,6 +986,22 @@ int e4_release_frees(struct e4_fs *fs) {
     if (!err)
         err = e4_checkpoint(fs);
     return err;
+}
+
+bool e4_retry_nospc(struct e4_fs *fs, int err, bool *tried) {
+    if (err != E4_ERR_NOSPC || *tried)
+        return false;
+    *tried = true;
+    /* (nothing waits: another thread may have released it since) */
+    return !frees_pending(fs) || !e4_release_frees(fs);
+}
+
+int e4_have_clusters(struct e4_fs *fs, uint64_t n) {
+    e4_os_lock_shared(fs->alloc_lock);
+    uint64_t free = fs->free_clusters;
+    e4_os_unlock(fs->alloc_lock);
+    uint64_t wait = frees_pending(fs);
+    return !wait || free >= wait + n + e4_held_back(fs) ? 0 : e4_release_frees(fs);
 }
 
 /* whether a change isn't on the disk yet: in the running transaction, or in one that another thread

@@ -222,6 +222,8 @@ int e4_alloc_init(struct e4_fs *fs) {
     if (!fs->alloc_lock)
         return E4_ERR_NOMEM;
     fs->free_clusters = fs->free_inodes = fs->dirs = 0;
+    /* (as many as Linux: 2%, not more than 4096) */
+    fs->tree_clusters = e4_min((fs->blocks >> fs->cluster_bits) / 50, (uint64_t)4096);
     for (uint32_t g = 0; g < fs->groups; g++) {
         struct e4_group_desc *gd = e4_gd(fs, g);
         fs->free_clusters += e4_gd_free_blocks(fs, gd);
@@ -237,11 +239,15 @@ void e4_alloc_free(struct e4_fs *fs) {
     fs->alloc_lock = NULL;
 }
 
-/* clusters a normal allocation may still use: minus the root reserve and the clusters
- * promised to cached data; alloc_lock held */
-static uint64_t usable_clusters(struct e4_fs *fs, bool meta) {
-    uint64_t r = meta ? 0 : (e4_sb_r_blocks(&fs->sb) >> fs->cluster_bits);
-    uint64_t used = r + (meta ? 0 : fs->reserved_clusters);
+/* what isn't for everyone: the root reserve, and what is kept for the trees */
+uint64_t e4_held_back(struct e4_fs *fs) {
+    return (e4_sb_r_blocks(&fs->sb) >> fs->cluster_bits) + fs->tree_clusters;
+}
+
+/* clusters an allocation may still use: minus those held back and those promised to cached data,
+ * unless it's for a tree; alloc_lock held */
+static uint64_t usable_clusters(struct e4_fs *fs, bool tree) {
+    uint64_t used = tree ? 0 : e4_held_back(fs) + fs->reserved_clusters;
     return fs->free_clusters > used ? fs->free_clusters - used : 0;
 }
 
@@ -392,8 +398,9 @@ static uint32_t block_group(struct e4_fs *fs, uint64_t blk) {
 }
 
 /* allocates up to want blocks (whole clusters with bigalloc: pblk is then cluster-aligned
- * plus the offset of goal in its cluster) near goal; *got >= 1 on success */
-int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t want, bool meta, uint64_t *pblk,
+ * plus the offset of goal in its cluster) near goal; *got >= 1 on success. tree: a block of the
+ * file's extent tree or block map, which may use what is held back */
+int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t want, bool tree, uint64_t *pblk,
                   uint32_t *got) {
     struct e4_fs *fs = h->fs;
     uint32_t cbits = fs->cluster_bits, cmask = (1u << cbits) - 1;
@@ -420,12 +427,12 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
         }
     }
     e4_os_lock_excl(fs->alloc_lock);
-    if (usable_clusters(fs, meta) == 0) {
+    if (usable_clusters(fs, tree) == 0) {
         e4_os_unlock(fs->alloc_lock);
         return E4_ERR_NOSPC;
     }
-    if (want_c > usable_clusters(fs, meta))
-        want_c = (uint32_t)usable_clusters(fs, meta);
+    if (want_c > usable_clusters(fs, tree))
+        want_c = (uint32_t)usable_clusters(fs, tree);
     uint32_t g0 = block_group(fs, goal);
     for (uint32_t k = 0; k < fs->groups; k++) {
         uint32_t g = (g0 + k) % fs->groups;

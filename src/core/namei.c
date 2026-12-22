@@ -185,11 +185,8 @@ out:
     if (err) {
         e4_iput(in);
         in = NULL;
-        if (err == E4_ERR_NOSPC && !nospc_retried && e4_frees_pending(fs)) {
-            nospc_retried = true;
-            if (!e4_release_frees(fs))
-                goto retry_create;
-        }
+        if (e4_retry_nospc(fs, err, &nospc_retried))
+            goto retry_create;
         e4_os_free(tblk);
         return err;
     }
@@ -218,20 +215,24 @@ int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inod
     err = e4_lookup(dir, name, len, &found, NULL);
     if (err != E4_ERR_NOENT)
         return err ? err : E4_ERR_EXIST;
-    err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
-    if (err)
-        return err;
-    err = e4_dir_add(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
-    if (!err) {
-        e4_inode_set_links(in, e4_inode_links(in) + 1);
-        e4_inode_touch(in, E4_T_CTIME);
-        err = e4_inode_write(&h, in);
-    }
-    if (!err) {
-        e4_inode_touch(dir, E4_T_MTIME | E4_T_CTIME);
-        err = e4_inode_write(&h, dir);
-    }
-    return e4_tx_end_err(&h, err);
+    bool nospc_retried = false;
+    do {
+        err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
+        if (err)
+            return err;
+        err = e4_dir_add(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
+        if (!err) {
+            e4_inode_set_links(in, e4_inode_links(in) + 1);
+            e4_inode_touch(in, E4_T_CTIME);
+            err = e4_inode_write(&h, in);
+        }
+        if (!err) {
+            e4_inode_touch(dir, E4_T_MTIME | E4_T_CTIME);
+            err = e4_inode_write(&h, dir);
+        }
+        err = e4_tx_end_err(&h, err);
+    } while (e4_retry_nospc(fs, err, &nospc_retried));
+    return err;
 }
 
 /* one name of in less; at zero it becomes an orphan until its last reference goes */
@@ -383,6 +384,8 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
     } else
         victim = NULL;
 
+    bool nospc_retried = false;
+retry_rename:
     err = e4_tx_begin(fs, NAMEI_CREDITS * 2, &h);
     if (err)
         return err;
@@ -393,7 +396,7 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
     if (!err && odir != ndir)
         err = e4_dir_add_prepare(&h, odir);
     if (err)
-        return e4_tx_end_err(&h, err);
+        goto out;
     if (recase) {
         /* remove first: both names fold to the same entry */
         err = e4_dir_remove(&h, odir, oname, olen, NULL);
@@ -434,7 +437,11 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
         e4_inode_touch(ndir, E4_T_MTIME | E4_T_CTIME);
         err = e4_inode_write(&h, ndir);
     }
-    return e4_tx_end_err(&h, err);
+out:
+    err = e4_tx_end_err(&h, err);
+    if (e4_retry_nospc(fs, err, &nospc_retried))
+        goto retry_rename;
+    return err;
 }
 
 /* flags users may change (Linux: EXT4_FL_USER_MODIFIABLE, without the ones this driver
@@ -556,11 +563,18 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     /* a directory is gone before the target's block is there: that one must not be missing */
     if (was_dir) {
         err = e4_reserve_clusters(fs, 4);
+        if (!err) {
+            err = e4_have_clusters(fs, 4);
+            if (err)
+                e4_unreserve_clusters(fs, 4);
+        }
         if (err) {
             e4_os_free(tblk);
             return err;
         }
     }
+    bool nospc_retried = was_dir; /* (that one can't be tried again: it has its space) */
+retry_symlink:
     err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
     if (err) {
         if (was_dir)
@@ -573,8 +587,11 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     if (err) {
         if (was_dir)
             e4_unreserve_clusters(fs, 4);
+        err = e4_tx_end_err(&h, err);
+        if (e4_retry_nospc(fs, err, &nospc_retried))
+            goto retry_symlink;
         e4_os_free(tblk);
-        return e4_tx_end_err(&h, err);
+        return err;
     }
     if (was_dir) {
         uint32_t budget = 1u << 20;
@@ -631,6 +648,9 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     }
     if (!err)
         err = e4_dir_set(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
+    err = e4_tx_end_err(&h, err);
+    if (e4_retry_nospc(fs, err, &nospc_retried))
+        goto retry_symlink;
     e4_os_free(tblk);
-    return e4_tx_end_err(&h, err);
+    return err;
 }

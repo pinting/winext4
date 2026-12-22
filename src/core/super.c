@@ -880,7 +880,7 @@ void e4_statfs(struct e4_fs *fs, struct e4_statfs *st) {
         free_clusters = free_clusters > res ? free_clusters - res : 0;
     }
     st->free_blocks = e4_min(free_clusters << fs->cluster_bits, fs->blocks);
-    uint64_t r = e4_sb_r_blocks(&fs->sb);
+    uint64_t r = e4_held_back(fs) << fs->cluster_bits;
     st->avail_blocks = st->free_blocks > r ? st->free_blocks - r : 0;
     st->inodes = fs->inodes_count;
     st->free_inodes = free_inodes;

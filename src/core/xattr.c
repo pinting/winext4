@@ -650,7 +650,7 @@ static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uin
             uint32_t got;
             uint64_t goal = old_block ? old_block : e4_data_goal(in);
             goal &= ~(uint64_t)((1u << fs->cluster_bits) - 1);
-            err = e4_new_blocks(h, in, goal, 1, true, &blk, &got);
+            err = e4_new_blocks(h, in, goal, 1, false, &blk, &got);
             if (!err) {
                 err = e4_bnew(fs, blk, &b);
                 if (err)
@@ -887,6 +887,7 @@ int e4_xattr_change_apply(struct e4_tx *h, struct e4_inode *in, struct e4_xattr_
 int e4_xattr_set(struct e4_inode *in, int index, const char *name, unsigned len, const void *value, size_t vlen,
                  unsigned flags) {
     struct e4_tx h;
+    bool nospc_retried = false;
     int err = e4_writable(in->fs);
     if (err)
         return err;
@@ -896,23 +897,26 @@ int e4_xattr_set(struct e4_inode *in, int index, const char *name, unsigned len,
         return E4_ERR_PERM; /* inline data is the core's */
     if (index == E4_XATTR_INDEX_ENCRYPTION)
         return E4_ERR_PERM;
-    /* (worked out before the transaction changes anything) */
-    struct e4_xattr_change *c;
-    err = e4_xattr_change_new(in, index, name, len, value, vlen, flags, &c);
-    if (err)
-        return err;
-    err = e4_tx_begin(in->fs, 16, &h);
-    if (err) {
+    do {
+        /* (worked out before the transaction changes anything) */
+        struct e4_xattr_change *c;
+        err = e4_xattr_change_new(in, index, name, len, value, vlen, flags, &c);
+        if (err)
+            return err;
+        err = e4_tx_begin(in->fs, 16, &h);
+        if (err) {
+            e4_xattr_change_free(c);
+            return err;
+        }
+        err = e4_xattr_change_apply(&h, in, c);
         e4_xattr_change_free(c);
-        return err;
-    }
-    err = e4_xattr_change_apply(&h, in, c);
-    e4_xattr_change_free(c);
-    if (!err) {
-        e4_inode_touch(in, E4_T_CTIME);
-        err = e4_inode_write(&h, in);
-    }
-    return e4_tx_end_err(&h, err);
+        if (!err) {
+            e4_inode_touch(in, E4_T_CTIME);
+            err = e4_inode_write(&h, in);
+        }
+        err = e4_tx_end_err(&h, err);
+    } while (e4_retry_nospc(in->fs, err, &nospc_retried));
+    return err;
 }
 
 int e4_xattr_delete_inode(struct e4_tx *h, struct e4_inode *in) {

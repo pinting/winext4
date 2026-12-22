@@ -130,8 +130,10 @@ int e4_checkpoint(struct e4_fs *fs);
 bool e4_checkpoint_due(struct e4_fs *fs);
 /* freed clusters wait until their transaction can't be replayed; short of space, commit
  * and checkpoint (e4_release_frees) and try again */
-bool e4_frees_pending(struct e4_fs *fs);
 int e4_release_frees(struct e4_fs *fs);
+/* after an operation that ended with err: true if it ran out of space, and is to be tried again, once
+ * (*tried), now that the freed clusters that waited can be had */
+bool e4_retry_nospc(struct e4_fs *fs, int err, bool *tried);
 /* periodic work, about once a second: commits when due, MMP updates */
 int e4_tick(struct e4_fs *fs);
 /* space promised to cached data that isn't allocated yet (delayed allocation), in clusters */

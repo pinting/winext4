@@ -183,8 +183,11 @@ struct e4_fs {
     uint64_t free_inodes;
     uint64_t dirs;
     uint64_t reserved_clusters; /* promised to files that grew in the cache (delayed allocation) */
+    uint64_t tree_clusters;     /* held back for blocks of extent trees and block maps: writing accepted data into
+                                 * blocks its file already has can need some (Linux: s_resv_clusters) */
     uint8_t **pend[3];          /* per group: clusters freed by a transaction that may still be replayed
                                  * (running, committing, the one left in the log) */
+    uint64_t pend_clusters;     /* how many of the free clusters wait in the maps (txlist_lock) */
     uint8_t *pend_all[3];       /* per generation, a bit per group: all its clusters wait (no memory
                                  * was there for its map: e4_tx_pending_free) */
     uint32_t last_group;        /* where the last new file went */
@@ -425,6 +428,9 @@ int e4_tx_end(struct e4_tx *h);
 int e4_tx_end_err(struct e4_tx *h, int err);
 /* remembers clusters freed by the running transaction: not reused before it commits */
 int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t count);
+/* makes sure that n more clusters can be had at once, not only when the frees that wait are
+ * released: for an operation that can't be undone. No handle held */
+int e4_have_clusters(struct e4_fs *fs, uint64_t n);
 bool e4_tx_unclean(struct e4_fs *fs);
 bool e4_tx_is_pending(struct e4_fs *fs, uint32_t group, uint32_t cluster);
 int e4_tx_init(struct e4_fs *fs);
@@ -447,7 +453,8 @@ void e4_alloc_free(struct e4_fs *fs);
 uint32_t e4_group_clusters(struct e4_fs *fs, uint32_t group);
 /* up to want blocks near goal (bigalloc: goal's offset in its cluster is kept); meta may use
  * the root reserve. Charges in's i_blocks and quota. */
-int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t want, bool meta, uint64_t *pblk,
+uint64_t e4_held_back(struct e4_fs *fs);
+int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t want, bool tree, uint64_t *pblk,
                   uint32_t *got);
 int e4_free_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t pblk, uint64_t count);
 int e4_new_inode_nr(struct e4_tx *h, struct e4_inode *dir, bool is_dir, uint32_t *ino);
