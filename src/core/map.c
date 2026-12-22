@@ -603,9 +603,11 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
         return E4_ERR_FBIG;
     if (in->flags & E4_APPEND_FL)
         return E4_ERR_PERM;
-    /* block-mapped files can't hold blocks past their size or unwritten ones: like Linux,
-     * only punching holes works there */
-    if (!(in->flags & E4_EXTENTS_FL) && !(in->flags & E4_INLINE_DATA_FL) && (mode & ~E4_FALLOC_KEEP_SIZE) != E4_FALLOC_PUNCH)
+    /* block-mapped files can't hold blocks past their size or unwritten ones: like on Linux,
+     * only punching holes works there, unless the caller takes the time to write zeros */
+    if (!(in->flags & E4_EXTENTS_FL) && !(in->flags & E4_INLINE_DATA_FL) &&
+        (mode & ~E4_FALLOC_KEEP_SIZE) != E4_FALLOC_PUNCH &&
+        !((mode & E4_FALLOC_MAPPED) && (!(mode & E4_FALLOC_KEEP_SIZE) || off + len <= in->size)))
         return E4_ERR_UNSUPP;
     if ((in->flags & E4_INLINE_DATA_FL) && !(in->fs->incompat & E4_INCOMPAT_EXTENTS) &&
         (mode & ~E4_FALLOC_KEEP_SIZE) != E4_FALLOC_PUNCH)
@@ -650,6 +652,12 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
         }
         if (!(mode & E4_FALLOC_ZERO))
             return 0;
+    }
+    /* growing from inside a block: the old tail must be zeros */
+    if (!(mode & E4_FALLOC_KEEP_SIZE) && end > in->size) {
+        err = zero_tail(in, in->size, NULL);
+        if (err)
+            return err;
     }
     /* allocate the holes of the range: unwritten extents, or zeroed blocks in block maps */
     uint64_t lb = off >> fs->block_bits, le = (end + bs - 1) >> fs->block_bits;

@@ -239,6 +239,8 @@ int e4_truncate(struct e4_inode *inode, uint64_t size);
 #define E4_FALLOC_KEEP_SIZE 1   /* allocate without growing the size */
 #define E4_FALLOC_PUNCH     2   /* free the range (keeps the size) */
 #define E4_FALLOC_ZERO      4   /* the range reads as zeros afterwards */
+#define E4_FALLOC_MAPPED    8   /* also in a block map, up to the file's size: zeros are written there. (Without
+                                 * KEEP_SIZE the size grows with them) */
 int e4_fallocate(struct e4_inode *inode, uint64_t off, uint64_t len, unsigned mode);
 /* After a direct write into unwritten extents (which fallocate made, and which read as
  * zeros meanwhile) has reached the disk: [off, off+len) holds data now. Blocks of the
