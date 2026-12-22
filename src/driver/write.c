@@ -602,7 +602,12 @@ again:
             goto out;
         if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
             uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
-            bool dropped = drop_eof_page(fcb, old, false);
+            /* A gap between the old end and the write has to read as zeros. A write that begins at
+             * the old end or before leaves none: it replaces whatever the page held there, and what
+             * it holds past the new end is seen to when the file grows again. (Dropped for each of
+             * these, a log's or a database journal's last page went to disk and back with every
+             * line appended.) */
+            bool dropped = (uint64_t)off.QuadPart <= old || drop_eof_page(fcb, old, false);
             ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
             Status = e4_fcb_set_size(fcb, fo, end);
             ExReleaseResourceLite(&fcb->paging);
