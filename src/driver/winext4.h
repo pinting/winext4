@@ -440,6 +440,15 @@ NTSTATUS e4_set_ea(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_query_security(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_set_security(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp);
+/* oplock.c */
+#ifndef STATUS_CANNOT_GRANT_REQUESTED_OPLOCK
+#define STATUS_CANNOT_GRANT_REQUESTED_OPLOCK ((NTSTATUS)0x8000002E)
+#endif
+void e4_fast_io_update(e4_fcb* fcb);
+NTSTATUS e4_oplock_wait(e4_fcb* fcb, PIRP Irp);
+void e4_oplock_news(e4_fcb* fcb, PIRP Irp);
+bool e4_oplock_break_handle(e4_fcb* fcb, PIRP Irp, bool wait, bool* underway);
+NTSTATUS e4_oplock_fsctl(e4_fcb* fcb, PIRP Irp);
 NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_fsd_pnp(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_get_reparse(e4_fcb* fcb, PIRP Irp, void* out, ULONG outlen, ULONG_PTR* written);

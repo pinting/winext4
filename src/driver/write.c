@@ -337,6 +337,7 @@ static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
     int err;
 
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
+    e4_oplock_news(fcb, Irp);
     if (!fcb->inode || fcb->sop.DataSectionObject || off > (uint64_t)fcb->header.FileSize.QuadPart ||
         len > (uint64_t)fcb->header.FileSize.QuadPart - off)
         goto out;
@@ -504,6 +505,9 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
         return e4_complete(Irp, Status, info);
     }
 
+    Status = e4_oplock_wait(fcb, Irp);
+    if (!NT_SUCCESS(Status))
+        return e4_complete(Irp, Status, 0);
     if (!FsRtlCheckLockForWriteAccess(&fcb->lock, Irp))
         return e4_complete(Irp, STATUS_FILE_LOCK_CONFLICT, 0);
 
@@ -515,6 +519,7 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
             foff = fo->CurrentByteOffset;
         if (foff.QuadPart >= 0 && (((uint64_t)foff.QuadPart | len) & (vcb->block_size - 1)) == 0) {
             ExAcquireResourceSharedLite(&fcb->main, TRUE);
+            e4_oplock_news(fcb, Irp);
             if (!fcb->sop.DataSectionObject && !(fcb->attr.flags & E4_INLINE_DATA_FL) &&
                 (uint64_t)foff.QuadPart <= (uint64_t)fcb->header.FileSize.QuadPart &&
                 (uint64_t)len <= (uint64_t)fcb->header.FileSize.QuadPart - (uint64_t)foff.QuadPart) {
@@ -583,6 +588,7 @@ generic:
         CcCanIWrite(fo, len, TRUE, FALSE);
 again:
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    e4_oplock_news(fcb, Irp);
     e4_fcb_async_drain(fcb);
     /* resolved once: a retry writes at the same place (an append mustn't land twice) */
     if (to_eof) {

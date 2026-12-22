@@ -29,6 +29,7 @@ struct open_req {
     ACCESS_MASK want;
     bool ci;
     bool readonly;
+    bool underway;          /* an oplock's break has begun, and isn't waited for (FILE_COMPLETE_IF_OPLOCKED) */
 };
 
 static NTSTATUS grant_access(struct open_req* r, const struct e4_attr* a, bool is_dir, ACCESS_MASK* granted) {
@@ -58,13 +59,30 @@ static NTSTATUS grant_access(struct open_req* r, const struct e4_attr* a, bool i
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK granted, bool overwrite) {
+static NTSTATUS attach_file(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK granted, bool overwrite) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(r->Irp);
     PACCESS_STATE as = sl->Parameters.Create.SecurityContext->AccessState;
-    NTSTATUS Status = STATUS_SUCCESS;
+    bool wait = !(r->options & FILE_COMPLETE_IF_OPLOCKED);
+    NTSTATUS Status;
+    ULONG tries = 0;
 
+    /* Batch and filter oplocks before the share check: IoCheckShareAccess notes the sharing in the file object, and
+     * with it there FsRtl leaves a filter oplock alone though the file is opened for writing. An open that wants an
+     * oplock of its own fails if there's one, and leaves that one alone. */
+    if (!fcb->is_dir && !fcb->is_volume &&
+        (FsRtlCurrentBatchOplock(&fcb->oplock) || (r->options & FILE_OPEN_REQUIRING_OPLOCK))) {
+        Status = FsRtlCheckOplock(&fcb->oplock, r->Irp, NULL, NULL, NULL);
+        if (Status == STATUS_OPLOCK_BREAK_IN_PROGRESS)
+            r->underway = true;
+        else if (Status != STATUS_SUCCESS)
+            return Status;
+    }
+again:
+    Status = STATUS_SUCCESS;
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-    if ((fcb->delete_pending || fcb->deleted) && !fcb->is_volume)
+    if (r->vcb->flags & VCB_DISMOUNTED)
+        Status = STATUS_VOLUME_DISMOUNTED;  /* while it was waited for */
+    else if ((fcb->delete_pending || fcb->deleted) && !fcb->is_volume)
         Status = STATUS_DELETE_PENDING;
     else if (!fcb->is_dir && !fcb->is_volume && ((granted & (FILE_WRITE_DATA | FILE_APPEND_DATA)) || overwrite) &&
              fcb->sop.ImageSectionObject && !MmFlushImageSection(&fcb->sop, MmFlushForWrite))
@@ -77,10 +95,36 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
             Status = IoCheckShareAccess(granted | FILE_WRITE_DATA, r->share, r->fo, &fcb->share, FALSE);
         if (NT_SUCCESS(Status))
             Status = IoCheckShareAccess(granted, r->share, r->fo, &fcb->share, TRUE);
+        if (!NT_SUCCESS(Status)) {
+            /* it may be in use only by one who keeps the handle in case it's needed again */
+            ExReleaseResourceLite(&fcb->main);
+            if (tries++ < 3 && e4_oplock_break_handle(fcb, r->Irp, wait, &r->underway))
+                goto again;
+            return Status;
+        }
+        /* the holder of an oplock hears of the open; if it has to answer, that's waited for without the lock, and
+         * without counting as an open file: the file can be a deleted one afterwards */
+        if (!fcb->is_dir && !fcb->is_volume) {
+            NTSTATUS st = FsRtlCheckOplockEx(&fcb->oplock, r->Irp, OPLOCK_FLAG_COMPLETE_IF_OPLOCKED, NULL, NULL, NULL);
+
+            if (st == STATUS_OPLOCK_BREAK_IN_PROGRESS && !wait)
+                r->underway = true;
+            else if (st != STATUS_SUCCESS) {
+                IoRemoveShareAccess(r->fo, &fcb->share);
+                ExReleaseResourceLite(&fcb->main);
+                if (NT_SUCCESS(st))
+                    st = e4_oplock_wait(fcb, r->Irp);
+                if (!NT_SUCCESS(st))
+                    return st;
+                goto again;
+            }
+        }
     } else
         IoSetShareAccess(granted, r->share, r->fo, &fcb->share);
-    if (NT_SUCCESS(Status))
+    if (NT_SUCCESS(Status)) {
         fcb->handles++;
+        e4_fast_io_update(fcb);
+    }
     ExReleaseResourceLite(&fcb->main);
     if (!NT_SUCCESS(Status))
         return Status;
@@ -99,6 +143,33 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
     InterlockedIncrement(&r->vcb->open_files);
     InterlockedIncrement(&r->vcb->open_handles);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK granted, bool overwrite) {
+    PIO_SECURITY_CONTEXT sc = IoGetCurrentIrpStackLocation(r->Irp)->Parameters.Create.SecurityContext;
+    ACCESS_MASK desired = sc->DesiredAccess;
+    NTSTATUS Status;
+
+    /* FsRtl goes by the access asked for: one that empties the file writes, whatever it asks for */
+    if (overwrite)
+        sc->DesiredAccess |= FILE_WRITE_DATA;
+    Status = attach_file(r, fcb, ccb, granted, overwrite);
+    sc->DesiredAccess = desired;
+    return Status;
+}
+
+/* FILE_OPEN_REQUIRING_OPLOCK, FILE_RESERVE_OPFILTER: nobody gets at the file between this open and the request for the
+ * oplock */
+static NTSTATUS reserve_oplock(struct open_req* r, e4_fcb* fcb) {
+    NTSTATUS Status;
+
+    if (!(r->options & (FILE_OPEN_REQUIRING_OPLOCK | FILE_RESERVE_OPFILTER)) || fcb->is_dir || r->underway)
+        return STATUS_SUCCESS;
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    Status = FsRtlOplockFsctrl(&fcb->oplock, r->Irp, (ULONG)fcb->handles);
+    e4_fast_io_update(fcb);
+    ExReleaseResourceLite(&fcb->main);
+    return Status;
 }
 
 /* undoes attach (an overwrite failed after the share check) */
@@ -634,6 +705,11 @@ opened:
             fo->Flags |= FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED;
             e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED);
         }
+        Status = reserve_oplock(&r, fcb);
+        if (!NT_SUCCESS(Status)) {
+            detach(&r, fcb);
+            goto out;
+        }
         fcb = NULL;
         ccb = NULL;
         Irp->IoStatus.Information = result;
@@ -742,6 +818,7 @@ create_new:
         }
         e4_notify(vcb, &ccb->name, mkdir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
                   FILE_ACTION_ADDED);
+        reserve_oplock(&r, fcb);    /* (it's new: nobody else has it open) */
         fcb = NULL;
         ccb = NULL;
         Irp->IoStatus.Information = FILE_CREATED;
@@ -815,7 +892,12 @@ out:
         if (err)
             WARN("committing a new file failed: %s\n", e4_strerror(err));
     }
-    return e4_complete(Irp, Status, NT_SUCCESS(Status) ? Irp->IoStatus.Information : (Status == STATUS_REPARSE ? Irp->IoStatus.Information : 0));
+    if (Status == STATUS_SUCCESS && r.underway)
+        Status = STATUS_OPLOCK_BREAK_IN_PROGRESS;
+    /* (STATUS_REPARSE is a success as well) */
+    return e4_complete(Irp, Status, NT_SUCCESS(Status)                                  ? Irp->IoStatus.Information
+                                    : Status == STATUS_SHARING_VIOLATION && r.underway ? FILE_OPBATCH_BREAK_UNDERWAY
+                                                                                       : 0);
 }
 
 /* ------------------------------------------------------------------------

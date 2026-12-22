@@ -45,6 +45,7 @@ add_library(winext4 SHARED
     driver/dirctl.c
     driver/volinfo.c
     driver/fsctl.c
+    driver/oplock.c
     driver/reparse.c
     driver/ea.c
     driver/security.c

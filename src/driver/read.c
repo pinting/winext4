@@ -339,6 +339,11 @@ static NTSTATUS read_irp(e4_vcb* vcb, PIRP Irp) {
     if (off.QuadPart < 0)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
 
+    if (!paging) {
+        Status = e4_oplock_wait(fcb, Irp);
+        if (!NT_SUCCESS(Status))
+            return e4_complete(Irp, Status, 0);
+    }
     if (!paging && !FsRtlCheckLockForReadAccess(&fcb->lock, Irp))
         return e4_complete(Irp, STATUS_FILE_LOCK_CONFLICT, 0);
 

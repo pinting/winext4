@@ -114,6 +114,11 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
 
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     e4_fcb_async_drain(fcb);
+    /* this handle's oplock goes, or its answer to a break is this */
+    if (!fcb->is_dir && !fcb->is_volume) {
+        FsRtlCheckOplock(&fcb->oplock, Irp, NULL, NULL, NULL);
+        e4_fast_io_update(fcb);
+    }
     if (writable && fcb->inode && !fcb->is_volume) {
         if ((fo->Flags & FO_FILE_MODIFIED) && !fcb->deleted) {
             touch_modified(fcb, ccb);

@@ -412,7 +412,9 @@ static void rename_handles(e4_vcb* vcb, e4_fcb* fcb, const UNICODE_STRING* old, 
     }
 }
 
-static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, bool link) {
+/* busy: an open file that would be replaced, but whose holder may only be keeping its handle for later (an
+ * oplock); the caller asks for it, with no lock held, and tries again */
+static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, bool link, e4_fcb** busy) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     FILE_INFORMATION_CLASS cls = sl->Parameters.SetFile.FileInformationClass;
     PFILE_OBJECT tfo = sl->Parameters.SetFile.FileObject;
@@ -571,6 +573,12 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
         }
         vfcb = e4_fcb_find(vcb, vino);
         if (vfcb && vfcb->handles) {
+            if (busy && (FsRtlCurrentOplockH(&vfcb->oplock) || FsRtlCurrentBatchOplock(&vfcb->oplock))) {
+                *busy = vfcb;
+                vfcb = NULL;
+                Status = STATUS_RETRY;
+                goto unlock_ns;
+            }
             if (!posix) {
                 Status = STATUS_ACCESS_DENIED;
                 goto unlock_ns;
@@ -687,6 +695,9 @@ NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
     ULONG len = sl->Parameters.SetFile.Length;
     void* buf = Irp->AssociatedIrp.SystemBuffer;
     NTSTATUS Status;
+    e4_fcb* busy;
+    ULONG tries = 0;
+    bool asks;
 
     if (!fcb || fcb->type != E4_NODE_FCB || !ccb)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
@@ -709,7 +720,24 @@ NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
     if (fcb->attr.encrypted && cls != FileDispositionInformation && cls != FileDispositionInformationEx)
         return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
 
+    /* what the holders of oplocks hear of: other contents, another name, a deletion */
+    asks = !(Irp->Flags & IRP_PAGING_IO) &&
+           (cls == FileEndOfFileInformation ? !sl->Parameters.SetFile.AdvanceOnly
+                                            : cls == FileAllocationInformation ||
+                                                  cls == FileValidDataLengthInformation || cls == FileRenameInformation ||
+                                                  cls == FileRenameInformationEx || cls == FileLinkInformation ||
+                                                  cls == FileLinkInformationEx || cls == FileDispositionInformation ||
+                                                  cls == FileDispositionInformationEx);
+again:
+    if (asks) {
+        Status = e4_oplock_wait(fcb, Irp);
+        if (!NT_SUCCESS(Status))
+            return e4_complete(Irp, Status, 0);
+    }
+    busy = NULL;
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    if (asks)
+        e4_oplock_news(fcb, Irp);
     switch (cls) {
     case FileBasicInformation:
         if (len < sizeof(FILE_BASIC_INFORMATION)) {
@@ -776,11 +804,11 @@ NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
     }
     case FileRenameInformation:
     case FileRenameInformationEx:
-        Status = rename_or_link(vcb, Irp, fcb, ccb, false);
+        Status = rename_or_link(vcb, Irp, fcb, ccb, false, tries < 3 ? &busy : NULL);
         break;
     case FileLinkInformation:
     case FileLinkInformationEx:
-        Status = rename_or_link(vcb, Irp, fcb, ccb, true);
+        Status = rename_or_link(vcb, Irp, fcb, ccb, true, tries < 3 ? &busy : NULL);
         break;
     case FileCaseSensitiveInformation: {
         struct e4_setattr sa;
@@ -818,6 +846,18 @@ NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
         Status = STATUS_INVALID_PARAMETER;
     }
     ExReleaseResourceLite(&fcb->main);
+    if (busy) {
+        bool underway;
+
+        e4_oplock_break_handle(busy, Irp, true, &underway);
+        e4_fcb_put(busy);
+        if (Irp->Cancel)
+            return e4_complete(Irp, STATUS_CANCELLED, 0);
+        if (vcb->flags & VCB_DISMOUNTED)
+            return e4_complete(Irp, STATUS_VOLUME_DISMOUNTED, 0);
+        tries++;
+        goto again;
+    }
     /* a write-through handle (MOVEFILE_WRITE_THROUGH, say): the change is on the disk when the call returns.
      * (The lazy writer's requests, which come with its own locks held, promise nothing.) */
     if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH) && !(Irp->Flags & IRP_PAGING_IO) &&

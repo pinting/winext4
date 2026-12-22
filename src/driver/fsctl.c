@@ -218,7 +218,11 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
     if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
         return STATUS_ACCESS_DENIED;
 
+    Status = e4_oplock_wait(fcb, Irp);
+    if (!NT_SUCCESS(Status))
+        return Status;
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    e4_oplock_news(fcb, Irp);
     size = (uint64_t)fcb->header.FileSize.QuadPart;
     start = (uint64_t)z->FileOffset.QuadPart;
     end = min((uint64_t)z->BeyondFinalZero.QuadPart, size);
@@ -352,8 +356,18 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
     case FSCTL_MARK_HANDLE:
         Status = STATUS_SUCCESS;
         break;
+    case FSCTL_REQUEST_OPLOCK:
+    case FSCTL_REQUEST_OPLOCK_LEVEL_1:
+    case FSCTL_REQUEST_OPLOCK_LEVEL_2:
+    case FSCTL_REQUEST_BATCH_OPLOCK:
+    case FSCTL_REQUEST_FILTER_OPLOCK:
+    case FSCTL_OPLOCK_BREAK_ACKNOWLEDGE:
+    case FSCTL_OPLOCK_BREAK_ACK_NO_2:
+    case FSCTL_OPBATCH_ACK_CLOSE_PENDING:
+    case FSCTL_OPLOCK_BREAK_NOTIFY:
+        return e4_oplock_fsctl(fcb, Irp);
     default:
-        /* oplocks are not granted (until writing works), object IDs and the rest don't exist */
+        /* object IDs and the rest don't exist */
         Status = STATUS_INVALID_DEVICE_REQUEST;
     }
     return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? info : 0);
