@@ -33,8 +33,8 @@ static void fill_basic(e4_fcb* fcb, e4_ccb* ccb, FILE_BASIC_INFORMATION* b) {
     if (fcb->inode) {
         b->CreationTime.QuadPart = creation_time(&fcb->attr);
         b->LastAccessTime.QuadPart = e4_nt_time(&fcb->attr.atime);
-        b->LastWriteTime.QuadPart = e4_nt_time(&fcb->attr.mtime);
-        b->ChangeTime.QuadPart = e4_nt_time(&fcb->attr.ctime);
+        b->LastWriteTime.QuadPart = e4_fcb_mtime(fcb);
+        b->ChangeTime.QuadPart = e4_fcb_ctime(fcb);
     }
     b->FileAttributes = e4_fcb_attributes(fcb, ccb);
 }

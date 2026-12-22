@@ -35,6 +35,70 @@ void e4_now(struct e4_time* t) {
     e4_from_nt_time(now.QuadPart, t);
 }
 
+/* The file was written through fo now: its times say so from here on, unless fo's user looks after
+ * them. The inode gets them at the handle's cleanup (e4_store_write_time): not the time of that, which
+ * can be long after the last write, and after somebody else has set the times. */
+void e4_note_write(e4_fcb* fcb, PFILE_OBJECT fo) {
+    e4_ccb* ccb = fo->FsContext2;
+    LARGE_INTEGER now;
+
+    InterlockedOr((volatile LONG*)&fo->Flags, FO_FILE_MODIFIED);
+    KeQuerySystemTime(&now);
+    /* (many writes to a tick, and other processors read these) */
+    if ((!ccb || !ccb->user_mtime) && fcb->wrote_mtime != now.QuadPart)
+        fcb->wrote_mtime = now.QuadPart;
+    if ((!ccb || !ccb->user_ctime) && fcb->wrote_ctime != now.QuadPart)
+        fcb->wrote_ctime = now.QuadPart;
+}
+
+/* whether the inode's time is that of the write at nt already: the core sets it with a finer clock */
+static bool time_is_fresh(const struct e4_time* have, LONGLONG nt, bool has_nsec) {
+    struct e4_time t;
+    int64_t dsec, dns;
+
+    e4_from_nt_time(nt, &t);
+    if (!has_nsec)
+        return have->sec == t.sec;
+    dsec = have->sec - t.sec;
+    if (dsec < -1 || dsec > 1)
+        return false;
+    dns = dsec * 1000000000LL + ((int64_t)have->nsec - (int64_t)t.nsec);
+    /* within the same ~15.6 ms KeQuerySystemTime tick, or up to 20 ms ahead when set by e4_os_now */
+    return dns >= -16000000LL && dns <= 20000000LL;
+}
+
+LONGLONG e4_fcb_mtime(e4_fcb* fcb) {
+    LONGLONG nt = fcb->wrote_mtime;
+    return nt && !time_is_fresh(&fcb->attr.mtime, nt, fcb->attr.has_crtime) ? nt : e4_nt_time(&fcb->attr.mtime);
+}
+
+LONGLONG e4_fcb_ctime(e4_fcb* fcb) {
+    LONGLONG nt = fcb->wrote_ctime;
+    return nt && !time_is_fresh(&fcb->attr.ctime, nt, fcb->attr.has_crtime) ? nt : e4_nt_time(&fcb->attr.ctime);
+}
+
+/* puts what e4_note_write noted into the inode */
+void e4_store_write_time(e4_fcb* fcb) {
+    LONGLONG mtime = InterlockedExchange64(&fcb->wrote_mtime, 0), ctime = InterlockedExchange64(&fcb->wrote_ctime, 0);
+    struct e4_setattr sa;
+
+    RtlZeroMemory(&sa, sizeof(sa));
+    if (ctime && !time_is_fresh(&fcb->attr.ctime, ctime, fcb->attr.has_crtime)) {
+        e4_from_nt_time(ctime, &sa.ctime);
+        sa.mask |= E4_SET_CTIME;
+    }
+    if (mtime && !time_is_fresh(&fcb->attr.mtime, mtime, fcb->attr.has_crtime)) {
+        e4_from_nt_time(mtime, &sa.mtime);
+        sa.mask |= E4_SET_MTIME;
+    }
+    if (!sa.mask)
+        return;
+    e4_ilock_excl(fcb->inode);
+    e4_setattr(fcb->inode, &sa);
+    e4_iunlock(fcb->inode);
+    e4_fcb_refresh(fcb);
+}
+
 ULONG e4_reparse_tag(uint16_t mode) {
     switch (mode & E4_S_IFMT) {
     case E4_S_IFLNK: return IO_REPARSE_TAG_SYMLINK;

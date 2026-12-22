@@ -134,6 +134,11 @@ static NTSTATUS set_basic(e4_fcb* fcb, e4_ccb* ccb, const FILE_BASIC_INFORMATION
     }
     e4_ilock_excl(fcb->inode);
     err = e4_setattr(fcb->inode, &sa);
+    /* newer than the last write's */
+    if (!err && (sa.mask & E4_SET_MTIME))
+        fcb->wrote_mtime = 0;
+    if (!err && (sa.mask & E4_SET_CTIME))
+        fcb->wrote_ctime = 0;
     e4_iunlock(fcb->inode);
     e4_fcb_refresh(fcb);
     return err ? core_status(err) : STATUS_SUCCESS;
@@ -226,8 +231,10 @@ static NTSTATUS set_eof(e4_fcb* fcb, PFILE_OBJECT fo, PIO_STACK_LOCATION sl, uin
     if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
         return STATUS_ACCESS_DENIED;
     Status = e4_truncate_file(fcb, fo, size);
-    if (NT_SUCCESS(Status))
-        fo->Flags |= FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED;
+    if (NT_SUCCESS(Status)) {
+        e4_note_write(fcb, fo);
+        fo->Flags |= FO_FILE_SIZE_CHANGED;
+    }
     return Status;
 }
 
@@ -242,8 +249,10 @@ static NTSTATUS set_allocation(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t alloc) {
         if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
             return STATUS_ACCESS_DENIED;
         Status = e4_truncate_file(fcb, fo, alloc);
-        if (NT_SUCCESS(Status))
-            fo->Flags |= FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED;
+        if (NT_SUCCESS(Status)) {
+            e4_note_write(fcb, fo);
+            fo->Flags |= FO_FILE_SIZE_CHANGED;
+        }
         return Status;
     }
     /* more room than the data: reserve it past the end (block maps can't, which only

@@ -48,8 +48,8 @@ static BOOLEAN __stdcall fast_query_basic(PFILE_OBJECT fo, BOOLEAN wait, PFILE_B
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
     b->CreationTime.QuadPart = e4_nt_time(fcb->attr.has_crtime ? &fcb->attr.crtime : &fcb->attr.mtime);
     b->LastAccessTime.QuadPart = e4_nt_time(&fcb->attr.atime);
-    b->LastWriteTime.QuadPart = e4_nt_time(&fcb->attr.mtime);
-    b->ChangeTime.QuadPart = e4_nt_time(&fcb->attr.ctime);
+    b->LastWriteTime.QuadPart = e4_fcb_mtime(fcb);
+    b->ChangeTime.QuadPart = e4_fcb_ctime(fcb);
     b->FileAttributes = e4_fcb_attributes(fcb, fo->FsContext2);
     ExReleaseResourceLite(&fcb->main);
     FsRtlExitFileSystem();
@@ -157,7 +157,7 @@ static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG l
     }
     FsRtlExitFileSystem();
     if (r) {
-        InterlockedOr((volatile LONG*)&fo->Flags, FO_FILE_MODIFIED);
+        e4_note_write(fcb, fo);
         fo->CurrentByteOffset.QuadPart = off->QuadPart + len;
         iosb->Status = STATUS_SUCCESS;
         iosb->Information = len;

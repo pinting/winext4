@@ -702,7 +702,8 @@ opened:
                 detach(&r, fcb);
                 goto out;
             }
-            fo->Flags |= FO_FILE_MODIFIED | FO_FILE_SIZE_CHANGED;
+            e4_note_write(fcb, fo);
+            fo->Flags |= FO_FILE_SIZE_CHANGED;
             e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED);
         }
         Status = reserve_oplock(&r, fcb);

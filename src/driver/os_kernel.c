@@ -350,7 +350,7 @@ static void async_finish(e4_async_ctx* c, NTSTATUS st) {
         if (c->update_pos && c->fo)
             c->fo->CurrentByteOffset.QuadPart = (LONGLONG)c->file_off + (LONGLONG)info;
         if (c->mark_modified && c->fo)
-            InterlockedOr((volatile LONG*)&c->fo->Flags, FO_FILE_MODIFIED);
+            e4_note_write(c->fo->FsContext, c->fo);
     } else {
         ERR("async %s of %lu bytes failed: 0x%08lx", c->major == IRP_MJ_READ ? "read" : "write", c->total_len, st);
     }

@@ -380,7 +380,7 @@ static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
             st = core_status(err);
     }
     if (NT_SUCCESS(st))
-        InterlockedOr((volatile LONG*)&fo->Flags, FO_FILE_MODIFIED);
+        e4_note_write(fcb, fo);
 out:
     ExReleaseResourceLite(&fcb->main);
     return st;
@@ -571,7 +571,7 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
                     if (NT_SUCCESS(Status)) {
                         if (fo->Flags & FO_SYNCHRONOUS_IO)
                             fo->CurrentByteOffset.QuadPart = foff.QuadPart + (LONGLONG)info;
-                        InterlockedOr((volatile LONG*)&fo->Flags, FO_FILE_MODIFIED);
+                        e4_note_write(fcb, fo);
                     }
                     ExReleaseResourceLite(&fcb->main);
                     return e4_complete(Irp, Status, info);
@@ -782,7 +782,7 @@ again:
     if (NT_SUCCESS(Status)) {
         if (fo->Flags & FO_SYNCHRONOUS_IO)
             fo->CurrentByteOffset.QuadPart = off.QuadPart + (LONGLONG)info;
-        fo->Flags |= FO_FILE_MODIFIED;
+        e4_note_write(fcb, fo);
         if (grew)
             fo->Flags |= FO_FILE_SIZE_CHANGED;
     }

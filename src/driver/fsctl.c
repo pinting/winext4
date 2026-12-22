@@ -262,7 +262,7 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
     }
     ExReleaseResourceLite(&fcb->main);
     if (NT_SUCCESS(Status))
-        sl->FileObject->Flags |= FO_FILE_MODIFIED;
+        e4_note_write(fcb, sl->FileObject);
     return Status;
 }
 

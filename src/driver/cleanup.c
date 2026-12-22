@@ -6,42 +6,6 @@
 
 #include "winext4.h"
 
-static bool time_is_fresh(const struct e4_time* have, const struct e4_time* now, bool has_nsec) {
-    if (!has_nsec)
-        return have->sec == now->sec;
-    int64_t dsec = have->sec - now->sec;
-    if (dsec < -1 || dsec > 1)
-        return false;
-    int64_t dns = dsec * 1000000000LL + ((int64_t)have->nsec - (int64_t)now->nsec);
-    /* Within the same ~15.6 ms KeQuerySystemTime tick (or up to 20 ms ahead when set by
-     * e4_os_now's precise clock during e4_create / e4_write). */
-    return dns >= -16000000LL && dns <= 20000000LL;
-}
-
-/* the last write's time on a handle that wrote (unless it set the times itself) */
-static void touch_modified(e4_fcb* fcb, e4_ccb* ccb) {
-    struct e4_setattr sa;
-    struct e4_time now;
-    bool has_nsec = fcb->attr.has_crtime;
-
-    RtlZeroMemory(&sa, sizeof(sa));
-    e4_now(&now);
-    if ((!ccb || !ccb->user_ctime) && !time_is_fresh(&fcb->attr.ctime, &now, has_nsec)) {
-        sa.ctime = now;
-        sa.mask |= E4_SET_CTIME;
-    }
-    if ((!ccb || !ccb->user_mtime) && !time_is_fresh(&fcb->attr.mtime, &now, has_nsec)) {
-        sa.mtime = now;
-        sa.mask |= E4_SET_MTIME;
-    }
-    if (!sa.mask)
-        return;
-    e4_ilock_excl(fcb->inode);
-    e4_setattr(fcb->inode, &sa);
-    e4_iunlock(fcb->inode);
-    e4_fcb_refresh(fcb);
-}
-
 /* discards cached data of a deleted file (nothing left to write back) */
 static void purge_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
     if (!fcb->is_dir && fcb->sop.DataSectionObject) {
@@ -121,7 +85,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     }
     if (writable && fcb->inode && !fcb->is_volume) {
         if ((fo->Flags & FO_FILE_MODIFIED) && !fcb->deleted) {
-            touch_modified(fcb, ccb);
+            e4_store_write_time(fcb);
             if (ccb) {
                 ULONG filter = FILE_NOTIFY_CHANGE_LAST_WRITE;
                 if (fo->Flags & FO_FILE_SIZE_CHANGED)

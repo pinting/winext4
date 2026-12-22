@@ -303,6 +303,8 @@ typedef struct e4_fcb {
     bool sparse_attr;
     uint64_t prealloc_end;              /* preallocated tail end (freed on final cleanup) */
     uint64_t alloc_valid_end;           /* [0, alloc_valid_end) has no holes (main held excl to update) */
+    /* when the file was last written, where the inode doesn't say so yet (0: it does): e4_note_write */
+    volatile LONG64 wrote_mtime, wrote_ctime;
     KSPIN_LOCK async_lock;              /* protects async_io + async_done */
     LONG async_io;                      /* in-flight async direct/paging I/Os */
     KEVENT async_done;                  /* signaled whenever async_io == 0 */
@@ -342,6 +344,10 @@ typedef struct e4_ccb {
 LONGLONG e4_nt_time(const struct e4_time* t);
 void e4_from_nt_time(LONGLONG nt, struct e4_time* t);
 void e4_now(struct e4_time* t);
+void e4_note_write(e4_fcb* fcb, PFILE_OBJECT fo);
+void e4_store_write_time(e4_fcb* fcb);
+LONGLONG e4_fcb_mtime(e4_fcb* fcb);
+LONGLONG e4_fcb_ctime(e4_fcb* fcb);
 ULONG e4_file_attributes(const struct e4_attr* a, PCUNICODE_STRING name, bool readonly_vol);
 ULONG e4_reparse_tag(uint16_t mode);
 
