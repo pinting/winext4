@@ -426,7 +426,8 @@ NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir) {
 }
 
 e4_ccb* e4_ccb_new(void) {
-    e4_ccb* ccb = e4_zalloc(PagedPool, sizeof(e4_ccb));
+    /* (nonpaged: a write's completion, at DISPATCH_LEVEL, looks at it in e4_note_write) */
+    e4_ccb* ccb = e4_zalloc(NonPagedPoolNx, sizeof(e4_ccb));
     if (ccb) {
         ccb->type = E4_NODE_CCB;
         InitializeListHead(&ccb->list);
