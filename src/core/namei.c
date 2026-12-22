@@ -53,7 +53,7 @@ static int check_dir(struct e4_inode *dir) {
 
 static void dir_link_inc(struct e4_inode *dir) {
     uint32_t l = e4_inode_links(dir);
-    if (l != 1 || !(dir->fs->ro_compat & E4_RO_COMPAT_DIR_NLINK)) /* 1: "many" */
+    if (l != 1 || !e4_ro_compat(dir->fs, E4_RO_COMPAT_DIR_NLINK)) /* 1: "many" */
         e4_inode_set_links(dir, l + 1);
 }
 
@@ -460,7 +460,7 @@ int e4_setattr(struct e4_inode *in, const struct e4_setattr *sa) {
                 return err;
         }
     }
-    if ((sa->mask & E4_SET_PROJID) && !(fs->ro_compat & E4_RO_COMPAT_PROJECT))
+    if ((sa->mask & E4_SET_PROJID) && !e4_ro_compat(fs, E4_RO_COMPAT_PROJECT))
         return E4_ERR_UNSUPP;
     if ((sa->mask & E4_SET_PROJID) && (fs->inode_size <= E4_GOOD_OLD_INODE_SIZE ||
                                        !E4_FITS_IN_INODE(in->extra_isize, i_projid)))

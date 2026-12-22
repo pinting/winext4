@@ -243,10 +243,10 @@ void e4_quota_free(struct e4_fs *fs) {
 }
 
 int e4_quota_init(struct e4_fs *fs, char *why, size_t why_len) {
-    if (!(fs->ro_compat & E4_RO_COMPAT_QUOTA))
+    if (!e4_ro_compat(fs, E4_RO_COMPAT_QUOTA))
         return 0;
     uint32_t inum[3] = {fs->sb.s_usr_quota_inum, fs->sb.s_grp_quota_inum,
-                        (fs->ro_compat & E4_RO_COMPAT_PROJECT) ? fs->sb.s_prj_quota_inum : 0};
+                        e4_ro_compat(fs, E4_RO_COMPAT_PROJECT) ? fs->sb.s_prj_quota_inum : 0};
     for (int t = 0; t < 3; t++) {
         if (!inum[t])
             continue;

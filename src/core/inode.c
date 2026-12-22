@@ -372,11 +372,11 @@ void e4_getattr(struct e4_inode *in, struct e4_attr *a) {
     a->uid = r->i_uid | ((uint32_t)r->i_uid_high << 16);
     a->gid = r->i_gid | ((uint32_t)r->i_gid_high << 16);
     a->links = r->i_links_count;
-    if (e4_is_dir(in) && a->links == 1 && (fs->ro_compat & E4_RO_COMPAT_DIR_NLINK))
+    if (e4_is_dir(in) && a->links == 1 && e4_ro_compat(fs, E4_RO_COMPAT_DIR_NLINK))
         a->links = 1; /* over 65000 subdirectories: "unknown" */
     a->size = in->size;
     uint64_t blocks = r->i_blocks_lo;
-    if (fs->ro_compat & E4_RO_COMPAT_HUGE_FILE) {
+    if (e4_ro_compat(fs, E4_RO_COMPAT_HUGE_FILE)) {
         blocks |= (uint64_t)r->i_blocks_high << 32;
         if (in->flags & E4_HUGE_FILE_FL)
             blocks <<= fs->block_bits - 9;
@@ -384,7 +384,7 @@ void e4_getattr(struct e4_inode *in, struct e4_attr *a) {
     a->alloc_bytes = blocks << 9;
     a->flags = in->flags;
     a->generation = r->i_generation;
-    if (big && E4_FITS_IN_INODE(extra, i_projid) && (fs->ro_compat & E4_RO_COMPAT_PROJECT))
+    if (big && E4_FITS_IN_INODE(extra, i_projid) && e4_ro_compat(fs, E4_RO_COMPAT_PROJECT))
         a->projid = r->i_projid;
     e4_decode_time(r->i_atime, r->i_atime_extra, big && E4_FITS_IN_INODE(extra, i_atime_extra), &a->atime);
     e4_decode_time(r->i_mtime, r->i_mtime_extra, big && E4_FITS_IN_INODE(extra, i_mtime_extra), &a->mtime);

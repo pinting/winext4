@@ -888,7 +888,7 @@ void e4_statfs(struct e4_fs *fs, struct e4_statfs *st) {
     e4_memcpy(st->label, fs->sb.s_volume_name, 16);
     st->label[16] = 0;
     st->incompat = fs->incompat;
-    st->ro_compat = fs->ro_compat;
+    st->ro_compat = __atomic_load_n(&fs->ro_compat, __ATOMIC_RELAXED);
     st->compat = fs->compat;
     st->readonly = fs->readonly;
     st->casefold = fs->incompat & E4_INCOMPAT_CASEFOLD;

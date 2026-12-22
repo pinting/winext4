@@ -287,7 +287,7 @@ void e4_inode_set_iblocks(struct e4_inode *in, uint64_t sectors) {
         r->i_blocks_lo = (uint32_t)sectors;
         r->i_blocks_high = 0;
         in->flags &= ~E4_HUGE_FILE_FL;
-    } else if (sectors <= 0xFFFFFFFFFFFFull && (fs->ro_compat & E4_RO_COMPAT_HUGE_FILE)) {
+    } else if (sectors <= 0xFFFFFFFFFFFFull && e4_ro_compat(fs, E4_RO_COMPAT_HUGE_FILE)) {
         r->i_blocks_lo = (uint32_t)sectors;
         r->i_blocks_high = (uint16_t)(sectors >> 32);
         in->flags &= ~E4_HUGE_FILE_FL;
