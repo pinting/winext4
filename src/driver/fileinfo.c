@@ -23,7 +23,7 @@ ULONG e4_fcb_attributes(e4_fcb* fcb, e4_ccb* ccb) {
         return FILE_ATTRIBUTE_DIRECTORY;
     r = e4_file_attributes(&fcb->attr, ccb && ccb->dot_name ? &dot : NULL,
                            (fcb->vcb->flags & VCB_READONLY) != 0);
-    if (fcb->sparse && !fcb->is_dir)
+    if (fcb->sparse_attr && !fcb->is_dir)
         r |= FILE_ATTRIBUTE_SPARSE_FILE;
     return r;
 }

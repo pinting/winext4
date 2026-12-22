@@ -177,8 +177,9 @@ static NTSTATUS set_disposition(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_cc
         NTSTATUS Status = e4_fsd_dir_empty(fcb->inode);
         if (!NT_SUCCESS(Status))
             return Status;
-    } else if (!MmFlushImageSection(&fcb->sop, MmFlushForDelete))
-        return STATUS_CANNOT_DELETE;
+    } else if (((flags & FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK) || e4_fcb_links(fcb) <= 1) &&
+               !MmFlushImageSection(&fcb->sop, MmFlushForDelete))
+        return STATUS_CANNOT_DELETE;    /* a running program; one of its several names may go */
 
     if (flags & FILE_DISPOSITION_ON_CLOSE) {
         ccb->delete_on_close = true;
@@ -577,7 +578,7 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
                 goto unlock_ns;
             }
         }
-        if (vfcb && vfcb->sop.ImageSectionObject &&
+        if (vfcb && va.links <= 1 && vfcb->sop.ImageSectionObject &&
             !MmFlushImageSection(&vfcb->sop, MmFlushForDelete)) {
             Status = STATUS_ACCESS_DENIED;
             goto unlock_ns;
@@ -721,7 +722,8 @@ NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        Status = set_disposition(vcb, fcb, fo, ccb, ((FILE_DISPOSITION_INFORMATION*)buf)->DeleteFile ? FILE_DISPOSITION_DELETE : 0);
+        Status = set_disposition(vcb, fcb, fo, ccb, ((FILE_DISPOSITION_INFORMATION*)buf)->DeleteFile
+                                 ? FILE_DISPOSITION_DELETE | FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK : 0);
         break;
     case FileDispositionInformationEx:
         if (len < sizeof(E4_DISPOSITION_INFO_EX)) {

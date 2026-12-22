@@ -62,11 +62,9 @@ ULONG e4_file_attributes(const struct e4_attr* a, PCUNICODE_STRING name, bool re
     if (name && name->Length >= 2 * sizeof(WCHAR) && name->Buffer[0] == L'.' &&
         !(name->Length == 2 * sizeof(WCHAR) && name->Buffer[1] == L'.'))
         r |= FILE_ATTRIBUTE_HIDDEN;
-    if (type == E4_S_IFREG && a->alloc_bytes < a->size)
-        r |= FILE_ATTRIBUTE_SPARSE_FILE;
     if (!r)
         r = FILE_ATTRIBUTE_ARCHIVE;
-    else if (type == E4_S_IFREG && !(r & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SPARSE_FILE)))
+    else if (type == E4_S_IFREG && !(r & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)))
         r |= FILE_ATTRIBUTE_ARCHIVE;
     return r;
 }

@@ -69,6 +69,9 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
     else if (!fcb->is_dir && !fcb->is_volume && ((granted & (FILE_WRITE_DATA | FILE_APPEND_DATA)) || overwrite) &&
              fcb->sop.ImageSectionObject && !MmFlushImageSection(&fcb->sop, MmFlushForWrite))
         Status = STATUS_SHARING_VIOLATION;
+    else if ((r->options & FILE_DELETE_ON_CLOSE) && !fcb->is_dir && !fcb->is_volume && fcb->sop.ImageSectionObject &&
+             !MmFlushImageSection(&fcb->sop, MmFlushForWrite))
+        Status = STATUS_CANNOT_DELETE;  /* a running program */
     else if (fcb->handles > 0) {
         if (overwrite)
             Status = IoCheckShareAccess(granted | FILE_WRITE_DATA, r->share, r->fo, &fcb->share, FALSE);
@@ -605,7 +608,7 @@ opened:
                 Status = STATUS_SHARING_VIOLATION;
             if (NT_SUCCESS(Status)) {
                 fcb->prealloc_end = 0;
-                fcb->sparse = false;
+                fcb->sparse = fcb->sparse_attr = false;
             }
             if (NT_SUCCESS(Status) && Irp->Overlay.AllocationSize.QuadPart > 0) {
                 uint64_t alloc = (uint64_t)Irp->Overlay.AllocationSize.QuadPart;

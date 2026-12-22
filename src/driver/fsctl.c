@@ -339,7 +339,7 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
                 set = sb->SetSparse != FALSE;
             }
             ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-            fcb->sparse = set;
+            fcb->sparse = fcb->sparse_attr = set;
             ExReleaseResourceLite(&fcb->main);
             Status = STATUS_SUCCESS;
         }
