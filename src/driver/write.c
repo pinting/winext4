@@ -9,8 +9,8 @@
  * manager put the data into those blocks through the core, which converts the extents and
  * moves the size on disk in the same transaction: until then the blocks read as zeros, so
  * a crash never shows stale data. Files with block maps (ext2/ext3 style) have no unwritten
- * extents: their blocks are allocated by the paging writes. Non-cached writes go straight
- * to the core. */
+ * extents: their blocks are allocated by the paging writes, which a volume with little space
+ * left doesn't put off (write_loose). Non-cached writes go straight to the core. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -59,14 +59,16 @@ void e4_undo_prealloc(e4_fcb* fcb, uint64_t off, uint64_t end) {
     e4_iunlock(fcb->inode);
 }
 
-/* allocates the holes of a cached write as unwritten extents */
-static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
+/* allocates the holes of a cached write as unwritten extents; *loose: it has some, but in a block map,
+ * where only the paging write can allocate them */
+static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len, bool* loose) {
     struct e4_inode* in = fcb->inode;
     uint64_t end = off + len;
     uint32_t bbits = e4_block_bits(fcb->vcb);
     NTSTATUS Status = STATUS_SUCCESS;
     int err;
 
+    *loose = false;
     if (end <= fcb->alloc_valid_end)
         return STATUS_SUCCESS;
 
@@ -75,7 +77,8 @@ static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
     if (off >= known_end) {
         e4_ilock_excl(in);
         err = e4_fallocate(in, off, len, E4_FALLOC_KEEP_SIZE);
-        if (err && err != E4_ERR_UNSUPP)
+        *loose = err == E4_ERR_UNSUPP;
+        if (err && !*loose)
             Status = core_status(err);
         else if (!err && off <= fcb->alloc_valid_end && end > fcb->alloc_valid_end)
             fcb->alloc_valid_end = end;
@@ -97,8 +100,8 @@ static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
     e4_ilock_excl(in);
     if (has_holes(in, bbits, off, len)) {
         err = e4_fallocate(in, off, len, E4_FALLOC_KEEP_SIZE);
-        /* block maps can't hold unwritten blocks: the paging write allocates */
-        if (err && err != E4_ERR_UNSUPP)
+        *loose = err == E4_ERR_UNSUPP;
+        if (err && !*loose)
             Status = core_status(err);
         else if (!err && off <= fcb->alloc_valid_end && end > fcb->alloc_valid_end)
             fcb->alloc_valid_end = end;
@@ -109,6 +112,35 @@ static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
     if (!NT_SUCCESS(Status))
         e4_undo_prealloc(fcb, off, end);
     return Status;
+}
+
+/* What was just written to the cache has no blocks (prealloc's loose). It may stay there while the volume has
+ * more space than all of the memory could fill, twice; else it goes to the disk now: once the program has been
+ * told that its data is written, there is nobody left to tell that the disk was full. */
+static NTSTATUS write_loose(e4_fcb* fcb, LARGE_INTEGER* off, ULONG len) {
+    struct e4_statfs st;
+    IO_STATUS_BLOCK iosb;
+
+    e4_statfs(fcb->vcb->fs, &st);
+    if (st.avail_blocks * st.block_size / PAGE_SIZE > 2ULL * SharedUserData->NumberOfPhysicalPages)
+        return STATUS_SUCCESS;
+    CcFlushCache(&fcb->sop, off, len, &iosb);
+    return iosb.Status;
+}
+
+/* e4_write, but all of it or an error: to e4_write, a part is a success */
+static int write_all(struct e4_inode* in, uint64_t off, const uint8_t* buf, size_t len) {
+    while (len) {
+        size_t done = 0;
+        int err = e4_write(in, off, buf, len, &done);
+
+        if (err || !done)
+            return err ? err : E4_ERR_IO;
+        off += done;
+        buf += done;
+        len -= done;
+    }
+    return 0;
 }
 
 /* The file grows from old to (at least) upto: its cached page at old may hold bytes past
@@ -284,7 +316,6 @@ static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL m
  * one past the end of the file) */
 static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULONG_PTR* info) {
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
-    size_t done = 0;
     uint8_t* buf;
     int err;
 
@@ -328,7 +359,7 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
     if (!buf)
         return STATUS_INSUFFICIENT_RESOURCES;
     e4_ilock_excl(fcb->inode);
-    err = e4_write(fcb->inode, off, buf, wlen, &done);
+    err = write_all(fcb->inode, off, buf, wlen);
     e4_iunlock(fcb->inode);
     if (err) {
         ERR("writing inode %u at %llu failed: %s\n", fcb->ino, (unsigned long long)off, e4_strerror(err));
@@ -478,13 +509,17 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     bool paging = (Irp->Flags & IRP_PAGING_IO) != 0;
     bool nocache = (Irp->Flags & IRP_NOCACHE) != 0;
     bool to_eof = off.LowPart == FILE_WRITE_TO_END_OF_FILE && off.HighPart == -1;
-    bool grew = false;
+    bool grew = false, loose = false;
     ULONG_PTR info = 0;
     NTSTATUS Status = STATUS_SUCCESS;
     uint64_t end;
     ULONG tries = 0;
 
     if (sl->MinorFunction & IRP_MN_COMPLETE) {
+        ULONG mapped = 0;
+
+        for (PMDL m = Irp->MdlAddress; m; m = m->Next)
+            mapped += MmGetMdlByteCount(m);
         /* (through a write-through handle this writes the data, which can fail) */
         __try {
             CcMdlWriteComplete(fo, &sl->Parameters.Write.ByteOffset, Irp->MdlAddress);
@@ -493,6 +528,12 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
             Status = GetExceptionCode();
         }
         Irp->MdlAddress = NULL;
+        if (NT_SUCCESS(Status) && mapped && fcb && fcb->type == E4_NODE_FCB && fcb->inode &&
+            !(fcb->attr.flags & E4_EXTENTS_FL)) {
+            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+            Status = write_loose(fcb, &sl->Parameters.Write.ByteOffset, mapped);
+            ExReleaseResourceLite(&fcb->main);
+        }
         if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH)) {
             int err = e4_sync(vcb->fs);
             if (err)
@@ -632,12 +673,12 @@ again:
 
     if (!nocache) {
         void* buf;
+        uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
 
-        Status = prealloc(fcb, (uint64_t)off.QuadPart, len);
+        Status = prealloc(fcb, (uint64_t)off.QuadPart, len, &loose);
         if (!NT_SUCCESS(Status))
             goto out;
-        if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
-            uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
+        if (end > old) {
             /* A gap between the old end and the write has to read as zeros. A write that begins at
              * the old end or before leaves none: it replaces whatever the page held there, and what
              * it holds past the new end is seen to when the file grows again. (Dropped for each of
@@ -679,6 +720,15 @@ again:
             Status = GetExceptionCode();
             info = 0;
         }
+        if (NT_SUCCESS(Status) && loose && !(sl->MinorFunction & IRP_MN_MDL)) {
+            Status = write_loose(fcb, &off, len);
+            if (!NT_SUCCESS(Status)) {
+                /* refused: the file has its old size again. (A hole inside it keeps its dirty pages: they may
+                 * hold data of others too) */
+                if (grew)
+                    e4_truncate_file(fcb, fo, old);
+            }
+        }
         if (!NT_SUCCESS(Status))
             goto out;
         /* write-through: the data went to disk with the copy, the metadata and device cache go now */
@@ -689,7 +739,6 @@ again:
         }
     } else {
         uint8_t* buf;
-        size_t done = 0;
         IO_STATUS_BLOCK iosb;
         int err;
 
@@ -737,7 +786,7 @@ again:
         if (!purged) {
             /* A user memory-mapped view is active on this range: route through Cc and
              * flush immediately so the mapped view and disk stay coherent. */
-            Status = prealloc(fcb, (uint64_t)off.QuadPart, len);
+            Status = prealloc(fcb, (uint64_t)off.QuadPart, len, &loose);
             if (!NT_SUCCESS(Status))
                 goto out;
             if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
@@ -768,14 +817,23 @@ again:
                 goto out;
             }
         } else {
+            uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
+            struct e4_attr attr;
+
             e4_ilock_excl(fcb->inode);
-            err = e4_write(fcb->inode, (uint64_t)off.QuadPart, buf, len, &done);
+            err = write_all(fcb->inode, (uint64_t)off.QuadPart, buf, len);
+            if (err) {
+                /* a part may be there: not past the end that Windows knows */
+                e4_getattr(fcb->inode, &attr);
+                if (attr.size > size)
+                    e4_truncate(fcb->inode, size);
+            }
             e4_iunlock(fcb->inode);
             if (err) {
                 Status = core_status(err);
                 goto out;
             }
-            info = done;
+            info = len;
             if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
                 ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
                 Status = e4_fcb_set_size(fcb, fo, end);
