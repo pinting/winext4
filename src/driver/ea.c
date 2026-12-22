@@ -215,8 +215,8 @@ NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp) {
                 FILE_GET_EA_INFORMATION* g = (FILE_GET_EA_INFORMATION*)(list + off);
                 ULONG i;
 
-                if (off + FIELD_OFFSET(FILE_GET_EA_INFORMATION, EaName) > list_len ||
-                    off + FIELD_OFFSET(FILE_GET_EA_INFORMATION, EaName) + g->EaNameLength > list_len) {
+                if (off > list_len || list_len - off < FIELD_OFFSET(FILE_GET_EA_INFORMATION, EaName) ||
+                    list_len - off - FIELD_OFFSET(FILE_GET_EA_INFORMATION, EaName) < g->EaNameLength) {
                     Status = STATUS_EA_LIST_INCONSISTENT;
                     break;
                 }

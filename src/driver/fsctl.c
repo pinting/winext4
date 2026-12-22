@@ -7,6 +7,9 @@
 #include "winext4.h"
 #include "ondisk.h"
 
+/* how much of a caller's buffer one call fills: who gets "more data" asks again from there */
+#define MAX_RANGES_OUT (1u << 20)
+
 /* METHOD_NEITHER buffers are the caller's addresses */
 static NTSTATUS neither_in(PIRP Irp, void* user, ULONG len, void* copy) {
     NTSTATUS Status = STATUS_SUCCESS;
@@ -37,7 +40,7 @@ static NTSTATUS neither_out(PIRP Irp, void* user, const void* data, ULONG len) {
 static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* info) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     ULONG inlen = sl->Parameters.FileSystemControl.InputBufferLength;
-    ULONG outlen = sl->Parameters.FileSystemControl.OutputBufferLength;
+    ULONG outlen = min(sl->Parameters.FileSystemControl.OutputBufferLength, MAX_RANGES_OUT);
     FILE_ALLOCATED_RANGE_BUFFER q, *out;
     ULONG max = outlen / sizeof(FILE_ALLOCATED_RANGE_BUFFER), n = 0;
     uint64_t start, end, bs = vcb->block_size, size;
@@ -129,7 +132,7 @@ static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* 
 static NTSTATUS retrieval_pointers(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* info) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     ULONG inlen = sl->Parameters.FileSystemControl.InputBufferLength;
-    ULONG outlen = sl->Parameters.FileSystemControl.OutputBufferLength;
+    ULONG outlen = min(sl->Parameters.FileSystemControl.OutputBufferLength, MAX_RANGES_OUT);
     STARTING_VCN_INPUT_BUFFER in;
     RETRIEVAL_POINTERS_BUFFER* out;
     ULONG max, n = 0, need;
