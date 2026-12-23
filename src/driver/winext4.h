@@ -306,6 +306,8 @@ typedef struct e4_fcb {
     /* From here to its end, the file was made longer (SetEndOfFile) without blocks of its own, or nowhere:
      * ~0. Holes that were there before aren't meant: see e4_alloc_grown */
     uint64_t grown_from;
+    /* cached data that its writers haven't written out yet, and where it is (header.FastMutex): e4_write_behind */
+    uint64_t behind, behind_from, behind_to;
     /* when the file was last written, where the inode doesn't say so yet (0: it does): e4_note_write */
     volatile LONG64 wrote_mtime, wrote_ctime;
     KSPIN_LOCK async_lock;              /* protects async_io + async_done */
@@ -422,6 +424,7 @@ NTSTATUS e4_alloc_grown(e4_fcb* fcb);
 void e4_undo_prealloc(e4_fcb* fcb, uint64_t off, uint64_t end);
 NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* name, unsigned len);
 NTSTATUS e4_flush_file(e4_fcb* fcb);
+void e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len);
 NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit);
 NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write);
 void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action);

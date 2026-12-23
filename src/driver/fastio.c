@@ -155,6 +155,8 @@ static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG l
         }
         ExReleaseResourceLite(&fcb->main);
     }
+    if (r)
+        e4_write_behind(fcb, fo, (uint64_t)off->QuadPart, len);
     FsRtlExitFileSystem();
     if (r) {
         e4_note_write(fcb, fo);

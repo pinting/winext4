@@ -842,7 +842,46 @@ out:
         info = 0;
         goto again;
     }
+    if (NT_SUCCESS(Status) && !nocache)
+        e4_write_behind(fcb, fo, (uint64_t)off.QuadPart, info);
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? info : 0);
+}
+
+/* A cached write is done, no lock is held. On a disk for quick removal (USB sticks) a file has its data written out by
+ * whoever writes it, each time that this much has come together. Otherwise a big copy to a slow stick fills the cache up to
+ * Windows' limit, and from then on everybody who writes to the volume waits, for as long as the copy takes: creating a
+ * small file took over a minute. (NTFS hardly caches writes to such disks. A file's rest is written at its close.) */
+#define WRITE_BEHIND (16u << 20)
+
+void e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len) {
+    IO_STATUS_BLOCK iosb;
+    LARGE_INTEGER from;
+    uint64_t to;
+    bool enough;
+
+    if (!fcb->vcb->quick_removal || !len || fcb->deleted || (fo->Flags & FO_WRITE_THROUGH))
+        return;
+    ExAcquireFastMutex(fcb->header.FastMutex);
+    if (!fcb->behind || off < fcb->behind_from)
+        fcb->behind_from = off;
+    if (!fcb->behind || off + len > fcb->behind_to)
+        fcb->behind_to = off + len;
+    fcb->behind += len;
+    from.QuadPart = (LONGLONG)fcb->behind_from;
+    to = fcb->behind_to;
+    enough = fcb->behind >= WRITE_BEHIND;
+    if (enough)
+        fcb->behind = 0;
+    ExReleaseFastMutex(fcb->header.FastMutex);
+    if (!enough || !fcb->sop.DataSectionObject)
+        return;
+    if (to - (uint64_t)from.QuadPart < 1u << 31)
+        CcFlushCache(&fcb->sop, &from, (ULONG)(to - (uint64_t)from.QuadPart), &iosb);
+    else
+        CcFlushCache(&fcb->sop, NULL, 0, &iosb);
+    /* (the data is still in the cache: whoever flushes or closes the file hears of it) */
+    if (!NT_SUCCESS(iosb.Status))
+        WARN("writing inode %u behind its writer failed: %08lx\n", fcb->ino, iosb.Status);
 }
 
 /* ------------------------------------------------------------------------
