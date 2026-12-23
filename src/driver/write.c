@@ -1115,6 +1115,8 @@ static void tick_all(void) {
             if (!err)
                 err = e4_os_flush(&vcb->kdev);
         } else
+            err = 0;
+        if (!err) /* always: while files are being copied, every tick finds a commit to make */
             err = e4_tick(vcb->fs);
         FsRtlExitFileSystem();
         if (err && e4_readonly(vcb->fs)) {

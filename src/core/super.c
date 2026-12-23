@@ -452,7 +452,32 @@ static void go_readonly(struct e4_fs *fs, const char *why) {
     E4_WARN("read-only: %s", why);
 }
 
-/* the read-write part of mounting: journal writer, allocator, MMP, orphans, mount state */
+/* Multiple-mount protection, before anything is written: a volume that another system has
+ * mounted looks like one with a journal to replay. */
+static int mount_mmp(struct e4_fs *fs) {
+    struct e4_probe p;
+    int err = e4_mmp_start(fs, fs->ro_reason, sizeof(fs->ro_reason));
+
+    if (err && err != E4_ERR_NOMEM) {
+        E4_WARN("read-only: %s", fs->ro_reason);
+        fs->readonly = true;
+        fs->discard = false;
+        return 0;
+    }
+    if (err || !fs->mmp_block)
+        return err;
+    /* another system may have been finishing with it when the superblock was read */
+    err = read_super(fs, &fs->sb);
+    if (err)
+        return err;
+    e4_probe_super(&fs->sb, fs->dev_size, &p);
+    if (p.verdict != E4_MOUNT_RW || fs->sb.s_log_block_size != (uint32_t)(fs->block_bits - 10))
+        return E4_ERR_BUSY;
+    geometry(fs);
+    return 0;
+}
+
+/* the read-write part of mounting: journal writer, allocator, orphans, mount state */
 static int mount_rw(struct e4_fs *fs, const struct e4_mount_opts *opts) {
     char reason[96] = "";
     int err;
@@ -467,8 +492,6 @@ static int mount_rw(struct e4_fs *fs, const struct e4_mount_opts *opts) {
     err = e4_jw_init(fs, reason, sizeof(reason));
     if (!err)
         err = e4_quota_init(fs, reason, sizeof(reason));
-    if (!err)
-        err = e4_mmp_start(fs, reason, sizeof(reason));
     if (!err) {
         err = e4_orphan_init(fs);
         if (err)
@@ -577,6 +600,11 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
         e4_strlcpy(fs->ro_reason, p.why, sizeof(fs->ro_reason));
     else if (fs->readonly)
         e4_strlcpy(fs->ro_reason, "mounted read-only", sizeof(fs->ro_reason));
+    if (!fs->readonly) {
+        err = mount_mmp(fs);
+        if (err)
+            goto fail;
+    }
 
     uint64_t cache = (opts && opts->cache_mb ? opts->cache_mb : 64) * 1024ull * 1024;
     uint32_t nbuf = (uint32_t)e4_max(cache >> fs->block_bits, 512ull);
@@ -591,6 +619,8 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
         err = e4_journal_recover(fs, why, why_len);
         if (err)
             goto fail;
+        if (fs->readonly) /* since then, because of fast commits */
+            e4_mmp_stop(fs);
         /* the superblock and descriptors may have been replayed */
         struct e4_buf *sbb = NULL;
         uint64_t sbblk = E4_SUPER_OFFSET >> fs->block_bits;
@@ -667,6 +697,7 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
 fail:
     if (!why[0])
         e4_strlcpy(why, e4_strerror(err), why_len);
+    e4_mmp_stop(fs);
     fs_free(fs);
     return err;
 }

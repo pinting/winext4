@@ -8,6 +8,8 @@
 
 #include "e4_int.h"
 
+#define MAX_CHECK 300u /* seconds; EXT4_MMP_MAX_CHECK_INTERVAL */
+
 static int mmp_read(struct e4_fs *fs, struct e4_mmp *m) {
     uint8_t *b = e4_os_alloc(fs->block_size);
     if (!b)
@@ -64,7 +66,8 @@ int e4_mmp_start(struct e4_fs *fs, char *why, size_t why_len) {
         fs->mmp_block = 0;
         return err;
     }
-    uint32_t interval = e4_max((uint32_t)m.mmp_check_interval, 5u);
+    fs->mmp_interval = e4_max((uint32_t)fs->sb.s_mmp_update_interval, 5u);
+    uint32_t interval = e4_max((uint32_t)m.mmp_check_interval, fs->mmp_interval);
     uint32_t wait = e4_min(interval * 2 + 1, interval + 60);
     if (m.mmp_seq == E4_MMP_SEQ_FSCK) {
         e4_snprintf(why, why_len, "e2fsck is checking the volume (MMP)");
@@ -86,6 +89,7 @@ int e4_mmp_start(struct e4_fs *fs, char *why, size_t why_len) {
     }
     fs->mmp_seq = new_seq(fs);
     m.mmp_seq = fs->mmp_seq;
+    m.mmp_check_interval = (uint16_t)e4_min(fs->mmp_interval * 2, MAX_CHECK);
     e4_memset(m.mmp_nodename, 0, sizeof(m.mmp_nodename));
     e4_strlcpy(m.mmp_nodename, "WinExt4", sizeof(m.mmp_nodename));
     e4_memset(m.mmp_bdevname, 0, sizeof(m.mmp_bdevname));
@@ -103,13 +107,13 @@ int e4_mmp_start(struct e4_fs *fs, char *why, size_t why_len) {
         fs->mmp_block = 0;
         return err;
     }
-    fs->mmp_interval = e4_max((uint32_t)fs->sb.s_mmp_update_interval, 5u);
     fs->mmp_last_ms = e4_os_ticks_ms();
     return 0;
 }
 
 int e4_mmp_tick(struct e4_fs *fs) {
-    if (!fs->mmp_block || e4_os_ticks_ms() - fs->mmp_last_ms < fs->mmp_interval * 1000ull)
+    uint64_t late = e4_os_ticks_ms() - fs->mmp_last_ms;
+    if (!fs->mmp_block || late < fs->mmp_interval * 1000ull)
         return 0;
     struct e4_mmp m;
     int err = mmp_read(fs, &m);
@@ -120,7 +124,8 @@ int e4_mmp_tick(struct e4_fs *fs) {
     if (!err) {
         fs->mmp_seq = new_seq(fs);
         m.mmp_seq = fs->mmp_seq;
-        m.mmp_check_interval = (uint16_t)e4_max(fs->mmp_interval, 5u);
+        /* others wait longer if the updates are slow, as in Linux */
+        m.mmp_check_interval = (uint16_t)e4_min(late / 1000 * 2, (uint64_t)MAX_CHECK);
         err = mmp_write(fs, &m);
     }
     if (err)
