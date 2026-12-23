@@ -93,6 +93,8 @@ lists every author and project WinExt4 draws on.
 * fscrypt-encrypted (`encrypt`) files and directories are listed by name in unencrypted
   parents but refuse access (there is no key management on Windows). fs-verity (`verity`)
   files are read-only.
+* The names of a file with several hard links can't be listed (`fsutil hardlink list`,
+  `FindFirstFileNameW`): ext4 doesn't store in which directories a file has them.
 * `compression` and `dirdata` are refused, external journals (`journal_dev`) mount only
   when clean and online resize is not supported.
 * Windows does not unload registered file system drivers, so replacing or uninstalling
