@@ -763,8 +763,10 @@ static NTSTATUS fsd_pnp(e4_vcb* vcb, PIRP Irp) {
         Status = pass_down_sync(vcb, Irp);
         if (NT_SUCCESS(Status))
             e4_dismount(vcb);
-        else
-            unlock_volume(vcb, NULL);
+        /* Dismounted or not: if something else refuses the removal, only the device hears that it was cancelled,
+         * and a lock left on its VPB would keep the volume shut until it's plugged in again. Until it's decided
+         * the I/O manager lets nothing mount (VPB_REMOVE_PENDING). */
+        unlock_volume(vcb, NULL);
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return Status;
     case IRP_MN_CANCEL_REMOVE_DEVICE:

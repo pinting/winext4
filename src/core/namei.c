@@ -210,7 +210,7 @@ int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inod
         return E4_ERR_PERM;
     if (e4_inode_links(in) == 0)
         return E4_ERR_NOENT;
-    if (e4_inode_links(in) >= 65000)
+    if (e4_inode_links(in) >= E4_LINK_MAX)
         return E4_ERR_MLINK;
     err = e4_lookup(dir, name, len, &found, NULL);
     if (err != E4_ERR_NOENT)

@@ -576,6 +576,11 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
             Status = STATUS_OBJECT_NAME_COLLISION;
             goto unlock_ns;
         }
+        /* (e4_link would say so only once the file that's replaced is gone) */
+        if (link && fcb->attr.links >= E4_LINK_MAX) {
+            Status = STATUS_TOO_MANY_LINKS;
+            goto unlock_ns;
+        }
         err = e4_iget(vcb->fs, vino, &victim);
         if (err) {
             Status = core_status(err);
@@ -668,8 +673,11 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
         old_copy.Length = old_copy.MaximumLength = old.Length;
         if (old_copy.Buffer)
             RtlCopyMemory(old_copy.Buffer, old.Buffer, old.Length);
-        rename_handles(vcb, fcb, old_copy.Buffer ? &old_copy : &old, &new_path, ccb->parent, ccb->name8,
-                       ccb->name8_len, tdir_ino, n8, (unsigned)n8len);
+        /* (and its name: the other handles are found by it) */
+        v8len = ccb->name8_len;
+        RtlCopyMemory(v8, ccb->name8, v8len);
+        rename_handles(vcb, fcb, old_copy.Buffer ? &old_copy : &old, &new_path, ccb->parent, v8, (unsigned)v8len,
+                       tdir_ino, n8, (unsigned)n8len);
         if (old_copy.Buffer) {
             ULONG filter = fcb->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
             bool same_dir = odir == ndir;

@@ -34,7 +34,7 @@ uint32_t e4_inode_links(struct e4_inode *in) { return e4_raw(in)->i_links_count;
 
 void e4_inode_set_links(struct e4_inode *in, uint32_t links) {
     struct e4_fs *fs = in->fs;
-    if (e4_is_dir(in) && links >= 65000) {
+    if (e4_is_dir(in) && links >= E4_LINK_MAX) {
         /* dir_nlink: "many" */
         links = 1;
         if (!e4_ro_compat(fs, E4_RO_COMPAT_DIR_NLINK)) {
