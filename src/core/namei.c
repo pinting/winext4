@@ -472,6 +472,8 @@ int e4_setattr(struct e4_inode *in, const struct e4_setattr *sa) {
     if ((sa->mask & E4_SET_PROJID) && (fs->inode_size <= E4_GOOD_OLD_INODE_SIZE ||
                                        !E4_FITS_IN_INODE(in->extra_isize, i_projid)))
         return E4_ERR_UNSUPP;
+    bool nospc_retried = false;
+retry:
     err = e4_tx_begin(fs, 8, &h);
     if (err)
         return err;
@@ -483,8 +485,12 @@ int e4_setattr(struct e4_inode *in, const struct e4_setattr *sa) {
         err = e4_quota_prepare(&h, uid, gid, pid);
         if (!err)
             err = e4_quota_transfer(in, uid, gid, pid);
-        if (err)
-            return e4_tx_end_err(&h, err);
+        if (err) {
+            err = e4_tx_end_err(&h, err);
+            if (e4_retry_nospc(fs, err, &nospc_retried))
+                goto retry;
+            return err;
+        }
         r->i_uid = (uint16_t)uid;
         r->i_uid_high = (uint16_t)(uid >> 16);
         r->i_gid = (uint16_t)gid;

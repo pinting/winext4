@@ -23,18 +23,17 @@ int e4_cf_init(struct e4_fs *fs) {
     struct unicode_map *um = &um_12_1;
     const unsigned version = (12 << 16) | (1 << 8) | 0;
 
-    if (!um->tables) {
-        struct unicode_map m = {0};
-        m.version = version;
-        m.tables = &e4_utf8_data_table;
-        if (!utf8version_is_supported(&m, version))
-            return E4_ERR_UNSUPP;
-        m.ntab[UTF8_NFDI] = find_table_version(m.tables->utf8nfdidata, m.tables->utf8nfdidata_size, version);
-        m.ntab[UTF8_NFDICF] = find_table_version(m.tables->utf8nfdicfdata, m.tables->utf8nfdicfdata_size, version);
-        if (!m.ntab[UTF8_NFDI] || !m.ntab[UTF8_NFDICF])
-            return E4_ERR_UNSUPP;
-        *um = m; /* idempotent: every caller computes the same */
-    }
+    struct unicode_map m = {0};
+    m.version = version;
+    m.tables = &e4_utf8_data_table;
+    if (!utf8version_is_supported(&m, version))
+        return E4_ERR_UNSUPP;
+    m.ntab[UTF8_NFDI] = find_table_version(m.tables->utf8nfdidata, m.tables->utf8nfdidata_size, version);
+    m.ntab[UTF8_NFDICF] = find_table_version(m.tables->utf8nfdicfdata, m.tables->utf8nfdicfdata_size, version);
+    if (!m.ntab[UTF8_NFDI] || !m.ntab[UTF8_NFDICF])
+        return E4_ERR_UNSUPP;
+    /* each mount writes it whole before it uses it, and always the same: two at once don't matter */
+    *um = m;
     fs->cf_table = um;
     fs->cf_strict = fs->sb.s_encoding_flags & E4_ENC_STRICT_MODE_FL;
     return 0;

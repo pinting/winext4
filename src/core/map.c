@@ -532,6 +532,21 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
     return *done ? 0 : err;
 }
 
+/* the data of an inline file moves to a block of its own */
+static int inline_to_block(struct e4_inode *in) {
+    struct e4_tx h;
+    bool nospc_retried = false;
+    int err;
+
+    do {
+        err = e4_tx_begin(in->fs, CHUNK_CREDITS, &h);
+        if (err)
+            return err;
+        err = e4_tx_end_err(&h, e4_inline_convert(&h, in));
+    } while (e4_retry_nospc(in->fs, err, &nospc_retried));
+    return err;
+}
+
 int e4_truncate(struct e4_inode *in, uint64_t size) {
     struct e4_fs *fs = in->fs;
     struct e4_tx h;
@@ -555,15 +570,15 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
     uint8_t *scratch = NULL; /* (zero_tail's, before the transaction changes anything) */
     if ((e4_min(size, old) & (fs->block_size - 1)) && !(scratch = e4_os_alloc(fs->block_size)))
         return E4_ERR_NOMEM;
-    err = e4_tx_begin(fs, CHUNK_CREDITS, &h);
+    if (in->flags & E4_INLINE_DATA_FL)
+        err = inline_to_block(in);
+    if (!err)
+        err = e4_tx_begin(fs, CHUNK_CREDITS, &h);
     if (err) {
         e4_os_free(scratch);
         return err;
     }
-    if (in->flags & E4_INLINE_DATA_FL)
-        err = e4_inline_convert(&h, in);
-    if (!err)
-        err = zero_tail(in, e4_min(size, old), scratch);
+    err = zero_tail(in, e4_min(size, old), scratch);
     e4_os_free(scratch);
     bool shrink = size < old;
     if (!err && shrink)
@@ -613,11 +628,7 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
         (mode & ~E4_FALLOC_KEEP_SIZE) != E4_FALLOC_PUNCH)
         return E4_ERR_UNSUPP;
     if (in->flags & E4_INLINE_DATA_FL) {
-        struct e4_tx h;
-        err = e4_tx_begin(fs, CHUNK_CREDITS, &h);
-        if (err)
-            return err;
-        err = e4_tx_end_err(&h, e4_inline_convert(&h, in));
+        err = inline_to_block(in);
         if (err)
             return err;
     }
