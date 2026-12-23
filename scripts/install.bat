@@ -51,6 +51,14 @@ for %%F in (winext4.sys winext4.inf uninstall.bat) do (
     )
 )
 
+rem uninstalled, but still running: what is installed now would go with the old service
+sc config winext4 start= system >nul 2>&1
+if errorlevel 1072 if not errorlevel 1073 (
+    echo Error: WinExt4 was uninstalled, but is only removed at the next restart.
+    echo Restart Windows, then run install.bat again.
+    exit /b 1
+)
+
 set "DEFAULT_UID=0"
 for /f "tokens=3" %%V in ('reg query "%PARAMS%" /v DefaultUid 2^>nul ^| findstr /C:"DefaultUid"') do set /a "DEFAULT_UID=%%V"
 if "%DEFAULT_UID%"=="0" set "DEFAULT_UID=1000"
