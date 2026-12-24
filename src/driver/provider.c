@@ -826,6 +826,10 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
         WARN("%wZ: ext4 that can't be mounted: %s\n", path, probe.why);
         goto out;
     }
+    if (e4_removable_refused(dev, fo)) {
+        WARN("%wZ: ext4 on a removable disk, left alone (AllowRemovable is 0)\n", path);
+        goto out;
+    }
 
     number = (ULONG)InterlockedIncrement(&g_e4.next_voldev);
     format_devname(number, devname_buf, &devname);

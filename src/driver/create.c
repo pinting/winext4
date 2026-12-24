@@ -281,10 +281,10 @@ static NTSTATUS create_status(int err) {
     return e4_status(err);
 }
 
-/* the mode of a new file or directory: the volume's umask, the read-only attribute and
+/* the mode of a new file or directory: the configured one, the read-only attribute and
  * the parent's setgid bit (as Linux does) */
 static void new_owner(const struct e4_attr* parent, bool dir, ULONG attrs, struct e4_create_args* a) {
-    a->mode = (uint16_t)((dir ? (E4_S_IFDIR | 0777) : (E4_S_IFREG | 0666)) & ~g_e4.default_umask);
+    a->mode = (uint16_t)(dir ? (E4_S_IFDIR | g_e4.dir_mode) : (E4_S_IFREG | g_e4.file_mode));
     if (attrs & FILE_ATTRIBUTE_READONLY)
         a->mode &= (uint16_t)~0222;
     a->uid = g_e4.default_uid;

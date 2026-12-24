@@ -120,7 +120,7 @@ static NTSTATUS set_basic(e4_fcb* fcb, e4_ccb* ccb, const FILE_BASIC_INFORMATION
         if (b->FileAttributes & FILE_ATTRIBUTE_READONLY)
             want &= (uint16_t)~0222;
         else if (!(perm & 0222))
-            want |= (uint16_t)(0222 & ~g_e4.default_umask) | 0200;
+            want |= (uint16_t)(0222 & g_e4.file_mode) | 0200;
         if (want != perm) {
             sa.mode = want;
             sa.mask |= E4_SET_MODE;
@@ -450,7 +450,7 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
     uint32_t vino = 0;
     unsigned vtype;
     WCHAR* found = NULL;
-    bool exact = false;
+    bool exact = false, victim_dir;
     NTSTATUS Status = STATUS_SUCCESS;
     int err;
 
@@ -587,8 +587,14 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
             goto unlock_ns;
         }
         e4_getattr(victim, &va);
-        if (fcb->is_dir || (va.mode & E4_S_IFMT) == E4_S_IFDIR || (va.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)) ||
-            (!deletable_mode(&va) && !ignore_ro)) {
+        victim_dir = (va.mode & E4_S_IFMT) == E4_S_IFDIR;
+        if (posix && victim_dir != fcb->is_dir) {
+            Status = victim_dir ? STATUS_FILE_IS_A_DIRECTORY : STATUS_NOT_A_DIRECTORY;
+            goto unlock_ns;
+        }
+        /* only POSIX semantics replace a directory, if it's empty (e4_rename says so) */
+        if ((!posix && (fcb->is_dir || victim_dir)) || (va.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)) ||
+            (!victim_dir && !deletable_mode(&va) && !ignore_ro)) {
             Status = STATUS_ACCESS_DENIED;
             goto unlock_ns;
         }

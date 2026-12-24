@@ -51,7 +51,9 @@ typedef struct {
     volatile LONG next_voldev;
     PVOID notify_hidden, notify_disk;
     bool automount;                 /* Parameters\AutoMount */
-    uint32_t default_uid, default_gid, default_umask;
+    uint32_t default_uid, default_gid;
+    uint32_t file_mode, dir_mode;   /* of what's created: Parameters\DefaultFileMode, DefaultDirMode, DefaultUmask */
+    bool allow_removable;           /* Parameters\AllowRemovable: volumes on USB and removable disks, too */
     bool force_readonly;            /* Parameters\ReadOnly: every volume read-only */
     bool discard;                   /* freed clusters are TRIMmed (Parameters\Discard, DisableDeleteNotify) */
     volatile LONG64 trims;          /* ranges TRIMmed since load */
@@ -433,6 +435,7 @@ NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write);
 void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action);
 NTSTATUS e4_apply_eas(e4_fcb* fcb, const FILE_FULL_EA_INFORMATION* eas, ULONG len);
 NTSTATUS e4_set_symlink(e4_fcb* fcb, e4_ccb* ccb, const void* rp, ULONG len);
+bool e4_removable_refused(PDEVICE_OBJECT dev, PFILE_OBJECT fo);
 void e4_vcb_label_changed(e4_vcb* vcb);
 void e4_tick_start(void);
 void e4_purge_unlinked(e4_vcb* vcb);     /* by the commit thread */

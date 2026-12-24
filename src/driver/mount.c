@@ -65,6 +65,33 @@ static bool quick_removal(PDEVICE_OBJECT dev, bool removable) {
     return (hp.MediaRemovable || hp.DeviceHotplug || removable) && !hp.WriteCacheEnableOverride;
 }
 
+/* Volumes on disks that are made to be pulled out can be left alone (Parameters\AllowRemovable,
+ * which install.bat asks for): what isn't written yet when that happens is lost. The same disks
+ * as WinLUKS': on USB or FireWire, hot-pluggable ones, and media that can be changed. */
+bool e4_removable_refused(PDEVICE_OBJECT dev, PFILE_OBJECT fo) {
+    STORAGE_PROPERTY_QUERY q;
+    STORAGE_DEVICE_DESCRIPTOR dd;
+    STORAGE_HOTPLUG_INFO hp;
+    ULONG_PTR ret;
+    NTSTATUS Status;
+
+    if (g_e4.allow_removable)
+        return false;
+    if (dev->Characteristics & FILE_REMOVABLE_MEDIA)
+        return true;
+    RtlZeroMemory(&hp, sizeof(hp));
+    Status = e4_dev_ioctl(dev, fo, IOCTL_STORAGE_GET_HOTPLUG_INFO, NULL, 0, &hp, sizeof(hp), &ret);
+    if (NT_SUCCESS(Status) && ret >= sizeof(hp) && (hp.MediaRemovable || hp.DeviceHotplug))
+        return true;
+    RtlZeroMemory(&q, sizeof(q));
+    q.PropertyId = StorageDeviceProperty;
+    q.QueryType = PropertyStandardQuery;
+    RtlZeroMemory(&dd, sizeof(dd));
+    Status = e4_dev_ioctl(dev, fo, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), &dd, sizeof(dd), &ret);
+    return NT_SUCCESS(Status) && ret >= FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength) &&
+           (dd.BusType == BusTypeUsb || dd.BusType == BusType1394);
+}
+
 /* reads the superblock area (bytes 0..4095, at least one sector) */
 static NTSTATUS read_super(e4_kdev* kd, ULONG sector, uint8_t** out, ULONG* outlen) {
     ULONG len = sector > 4096 ? sector : 4096;
@@ -182,6 +209,11 @@ static NTSTATUS mount_volume(PIRP Irp) {
         return STATUS_UNRECOGNIZED_VOLUME;
     if (probe.verdict == E4_REFUSE) {
         WARN("not mounting an ext4 volume: %s\n", probe.why);
+        return STATUS_UNRECOGNIZED_VOLUME;
+    }
+    /* (our own volume devices are only made for disks that passed this) */
+    if (real->DriverObject != g_e4.drvobj && e4_removable_refused(target, NULL)) {
+        WARN("not mounting an ext4 volume on a removable disk (AllowRemovable is 0)\n");
         return STATUS_UNRECOGNIZED_VOLUME;
     }
 

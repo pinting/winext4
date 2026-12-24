@@ -356,6 +356,7 @@ static NTSTATUS create_control_device(PDRIVER_OBJECT DriverObject) {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     NTSTATUS Status;
+    ULONG umask;
 
     RtlZeroMemory(&g_e4, sizeof(g_e4));
     g_e4.drvobj = DriverObject;
@@ -380,7 +381,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_e4.automount = reg_dword(L"AutoMount", 1) != 0;
     g_e4.default_uid = reg_dword(L"DefaultUid", 0);
     g_e4.default_gid = reg_dword(L"DefaultGid", 0);
-    g_e4.default_umask = reg_dword(L"DefaultUmask", 022) & 0777;
+    umask = reg_dword(L"DefaultUmask", 022);
+    g_e4.file_mode = reg_dword(L"DefaultFileMode", 0666 & ~umask) & 0777;
+    g_e4.dir_mode = reg_dword(L"DefaultDirMode", 0777 & ~umask) & 0777;
+    g_e4.allow_removable = reg_dword(L"AllowRemovable", 1) != 0;
     g_e4.force_readonly = reg_dword(L"ReadOnly", 0) != 0;
     /* TRIM as NTFS does: on unless turned off here or system-wide (fsutil behavior set
      * DisableDeleteNotify 1) */
