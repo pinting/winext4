@@ -195,7 +195,22 @@ out:
     return 0;
 }
 
-int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in) {
+/* one name of in less; at zero it becomes an orphan until its last reference goes */
+static int drop_link(struct e4_tx *h, struct e4_inode *in) {
+    if (e4_is_dir(in))
+        e4_inode_set_links(in, 0);
+    else if (e4_inode_links(in) > 0)
+        e4_inode_set_links(in, e4_inode_links(in) - 1);
+    e4_inode_touch(in, E4_T_CTIME);
+    int err = 0;
+    if (e4_inode_links(in) == 0)
+        err = e4_orphan_add(h, in);
+    if (!err)
+        err = e4_inode_write(h, in);
+    return err;
+}
+
+int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in, struct e4_inode *victim) {
     struct e4_fs *fs = dir->fs;
     struct e4_tx h;
     uint32_t found;
@@ -213,14 +228,29 @@ int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inod
     if (e4_inode_links(in) >= E4_LINK_MAX)
         return E4_ERR_MLINK;
     err = e4_lookup(dir, name, len, &found, NULL);
-    if (err != E4_ERR_NOENT)
-        return err ? err : E4_ERR_EXIST;
+    if (err && err != E4_ERR_NOENT)
+        return err;
+    if (err)
+        victim = NULL;
+    else if (!victim || victim->ino != found)
+        return victim ? E4_ERR_NOENT : E4_ERR_EXIST;
+    else if (victim == in)
+        return 0; /* two names of one inode already */
+    else if (e4_is_dir(victim))
+        return E4_ERR_ISDIR;
+    else if (victim->flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
+        return E4_ERR_PERM;
     bool nospc_retried = false;
     do {
-        err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
+        err = e4_tx_begin(fs, NAMEI_CREDITS * 2, &h);
         if (err)
             return err;
-        err = e4_dir_add(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
+        if (victim) {
+            err = e4_dir_set(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
+            if (!err)
+                err = drop_link(&h, victim);
+        } else
+            err = e4_dir_add(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
         if (!err) {
             e4_inode_set_links(in, e4_inode_links(in) + 1);
             e4_inode_touch(in, E4_T_CTIME);
@@ -232,21 +262,6 @@ int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inod
         }
         err = e4_tx_end_err(&h, err);
     } while (e4_retry_nospc(fs, err, &nospc_retried));
-    return err;
-}
-
-/* one name of in less; at zero it becomes an orphan until its last reference goes */
-static int drop_link(struct e4_tx *h, struct e4_inode *in) {
-    if (e4_is_dir(in))
-        e4_inode_set_links(in, 0);
-    else if (e4_inode_links(in) > 0)
-        e4_inode_set_links(in, e4_inode_links(in) - 1);
-    e4_inode_touch(in, E4_T_CTIME);
-    int err = 0;
-    if (e4_inode_links(in) == 0)
-        err = e4_orphan_add(h, in);
-    if (!err)
-        err = e4_inode_write(h, in);
     return err;
 }
 

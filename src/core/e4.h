@@ -215,8 +215,8 @@ struct e4_create_args {
 };
 int e4_create(struct e4_inode *dir, const char *name, unsigned len, const struct e4_create_args *a,
               struct e4_inode **out);
-/* another name for in (not a directory) */
-int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in);
+/* another name for in (not a directory), replacing victim (NULL: none; not a directory) */
+int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in, struct e4_inode *victim);
 /* removes the name of in from dir (an empty directory is removed); in is deleted with its
  * last name and reference */
 int e4_unlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in);

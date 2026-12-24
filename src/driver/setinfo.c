@@ -576,11 +576,6 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
             Status = STATUS_OBJECT_NAME_COLLISION;
             goto unlock_ns;
         }
-        /* (e4_link would say so only once the file that's replaced is gone) */
-        if (link && fcb->attr.links >= E4_LINK_MAX) {
-            Status = STATUS_TOO_MANY_LINKS;
-            goto unlock_ns;
-        }
         err = e4_iget(vcb->fs, vino, &victim);
         if (err) {
             Status = core_status(err);
@@ -626,23 +621,20 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
         struct e4_inode* want[4] = { odir, ndir, fcb->inode, victim };
         nlocked = lock_inodes(want, 4, locks);
     }
-    if (link) {
-        err = victim ? e4_unlink(ndir, v8, (unsigned)v8len, victim) : 0;
-        if (!err && victim)
-            e4_ci_cache_del_utf8(vcb, e4_ino(ndir), v8, (unsigned)v8len);
-        if (!err)
-            err = e4_link(ndir, n8, (unsigned)n8len, fcb->inode);
-        if (!err)
-            e4_ci_cache_add(vcb, e4_ino(ndir), nname.Buffer, nname.Length / sizeof(WCHAR));
-    } else {
+    {
         /* a victim with another spelling is replaced under its own, and the file takes the
          * new spelling then: a crash in between leaves the file, not just the victim gone */
         bool respell = victim && !exact;
+        const char* name = respell ? v8 : n8;
+        unsigned name_len = (unsigned)(respell ? v8len : n8len);
 
-        err = e4_rename(odir, ccb->name8, ccb->name8_len, fcb->inode, ndir, respell ? v8 : n8,
-                        (unsigned)(respell ? v8len : n8len), victim, 0);
+        if (link)
+            err = e4_link(ndir, name, name_len, fcb->inode, victim);
+        else
+            err = e4_rename(odir, ccb->name8, ccb->name8_len, fcb->inode, ndir, name, name_len, victim, 0);
         if (!err) {
-            e4_ci_cache_del_utf8(vcb, e4_ino(odir), ccb->name8, ccb->name8_len);
+            if (!link)
+                e4_ci_cache_del_utf8(vcb, e4_ino(odir), ccb->name8, ccb->name8_len);
             if (!victim)
                 e4_ci_cache_add(vcb, e4_ino(ndir), nname.Buffer, nname.Length / sizeof(WCHAR));
         }
