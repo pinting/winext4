@@ -26,7 +26,7 @@ WinExt4 is developed and tested as part of [volume-drivers](https://github.com/p
 that repository, not in this one. It also holds the other drivers:
 
 * [WinLUKS](https://github.com/pinting/winluks) (`luks`) opens LUKS1 and LUKS2 containers as Windows volumes.
-* [WinBtrfs](https://github.com/pinting/winbtrfs) (`btrfs`) reads and writes Btrfs. A fork of Mark Harmstone's WinBtrfs.
+* [WinBtrfs](https://github.com/pinting/winbtrfs) (`btrfs`) reads and writes Btrfs. Mark Harmstone's WinBtrfs, with several parts reworked or rewritten.
 
 ## Credits
 
@@ -72,8 +72,10 @@ lists every author and project WinExt4 draws on.
   Off with the `Discard` parameter set to 0, or system-wide like NTFS
   (`fsutil behavior set DisableDeleteNotify 1`).
 * Configuration (`HKLM\SYSTEM\CurrentControlSet\Services\winext4\Parameters`, DWORDs):
-  `AutoMount`, `DefaultUid`, `DefaultGid`, `DefaultUmask`, `ReadOnly`,
-  `SystemVolumeInformation`, `Discard`.
+  `AutoMount`, `AllowRemovable` (0: leave volumes on USB and other removable disks alone),
+  `DefaultUid`, `DefaultGid`, `DefaultFileMode`, `DefaultDirMode` (new files' and folders'
+  permissions; without them, `DefaultUmask` counts), `ReadOnly`, `SystemVolumeInformation`,
+  `Discard`.
 
 ## Limitations
 
@@ -131,12 +133,19 @@ into one folder on the Windows machine (for example `C:\winext4`).
    automatically requests Administrator privileges via UAC):
 
    ```
-   install.bat [--uid N]
+   install.bat [--uid N] [--file-mode MODE] [--dir-mode MODE] [--allow-removable | --no-removable]
    ```
 
-   It turns on test signing and asks for a Linux user id (unless `--uid` gives it; 1000 by
-   default): the owner of the files created on ext4, and their group. Files get mode 644 and
-   directories 755.
+   It turns on test signing and asks for what the flags don't give:
+
+   | Question | Flag | Enter means |
+   |---|---|---|
+   | The Linux user that owns the files you create, and their group | `--uid N` | 1000 |
+   | The permissions of new files, as `chmod` takes them | `--file-mode MODE` | 644 |
+   | The permissions of new folders | `--dir-mode MODE` | 755 |
+   | Whether to mount USB and other removable disks, too | `--allow-removable`, `--no-removable` | no |
+
+   Over an existing installation, Enter keeps what is set.
 
    This copies `winext4.sys`, `winext4.inf`, and `uninstall-winext4.bat` to `C:\opt\bin`,
    adds `C:\opt\bin` to the system `PATH` if not already present, and installs `winext4.inf`
