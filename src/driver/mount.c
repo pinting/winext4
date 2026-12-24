@@ -66,12 +66,12 @@ static bool quick_removal(PDEVICE_OBJECT dev, bool removable) {
 }
 
 /* Volumes on disks that are made to be pulled out can be left alone (Parameters\AllowRemovable,
- * which install.bat asks for): what isn't written yet when that happens is lost. The same disks
- * as WinLUKS': on USB or FireWire, hot-pluggable ones, and media that can be changed. */
+ * which install.bat asks for): what isn't written yet when that happens is lost. That is disks on
+ * USB or FireWire, and media that can be changed. Not all that is hot-pluggable: internal disks can
+ * be, and WinLUKS says so of all its volumes, for which it decides itself what it opens. */
 bool e4_removable_refused(PDEVICE_OBJECT dev, PFILE_OBJECT fo) {
     STORAGE_PROPERTY_QUERY q;
     STORAGE_DEVICE_DESCRIPTOR dd;
-    STORAGE_HOTPLUG_INFO hp;
     ULONG_PTR ret;
     NTSTATUS Status;
 
@@ -79,17 +79,13 @@ bool e4_removable_refused(PDEVICE_OBJECT dev, PFILE_OBJECT fo) {
         return false;
     if (dev->Characteristics & FILE_REMOVABLE_MEDIA)
         return true;
-    RtlZeroMemory(&hp, sizeof(hp));
-    Status = e4_dev_ioctl(dev, fo, IOCTL_STORAGE_GET_HOTPLUG_INFO, NULL, 0, &hp, sizeof(hp), &ret);
-    if (NT_SUCCESS(Status) && ret >= sizeof(hp) && (hp.MediaRemovable || hp.DeviceHotplug))
-        return true;
     RtlZeroMemory(&q, sizeof(q));
     q.PropertyId = StorageDeviceProperty;
     q.QueryType = PropertyStandardQuery;
     RtlZeroMemory(&dd, sizeof(dd));
     Status = e4_dev_ioctl(dev, fo, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), &dd, sizeof(dd), &ret);
     return NT_SUCCESS(Status) && ret >= FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength) &&
-           (dd.BusType == BusTypeUsb || dd.BusType == BusType1394);
+           (dd.RemovableMedia || dd.BusType == BusTypeUsb || dd.BusType == BusType1394);
 }
 
 /* reads the superblock area (bytes 0..4095, at least one sector) */
