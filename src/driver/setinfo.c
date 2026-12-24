@@ -720,7 +720,7 @@ NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
     void* buf = Irp->AssociatedIrp.SystemBuffer;
     NTSTATUS Status;
     e4_fcb* busy;
-    ULONG tries = 0;
+    ULONG tries = 0, mapped_tries = 0;
     bool asks;
 
     if (!fcb || fcb->type != E4_NODE_FCB || !ccb)
@@ -882,6 +882,11 @@ again:
         if (vcb->flags & VCB_DISMOUNTED)
             return e4_complete(Irp, STATUS_VOLUME_DISMOUNTED, 0);
         tries++;
+        goto again;
+    }
+    if (Status == STATUS_USER_MAPPED_FILE && asks && mapped_tries++ < MAPPED_TRIES && !Irp->Cancel &&
+        !(vcb->flags & VCB_DISMOUNTED)) {
+        e4_os_sleep_ms(10);
         goto again;
     }
     /* a write-through handle (MOVEFILE_WRITE_THROUGH, say): the change is on the disk when the call returns.

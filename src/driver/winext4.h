@@ -420,6 +420,9 @@ void e4_ci_cache_free(e4_vcb* vcb);
 
 /* changes (write.c, fileinfo.c) */
 NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
+/* A mapped file can't be cut (STATUS_USER_MAPPED_FILE). Virus scanners map a file for an instant, after someone has
+ * written to it: that's no reason to refuse it, so it's tried again this often, 10 ms apart, with no lock held. */
+#define MAPPED_TRIES 10
 NTSTATUS e4_alloc_grown(e4_fcb* fcb);
 void e4_undo_prealloc(e4_fcb* fcb, uint64_t off, uint64_t end);
 NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* name, unsigned len);

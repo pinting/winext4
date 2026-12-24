@@ -693,6 +693,12 @@ opened:
             /* overwrite: the data goes, optional initial allocation is reserved, EAs replace old ones */
             ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
             Status = e4_truncate_file(fcb, fo, 0);
+            for (int i = 0; Status == STATUS_USER_MAPPED_FILE && i < MAPPED_TRIES; i++) {
+                ExReleaseResourceLite(&fcb->main);
+                e4_os_sleep_ms(10);
+                ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+                Status = e4_truncate_file(fcb, fo, 0);
+            }
             if (Status == STATUS_USER_MAPPED_FILE)
                 Status = STATUS_SHARING_VIOLATION;
             if (NT_SUCCESS(Status)) {
