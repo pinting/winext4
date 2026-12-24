@@ -842,25 +842,26 @@ out:
         info = 0;
         goto again;
     }
-    if (NT_SUCCESS(Status) && !nocache)
-        e4_write_behind(fcb, fo, (uint64_t)off.QuadPart, info);
+    if (NT_SUCCESS(Status) && !nocache && vcb->quick_removal)
+        Status = e4_write_behind(fcb, fo, (uint64_t)off.QuadPart, info);
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? info : 0);
 }
 
-/* A cached write is done, no lock is held. On a disk for quick removal (USB sticks) a file has its data written out by
- * whoever writes it, each time that this much has come together. Otherwise a big copy to a slow stick fills the cache up to
- * Windows' limit, and from then on everybody who writes to the volume waits, for as long as the copy takes: creating a
- * small file took over a minute. (NTFS hardly caches writes to such disks. A file's rest is written at its close.) */
-#define WRITE_BEHIND (16u << 20)
+/* A cached write to a disk for quick removal (USB sticks) is done, no lock is held. Such a disk may be pulled out without
+ * notice, so nothing waits in the cache for long: whoever writes waits for each megabyte to be on the disk, and hears of
+ * it if that fails. The rest is written at the file's close, or by the commit thread within a second (tick_all).
+ * It also keeps a big copy to a slow stick from filling the cache up to Windows' limit, after which everybody who writes
+ * to the volume waits: creating a small file took over a minute. Other disks never get here. */
+#define WRITE_BEHIND (1u << 20)
 
-void e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len) {
+NTSTATUS e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len) {
     IO_STATUS_BLOCK iosb;
     LARGE_INTEGER from;
     uint64_t to;
     bool enough;
 
-    if (!fcb->vcb->quick_removal || !len || fcb->deleted || (fo->Flags & FO_WRITE_THROUGH))
-        return;
+    if (!len || fcb->deleted || (fo->Flags & FO_WRITE_THROUGH))
+        return STATUS_SUCCESS;
     ExAcquireFastMutex(fcb->header.FastMutex);
     if (!fcb->behind || off < fcb->behind_from)
         fcb->behind_from = off;
@@ -873,15 +874,16 @@ void e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len) {
     if (enough)
         fcb->behind = 0;
     ExReleaseFastMutex(fcb->header.FastMutex);
+    InterlockedExchange(&fcb->vcb->unwritten, 1);
     if (!enough || !fcb->sop.DataSectionObject)
-        return;
+        return STATUS_SUCCESS;
     if (to - (uint64_t)from.QuadPart < 1u << 31)
         CcFlushCache(&fcb->sop, &from, (ULONG)(to - (uint64_t)from.QuadPart), &iosb);
     else
         CcFlushCache(&fcb->sop, NULL, 0, &iosb);
-    /* (the data is still in the cache: whoever flushes or closes the file hears of it) */
     if (!NT_SUCCESS(iosb.Status))
         WARN("writing inode %u behind its writer failed: %08lx\n", fcb->ino, iosb.Status);
+    return iosb.Status;
 }
 
 /* ------------------------------------------------------------------------
@@ -1090,12 +1092,27 @@ NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
 static KEVENT tick_stop, tick_soon;
 static PVOID tick_thread;
 
+static bool is_behind(e4_fcb* fcb) { return fcb->behind != 0; }
+
+static void write_rest(e4_fcb* fcb, void* ctx) {
+    NTSTATUS Status;
+
+    UNREFERENCED_PARAMETER(ctx);
+    ExAcquireFastMutex(fcb->header.FastMutex);
+    fcb->behind = 0;
+    ExReleaseFastMutex(fcb->header.FastMutex);
+    Status = e4_flush_file(fcb);
+    if (!NT_SUCCESS(Status)) /* (it's in the cache still: whoever flushes or closes the file hears of it) */
+        WARN("writing inode %u failed: %08lx\n", fcb->ino, Status);
+}
+
 static void tick_all(void) {
     e4_vcb* vcb;
 
     /* no lock is held: a volume may take long (freed blocks are TRIMmed) */
     for (vcb = e4_vcb_next(NULL); vcb; vcb = e4_vcb_next(vcb)) {
-        int err;
+        bool written = false;
+        int err = 0;
 
         if (!vcb->kdev.override_verify) {
             bool lost;
@@ -1110,12 +1127,18 @@ static void tick_all(void) {
             continue;
         FsRtlEnterFileSystem();
         e4_purge_unlinked(vcb);
-        if (InterlockedExchange(&vcb->commit_soon, 0) && e4_commit_pending(vcb->fs)) {
-            err = e4_commit(vcb->fs);
-            if (!err)
+        if (vcb->quick_removal) { /* it may be gone the next second: also what files that stay open have been given */
+            InterlockedExchange(&vcb->commit_soon, 0);
+            written = InterlockedExchange(&vcb->unwritten, 0);
+            if (written)
+                e4_fcb_each(vcb, is_behind, write_rest, NULL);
+            if (e4_commit_pending(vcb->fs)) {
+                err = e4_commit(vcb->fs);
+                written = true;
+            }
+            if (!err && written)
                 err = e4_os_flush(&vcb->kdev);
-        } else
-            err = 0;
+        }
         if (!err) /* always: while files are being copied, every tick finds a commit to make */
             err = e4_tick(vcb->fs);
         FsRtlExitFileSystem();

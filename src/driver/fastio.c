@@ -132,6 +132,7 @@ static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG l
     LARGE_INTEGER n;
     LONG64 t0;
     BOOLEAN r = FALSE;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     UNREFERENCED_PARAMETER(dev);
     if (!fcb || !fcb->inode || fcb->is_dir || !len || !fo->PrivateCacheMap || IoGetTopLevelIrp() ||
@@ -155,14 +156,14 @@ static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG l
         }
         ExReleaseResourceLite(&fcb->main);
     }
-    if (r)
-        e4_write_behind(fcb, fo, (uint64_t)off->QuadPart, len);
+    if (r && fcb->vcb->quick_removal)
+        Status = e4_write_behind(fcb, fo, (uint64_t)off->QuadPart, len);
     FsRtlExitFileSystem();
     if (r) {
         e4_note_write(fcb, fo);
         fo->CurrentByteOffset.QuadPart = off->QuadPart + len;
-        iosb->Status = STATUS_SUCCESS;
-        iosb->Information = len;
+        iosb->Status = Status;
+        iosb->Information = NT_SUCCESS(Status) ? len : 0;
     }
     e4_perf_add(&g_e4.fast_count[1], &g_e4.fast_ticks[1], t0);
     return r;

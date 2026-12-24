@@ -250,8 +250,10 @@ typedef struct e4_vcb {
     LIST_ENTRY ccbs;                    /* every open file object's CCB (resource) */
     bool quick_removal;                 /* a hotplug disk without a write cache policy: a file's
                                          * data is written when its handle is closed, and the
-                                         * metadata right after (e4_commit_soon) */
+                                         * metadata right after (e4_commit_soon); that of files
+                                         * that stay open within a second (e4_write_behind) */
     volatile LONG commit_soon;
+    volatile LONG unwritten;            /* some file has data that is behind */
     volatile LONG unpurged;             /* deleted files without a handle may have a section still */
     volatile LONG open_files;           /* file objects referencing the volume */
     volatile LONG open_handles;
@@ -429,7 +431,7 @@ NTSTATUS e4_alloc_grown(e4_fcb* fcb);
 void e4_undo_prealloc(e4_fcb* fcb, uint64_t off, uint64_t end);
 NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* name, unsigned len);
 NTSTATUS e4_flush_file(e4_fcb* fcb);
-void e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len);
+NTSTATUS e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len);
 NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit);
 NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write);
 void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action);
