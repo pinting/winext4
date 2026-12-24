@@ -141,3 +141,10 @@ int e4_name_from_utf16(const uint16_t *name, unsigned len, char *out, unsigned o
         return E4_ERR_INVAL;
     return (int)o;
 }
+
+bool e4_name_allowed(const uint16_t *name, unsigned len) {
+    for (unsigned i = 0; i < len; i++)
+        if (forbidden(name[i]))
+            return false;
+    return true;
+}

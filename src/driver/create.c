@@ -408,7 +408,7 @@ from_the_start:
             return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
         if (id != E4_ROOT_INO && id < 11)
             return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);  /* reserved inodes (journal, ...) */
-        err = e4_iget(vcb->fs, (uint32_t)id, &cur);
+        err = e4_iget_id(vcb->fs, (uint32_t)id, &cur);
         if (err)
             return e4_complete(Irp, err == E4_ERR_NOENT ? STATUS_INVALID_PARAMETER : e4_status(err), 0);
         path.max = sizeof(WCHAR);
@@ -522,7 +522,7 @@ from_the_start:
         }
 
         len = e4_name_from_utf16((const uint16_t*)comp.Buffer, comp.Length / sizeof(WCHAR), u8, 256);
-        if (len < 0) {
+        if (len < 0 || !e4_name_allowed((const uint16_t*)comp.Buffer, comp.Length / sizeof(WCHAR))) {
             Status = STATUS_OBJECT_NAME_INVALID;
             goto out;
         }
@@ -1010,7 +1010,7 @@ BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni
         if ((a.mode & E4_S_IFMT) != E4_S_IFDIR || a.encrypted)
             goto out;
         len = e4_name_from_utf16((const uint16_t*)comp.Buffer, comp.Length / sizeof(WCHAR), u8, 256);
-        if (len < 0)
+        if (len < 0 || !e4_name_allowed((const uint16_t*)comp.Buffer, comp.Length / sizeof(WCHAR)))
             goto out;
         e4_ilock_shared(cur);
         err = e4_lookup(cur, u8, (unsigned)len, &ino, &type);

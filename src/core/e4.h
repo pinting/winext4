@@ -169,6 +169,9 @@ struct e4_attr {
 };
 
 int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out);
+/* the same for a number that somebody made up or remembers (opening by ID), not one that the file
+ * system refers to: E4_ERR_NOENT if there's no such inode, which isn't corruption */
+int e4_iget_id(struct e4_fs *fs, uint32_t ino, struct e4_inode **out);
 void e4_iref(struct e4_inode *inode);
 void e4_iput(struct e4_inode *inode);
 uint32_t e4_ino(struct e4_inode *inode);
@@ -334,5 +337,7 @@ int e4_name_to_utf16(const char *name, unsigned len, uint16_t *out, unsigned out
 /* The reverse; E4_ERR_INVAL for names ext4 can't store ("." / ".." / '/' / NUL / bad
  * surrogates), E4_ERR_NAMETOOLONG over 255 bytes. Returns the length in bytes. */
 int e4_name_from_utf16(const uint16_t *name, unsigned len, char *out, unsigned out_len);
+/* whether no character of the name is one that Windows forbids in names (as itself: as U+F0xx they're fine) */
+bool e4_name_allowed(const uint16_t *name, unsigned len);
 
 #endif

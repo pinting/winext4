@@ -10,22 +10,28 @@ static inline uint32_t ihash(struct e4_fs *fs, uint32_t ino) {
     return (ino * 0x9E3779B1u >> 16) & fs->ihash_mask;
 }
 
-int e4_inode_loc(struct e4_fs *fs, uint32_t ino, uint64_t *blk, uint32_t *off) {
+/* where inode ino is on the disk. Returns NULL, or why there is no such inode */
+static const char *locate(struct e4_fs *fs, uint32_t ino, uint64_t *blk, uint32_t *off) {
     if (ino == 0 || ino > fs->inodes_count)
-        return e4_corrupt(fs, "inode number out of range", ino);
+        return "inode number out of range";
     uint32_t group = (ino - 1) / fs->inodes_per_group;
     uint32_t index = (ino - 1) % fs->inodes_per_group;
     struct e4_group_desc *gd = e4_gd(fs, group);
     if (fs->csum || fs->gdt_csum) {
         if (__atomic_load_n((uint16_t *)(void *)&gd->bg_flags, __ATOMIC_ACQUIRE) & E4_BG_INODE_UNINIT)
-            return e4_corrupt(fs, "inode in an uninitialized group", ino);
+            return "inode in an uninitialized group";
         if (index >= fs->inodes_per_group - e4_gd_itable_unused(fs, gd) && ino >= fs->first_ino)
-            return e4_corrupt(fs, "inode in the unused part of the inode table", ino);
+            return "inode in the unused part of the inode table";
     }
     uint64_t byte = (uint64_t)index * fs->inode_size;
     *blk = e4_gd_inode_table(fs, gd) + (byte >> fs->block_bits);
     *off = (uint32_t)(byte & (fs->block_size - 1));
-    return 0;
+    return NULL;
+}
+
+int e4_inode_loc(struct e4_fs *fs, uint32_t ino, uint64_t *blk, uint32_t *off) {
+    const char *wrong = locate(fs, ino, blk, off);
+    return wrong ? e4_corrupt(fs, wrong, ino) : 0;
 }
 
 void e4_decode_time(uint32_t base, uint32_t extra, bool has_extra, struct e4_time *t) {
@@ -268,6 +274,26 @@ int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode *
         if (err)
             return err;
     }
+}
+
+int e4_iget_id(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
+    const struct e4_inode_raw *r;
+    struct e4_buf *b;
+    uint64_t blk;
+    uint32_t off;
+    bool never;
+    int err;
+
+    if (locate(fs, ino, &blk, &off))
+        return E4_ERR_NOENT;
+    err = e4_bread(fs, blk, &b);
+    if (err)
+        return err;
+    /* never used: all zeros, without a checksum */
+    r = (const void *)(b->data + off);
+    never = r->i_mode == 0 && r->i_links_count == 0;
+    e4_brelse(b);
+    return never ? E4_ERR_NOENT : e4_iget(fs, ino, out);
 }
 
 void e4_iref(struct e4_inode *in) {

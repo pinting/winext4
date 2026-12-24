@@ -488,6 +488,8 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
             return STATUS_INVALID_PARAMETER;
         nname = tfo->FileName;
         tdir_ino = tf->ino;
+        if (tdir_ino == fcb->ino)
+            return STATUS_INVALID_PARAMETER;    /* a directory into itself */
     } else {
         USHORT i;
         nname.Buffer = ri->FileName;
@@ -509,7 +511,7 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
     n8 = buf;
     v8 = buf + 256;
     n8len = e4_name_from_utf16((const uint16_t*)nname.Buffer, nname.Length / sizeof(WCHAR), n8, 256);
-    if (n8len < 0) {
+    if (n8len < 0 || !e4_name_allowed((const uint16_t*)nname.Buffer, nname.Length / sizeof(WCHAR))) {
         Status = STATUS_OBJECT_NAME_INVALID;
         goto out;
     }
