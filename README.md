@@ -69,8 +69,10 @@ lists every author and project WinExt4 draws on.
 * TRIM: clusters freed by deletes and truncation are discarded once the journal can no
   longer bring them back (as Linux's `discard` mount option does), so SSDs, thin
   provisioning and WinLUKS volumes opened with `--allow-discards` learn about free space.
-  Off with the `Discard` parameter set to 0, or system-wide like NTFS
+  Off with the `Discard` parameter set to 0 or system-wide like NTFS
   (`fsutil behavior set DisableDeleteNotify 1`).
+* On USB disks set for quick removal, everything written is on the disk within about a second, also
+  in files that are still open. That makes writing to them slower; other disks aren't affected.
 * Configuration (`HKLM\SYSTEM\CurrentControlSet\Services\winext4\Parameters`, DWORDs):
   `AutoMount`, `AllowRemovable` (0: leave volumes on USB and other removable disks alone),
   `DefaultUid`, `DefaultGid`, `DefaultFileMode`, `DefaultDirMode` (new files' and folders'
@@ -80,15 +82,15 @@ lists every author and project WinExt4 draws on.
 ## Limitations
 
 * While hibernation is on (Windows' default on most machines; fast startup needs it too),
-  volumes are mounted read-only: Linux can change a volume while Windows is off, and Windows
+  volumes are mounted read-only: Linux can change a volume while Windows is off and Windows
   must not go on with what it remembered. Turn both off with `powercfg /h off`; volumes are
-  writable from their next mount (restart, or `fsutil volume dismount X:`). Volumes that were
+  writable from their next mount (restart or `fsutil volume dismount X:`). Volumes that were
   mounted before hibernation was turned on are dismounted before Windows sleeps, hibernates or
-  shuts down, and mounted again, read-only, on the first access afterwards (test `E18`).
+  shuts down. The first access afterwards mounts them again, read-only (test `E18`).
 * Fast commits (`fast_commit`) are not replayed. A volume whose journal holds fast commits
   of the transaction Linux was running when it went down (changes it confirmed to `fsync`
   after its last full commit) is recovered in memory only and mounted read-only, so that
-  nothing is lost: mount it in Linux once, or run `e2fsck` on it (WSL works), and it mounts
+  nothing is lost. Once you have mounted it in Linux or run `e2fsck` on it (WSL works), it mounts
   read-write again. Stale fast commits, of older transactions, are ignored, as Linux does.
 * ext4 POSIX ACLs are not mapped to Windows ACLs. Volumes present a fixed security
   descriptor and map the read-only attribute to POSIX write permission bits.
@@ -99,8 +101,8 @@ lists every author and project WinExt4 draws on.
   `FindFirstFileNameW`): ext4 doesn't store in which directories a file has them.
 * `compression` and `dirdata` are refused, external journals (`journal_dev`) mount only
   when clean and online resize is not supported.
-* Windows does not unload registered file system drivers, so replacing or uninstalling
-  `winext4.sys` requires a reboot.
+* Replacing or uninstalling `winext4.sys` takes a restart, because Windows doesn't unload file
+  system drivers.
 
 ## Building
 
@@ -129,8 +131,8 @@ into one folder on the Windows machine (for example `C:\winext4`).
 5. Optionally exclude the install folder and the installed driver from Microsoft Defender so it
    doesn't quarantine the freshly built binary (PowerShell):
    `Add-MpPreference -ExclusionPath C:\opt\bin,C:\Windows\System32\drivers\winext4.sys`
-6. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
-   automatically requests Administrator privileges via UAC):
+6. Run `install.bat` with a double click or from a prompt. If the prompt isn't elevated, it asks for
+   administrator rights:
 
    ```
    install.bat [--uid N] [--file-mode MODE] [--dir-mode MODE] [--allow-removable | --no-removable]
@@ -140,19 +142,18 @@ into one folder on the Windows machine (for example `C:\winext4`).
 
    | Question | Flag | Enter means |
    |---|---|---|
-   | The Linux user that owns the files you create, and their group | `--uid N` | 1000 |
+   | The Linux user that owns the files you create and their group | `--uid N` | 1000 |
    | The permissions of new files, as `chmod` takes them | `--file-mode MODE` | 644 |
    | The permissions of new folders | `--dir-mode MODE` | 755 |
    | Whether to mount USB and other removable disks, too | `--allow-removable`, `--no-removable` | no |
 
    Over an existing installation, Enter keeps what is set.
 
-   This copies `winext4.sys`, `winext4.inf`, and `uninstall-winext4.bat` to `C:\opt\bin`,
-   adds `C:\opt\bin` to the system `PATH` if not already present, and installs `winext4.inf`
+   This copies `winext4.sys`, `winext4.inf` and `uninstall-winext4.bat` to `C:\opt\bin`,
+   adds `C:\opt\bin` to the system `PATH` if not already present and installs `winext4.inf`
    (copying `winext4.sys` to `C:\Windows\System32\drivers` and registering the boot-start
-   file system driver). Only administrators may change `C:\opt\bin`, nor rename `C:\opt`:
-   the installer sets that, and stops if it finds a file there that an administrator didn't put
-   there.
+   file system driver). The installer lets only administrators change `C:\opt\bin` or rename
+   `C:\opt`. It stops if it finds a file there that an administrator didn't put there.
 7. Restart Windows so the driver comes up the way it will on every later boot (the test
    suite does the same). After the restart, `sc query winext4` shows the driver as `RUNNING`
    and ext4 partitions get drive letters when they are attached.
@@ -161,8 +162,8 @@ For ext4 inside a LUKS container, also install [WinLUKS](https://github.com/pint
 and open the container with `winluks open` (or the WinLUKS tray icon); WinExt4 then mounts
 the decrypted volume and gives it a drive letter.
 
-To uninstall, run `C:\opt\bin\uninstall-winext4.bat` (or `uninstall.bat` from `dist` — it
-also auto-elevates via UAC) and restart. Turn test signing off again with
+To uninstall, run `C:\opt\bin\uninstall-winext4.bat` (or `uninstall.bat` from `dist`) and restart.
+It asks for administrator rights, too. Turn test signing off again with
 `bcdedit /set testsigning off` once no test-signed driver is installed.
 
 ## Licence
