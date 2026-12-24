@@ -20,7 +20,7 @@ without a separate helper program, service or tray tool.
 
 ![Samsung SSD 970 EVO 1TB WinLUKS and WinExt4](screenshot.png)
 
-## Tests and related drivers
+## Related project
 
 WinExt4 is developed and tested as part of [volume-drivers](https://github.com/pinting/volume-drivers): the tests are in
 that repository, not in this one. It also holds the other drivers:
