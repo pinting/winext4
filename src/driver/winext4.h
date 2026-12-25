@@ -346,6 +346,7 @@ typedef struct e4_ccb {
     bool match_all, pattern_wild;
     bool case_sensitive;
     bool dasd;                          /* volume opened for raw access */
+    bool manages;                       /* and by somebody who may lock and dismount it */
     ULONG ea_index;                     /* EA enumeration */
 } e4_ccb;
 

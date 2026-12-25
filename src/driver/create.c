@@ -195,13 +195,16 @@ static NTSTATUS open_volume(struct open_req* r) {
         return STATUS_NOT_A_DIRECTORY;
     if (!(r->share & (FILE_SHARE_READ | FILE_SHARE_WRITE)) && vcb->open_handles > 0)
         return STATUS_SHARING_VIOLATION;
-    /* the volume itself may be opened for writing (to lock and dismount it), but its
-     * blocks are only written while it's locked */
-    granted = r->want & MAXIMUM_ALLOWED ? (r->want & ~MAXIMUM_ALLOWED) | FILE_ALL_ACCESS : r->want;
+    /* What the volume's device allows this user, as Windows has checked before it asked us: every user gets some handle, but
+     * only few one to read the disk by. (It may be opened for writing, to lock and dismount it, but its blocks are only
+     * written while it's locked.) */
+    granted = IoGetCurrentIrpStackLocation(r->Irp)->Parameters.Create.SecurityContext->AccessState->PreviouslyGrantedAccess;
     ccb = e4_ccb_new();
     if (!ccb)
         return STATUS_INSUFFICIENT_RESOURCES;
     ccb->dasd = true;
+    ccb->manages = (granted & (FILE_READ_DATA | FILE_WRITE_DATA)) ||
+                   SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), r->Irp->RequestorMode);
     e4_fcb_ref(vcb->volume_fcb);
     Status = attach(r, vcb->volume_fcb, ccb, granted, false);
     if (!NT_SUCCESS(Status)) {

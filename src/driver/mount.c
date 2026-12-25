@@ -713,6 +713,8 @@ NTSTATUS e4_volume_fsctl(e4_vcb* vcb, PIRP Irp, ULONG code, bool* handled) {
     case FSCTL_LOCK_VOLUME:
         if (!ccb || !ccb->dasd)
             return STATUS_INVALID_PARAMETER;
+        if (!ccb->manages)
+            return STATUS_ACCESS_DENIED;
         return lock_volume(vcb, fo);
     case FSCTL_UNLOCK_VOLUME:
         if (!ccb || !ccb->dasd)
@@ -721,6 +723,8 @@ NTSTATUS e4_volume_fsctl(e4_vcb* vcb, PIRP Irp, ULONG code, bool* handled) {
     case FSCTL_DISMOUNT_VOLUME:
         if (!ccb || !ccb->dasd)
             return STATUS_INVALID_PARAMETER;
+        if (!ccb->manages)
+            return STATUS_ACCESS_DENIED;
         FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_DISMOUNT);
         Status = e4_dismount(vcb);
         /* tells the file system filters the dismount is over, as FAT does */
