@@ -51,7 +51,7 @@ void e4_note_write(e4_fcb* fcb, PFILE_OBJECT fo) {
         fcb->wrote_ctime = now.QuadPart;
 }
 
-/* whether the inode's time is that of the write at nt already: the core sets it with a finer clock */
+/* whether the inode's time is that of the write at nt already: the core sets it a little earlier or later */
 static bool time_is_fresh(const struct e4_time* have, LONGLONG nt, bool has_nsec) {
     struct e4_time t;
     int64_t dsec, dns;
@@ -63,8 +63,8 @@ static bool time_is_fresh(const struct e4_time* have, LONGLONG nt, bool has_nsec
     if (dsec < -1 || dsec > 1)
         return false;
     dns = dsec * 1000000000LL + ((int64_t)have->nsec - (int64_t)t.nsec);
-    /* within the same ~15.6 ms KeQuerySystemTime tick, or up to 20 ms ahead when set by e4_os_now */
-    return dns >= -16000000LL && dns <= 20000000LL;
+    /* (the clock's tick, ~15.6 ms, may have come between them) */
+    return dns >= -16000000LL && dns <= 16000000LL;
 }
 
 LONGLONG e4_fcb_mtime(e4_fcb* fcb) {

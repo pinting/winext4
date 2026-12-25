@@ -9,9 +9,6 @@
 #include "winext4.h"
 #include "e4.h"
 
-/* Windows 8.1 and later; not in MinGW's headers */
-NTKERNELAPI VOID NTAPI KeQuerySystemTimePrecise(PLARGE_INTEGER CurrentTime);
-
 /* Memory the system is short of for a moment doesn't fail a file operation half way, or (in
  * the journal) make the volume read-only: device reads and above all writes are tried
  * again for a while (small allocations: e4_alloc). */
@@ -659,9 +656,11 @@ int e4_os_discard(void* dev, const uint64_t* r, unsigned n) {
 
 void* e4_os_self(void) { return PsGetCurrentThread(); }
 
+/* The clock that programs read, and that the driver's other times come from: by the precise one, which is up to
+ * a tick ahead, a new file would be from the future. */
 void e4_os_now(int64_t* sec, uint32_t* nsec) {
     LARGE_INTEGER t;
-    KeQuerySystemTimePrecise(&t);
+    KeQuerySystemTime(&t);
     int64_t v = t.QuadPart - 116444736000000000LL;
     int64_t s = v / 10000000, r = v % 10000000;
     if (r < 0) {
