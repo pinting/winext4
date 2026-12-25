@@ -718,29 +718,6 @@ static void format_devname(ULONG number, WCHAR* buf, PUNICODE_STRING us) {
     us->MaximumLength = E4_MAX_DEVNAME * sizeof(WCHAR);
 }
 
-/* reads the start of the device for the probe */
-static NTSTATUS read_start(PDEVICE_OBJECT dev, PFILE_OBJECT fo, ULONG sector, uint8_t** out) {
-    e4_kdev kd;
-    ULONG len = sector > 4096 ? sector : 4096;
-    uint8_t* buf = e4_alloc(NonPagedPoolNx, len);
-    int err;
-
-    if (!buf)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    RtlZeroMemory(&kd, sizeof(kd));
-    kd.target = dev;
-    kd.fo = fo;
-    kd.sector = sector;
-    kd.override_verify = TRUE;
-    err = e4_os_read(&kd, 0, buf, len);
-    if (err) {
-        e4_free(buf);
-        return STATUS_UNSUCCESSFUL;
-    }
-    *out = buf;
-    return STATUS_SUCCESS;
-}
-
 static void probe_device(PUNICODE_STRING path, bool is_disk) {
     PFILE_OBJECT fo = NULL;
     PDEVICE_OBJECT dev = NULL, devobj = NULL;
@@ -748,7 +725,8 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
     DISK_GEOMETRY geom;
     struct e4_probe probe;
     e4_voldev* vd = NULL;
-    uint8_t* sb = NULL;
+    e4_kdev kd;
+    int err;
     ULONG_PTR ret;
     ULONG sector = 512, number;
     UNICODE_STRING devname;
@@ -768,8 +746,10 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
             break;
         e4_sleep_ms(100);
     }
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status)) {
+        LOG("%wZ: can't be opened (%08lx)\n", path, Status);
         return;
+    }
     if (fo->DeviceObject->DriverObject == g_e4.drvobj || e4_is_lower_of_voldev(fo->DeviceObject))
         goto out;
 
@@ -813,13 +793,28 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
             break;
         e4_sleep_ms(100);
     }
-    if (!NT_SUCCESS(Status) || ret < sizeof(gli) || gli.Length.QuadPart < 65536)
+    if (!NT_SUCCESS(Status) || ret < sizeof(gli)) {
+        WARN("%wZ: its length isn't known (%08lx)\n", path, Status);
+        goto out;
+    }
+    if (gli.Length.QuadPart < 65536)
         goto out;
 
-    if (!NT_SUCCESS(read_start(dev, fo, sector, &sb)))
+    RtlZeroMemory(&kd, sizeof(kd));
+    kd.target = dev;
+    kd.fo = fo;
+    kd.sector = sector;
+    kd.override_verify = TRUE;
+    for (int tries = 0;; tries++) {
+        err = e4_probe_dev(&kd, (uint64_t)gli.Length.QuadPart, sector, &probe);
+        if (!err || tries == 9)
+            break;
+        e4_sleep_ms(100);
+    }
+    if (err) {
+        WARN("%wZ: can't be read: %s\n", path, e4_strerror(err));
         goto out;
-    e4_probe_super(sb + 1024, (uint64_t)gli.Length.QuadPart, &probe);
-    e4_free(sb);
+    }
     if (probe.verdict == E4_NOT_EXT4)
         goto out;
     if (probe.verdict == E4_REFUSE) {

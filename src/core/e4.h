@@ -63,11 +63,15 @@ struct e4_probe {
     uint64_t blocks;
     uint32_t incompat, ro_compat, compat;
     bool needs_recovery;
+    bool bad_csum;      /* it looks like a superblock, but its checksum is wrong (uuid is set) */
     char why[96];       /* reason for RO/REFUSE */
 };
 
 /* Looks at the 1024 bytes at byte 1024 of a device of dev_size bytes. No I/O. */
 void e4_probe_super(const void *sb, uint64_t dev_size, struct e4_probe *out);
+/* The same for a device, which is read (dev and sector_size as for e4_mount). A superblock that a power cut has left
+ * half written counts as a whole one, if a backup vouches for it; the mount puts it right. Returns an E4_ERR_*. */
+int e4_probe_dev(void *dev, uint64_t dev_size, uint32_t sector_size, struct e4_probe *out);
 
 struct e4_mount_opts {
     bool readonly;          /* the device or the user asks for read-only */

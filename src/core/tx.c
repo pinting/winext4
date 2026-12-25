@@ -719,11 +719,6 @@ static int super_to_buffer(struct e4_fs *fs, struct e4_tx *h) {
     int err = e4_bread(fs, blk, &b);
     if (err)
         return err;
-    err = e4_quota_sync(h);
-    if (err) {
-        e4_brelse(b);
-        return err;
-    }
     e4_os_lock_excl(fs->sb_lock);
     e4_super_update(fs);
     if (fs->csum)
@@ -791,7 +786,11 @@ static int commit(struct e4_fs *fs, bool *wrote) {
         return 0;
     }
     struct e4_tx h = {fs, 1, t->tid, 0};
-    err = super_to_buffer(fs, &h);
+    err = e4_quota_sync(&h);
+    /* Not for the counters alone: as with Linux, a mount takes them from the descriptors. Each time the superblock is
+     * written, a power cut can leave half of it, and only mend_super helps then. */
+    if (!err && __atomic_load_n(&fs->sb_dirty, __ATOMIC_ACQUIRE))
+        err = super_to_buffer(fs, &h);
     if (!err) {
         fr = e4_os_zalloc((size_t)t->nbufs * sizeof(*fr));
         if (!fr)

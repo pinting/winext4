@@ -265,12 +265,16 @@ void e4_probe_super(const void *raw, uint64_t dev_size, struct e4_probe *p) {
         (sb->s_clusters_per_group == 0 || sb->s_clusters_per_group > bs * 8 ||
          sb->s_blocks_per_group != (uint64_t)sb->s_clusters_per_group << cbits))
         return;
-    if ((sb->s_feature_ro_compat & E4_RO_COMPAT_METADATA_CSUM) &&
-        (sb->s_checksum_type != E4_CRC32C_CHKSUM || sb->s_checksum != e4_csum_super(sb)))
-        return; /* a damaged superblock: not ours to touch */
+    e4_memcpy(p->uuid, sb->s_uuid, 16);
+    if (sb->s_feature_ro_compat & E4_RO_COMPAT_METADATA_CSUM) {
+        if (sb->s_checksum_type != E4_CRC32C_CHKSUM)
+            return;
+        p->bad_csum = sb->s_checksum != e4_csum_super(sb);
+        if (p->bad_csum)
+            return; /* damaged: not ours to touch, unless mend_super knows better */
+    }
 
     p->verdict = E4_MOUNT_RW;
-    e4_memcpy(p->uuid, sb->s_uuid, 16);
     e4_memcpy(p->label, sb->s_volume_name, 16);
     p->label[16] = 0;
     p->block_size = bs;
@@ -335,21 +339,6 @@ void e4_probe_super(const void *raw, uint64_t dev_size, struct e4_probe *p) {
  * Mount and unmount
  * ------------------------------------------------------------------------ */
 
-static int read_super(struct e4_fs *fs, struct e4_super *out) {
-    /* bytes 1024-2047, read in device sectors */
-    uint32_t len = e4_max(fs->sector_size, 4096u);
-    uint8_t *buf = e4_os_alloc(len);
-    int err;
-
-    if (!buf)
-        return E4_ERR_NOMEM;
-    err = e4_os_read(fs->dev, 0, buf, len);
-    if (!err)
-        e4_memcpy(out, buf + E4_SUPER_OFFSET, sizeof(*out));
-    e4_os_free(buf);
-    return err;
-}
-
 int e4_super_write(struct e4_fs *fs) {
     uint32_t ss = fs->sector_size;
     uint64_t start = E4_SUPER_OFFSET / ss * ss;
@@ -407,6 +396,133 @@ static void geometry(struct e4_fs *fs) {
     fs->hash_unsigned = sb->s_flags & E4_FLAGS_UNSIGNED_HASH;
     fs->min_extra_isize = sb->s_min_extra_isize;
     fs->want_extra_isize = sb->s_want_extra_isize;
+}
+
+/* A power cut in the middle of writing the superblock can leave one of its sectors old and the other new: the
+ * counters are in the first half, the checksum is at the end of the second. Neither half is wrong then, only the
+ * checksum isn't theirs. The journal has a whole copy, but it's the superblock that says where the journal is.
+ *
+ * As e2fsck does, this goes by the backup: a valid one that has the same in every field that a mounted volume never
+ * changes. A volume without backups (one group) has the checksum of its first descriptor, which lies within one
+ * sector and depends on the volume's checksum seed; the geometry is checked for sense by e4_probe_super. The
+ * checksum is put right in *sb, not on the disk: the replay or the mount writes the superblock. */
+static bool same_volume(const struct e4_super *a, const struct e4_super *b) {
+    const uint32_t ro_changes = E4_RO_COMPAT_LARGE_FILE | E4_RO_COMPAT_ORPHAN_PRESENT | E4_RO_COMPAT_DIR_NLINK | E4_RO_COMPAT_EXTRA_ISIZE;
+
+#define SAME(f) (a->f == b->f)
+    return !e4_memcmp(a->s_uuid, b->s_uuid, sizeof(a->s_uuid)) && !e4_memcmp(a->s_hash_seed, b->s_hash_seed, sizeof(a->s_hash_seed)) &&
+           !((a->s_feature_incompat ^ b->s_feature_incompat) & ~E4_INCOMPAT_RECOVER) &&
+           !((a->s_feature_ro_compat ^ b->s_feature_ro_compat) & ~ro_changes) && !((a->s_feature_compat ^ b->s_feature_compat) & ~E4_COMPAT_EXT_ATTR) && SAME(s_rev_level) &&
+           SAME(s_inodes_count) && SAME(s_blocks_count_lo) && SAME(s_blocks_count_hi) && SAME(s_first_data_block) &&
+           SAME(s_log_block_size) && SAME(s_log_cluster_size) && SAME(s_blocks_per_group) && SAME(s_clusters_per_group) &&
+           SAME(s_inodes_per_group) && SAME(s_first_ino) && SAME(s_inode_size) && SAME(s_desc_size) &&
+           SAME(s_reserved_gdt_blocks) && SAME(s_first_meta_bg) && SAME(s_log_groups_per_flex) && SAME(s_mkfs_time) &&
+           SAME(s_def_hash_version) && SAME(s_journal_inum) && SAME(s_journal_dev) && SAME(s_mmp_block) &&
+           SAME(s_checksum_type) && SAME(s_checksum_seed) && SAME(s_orphan_file_inum) && SAME(s_usr_quota_inum) &&
+           SAME(s_grp_quota_inum) && SAME(s_prj_quota_inum) && SAME(s_encoding) && SAME(s_encoding_flags);
+#undef SAME
+}
+
+static int mend_super(void *dev, uint32_t sector_size, uint64_t dev_size, struct e4_super *sb) {
+    struct e4_fs *fs = e4_os_zalloc(sizeof(*fs)); /* (for the geometry alone) */
+    uint8_t *buf = NULL;
+    uint32_t len = 0;
+    int err = E4_ERR_CORRUPT;
+
+    if (!fs)
+        return E4_ERR_NOMEM;
+    e4_memcpy(&fs->sb, sb, sizeof(*sb));
+    /* (what geometry() divides by, e4_probe_super has looked at) */
+    if (((sb->s_feature_incompat & E4_INCOMPAT_64BIT) && (sb->s_desc_size < E4_DESC_SIZE_64 || sb->s_desc_size > E4_MAX_DESC_SIZE)) ||
+        e4_sb_blocks(sb) > dev_size >> (10 + sb->s_log_block_size))
+        goto out;
+    geometry(fs);
+    len = fs->block_size;
+    if (len < sector_size)
+        goto out;
+    buf = e4_os_alloc(len);
+    if (!buf) {
+        err = E4_ERR_NOMEM;
+        goto out;
+    }
+    if (fs->groups == 1) {
+        const struct e4_group_desc *gd = (const struct e4_group_desc *)buf;
+        if (!e4_os_read(dev, desc_loc(fs, 0) << fs->block_bits, buf, len) && gd->bg_inode_table_lo &&
+            gd->bg_checksum == e4_csum_gd(fs, 0, gd))
+            err = 0;
+        goto out;
+    }
+    bool two = sb->s_feature_compat & E4_COMPAT_SPARSE_SUPER2;
+    const uint32_t at[3] = {two ? sb->s_backup_bgs[0] : 1, two ? sb->s_backup_bgs[1] : 3, two ? 0 : 5};
+    for (int i = 0; i < 3 && err; i++) {
+        const struct e4_super *b = (const struct e4_super *)buf;
+        if (at[i] == 0 || at[i] >= fs->groups)
+            continue;
+        if (!e4_os_read(dev, e4_group_first_block(fs, at[i]) << fs->block_bits, buf, len) && b->s_magic == E4_SUPER_MAGIC &&
+            b->s_checksum_type == E4_CRC32C_CHKSUM && b->s_checksum == e4_csum_super(b) && same_volume(sb, b))
+            err = 0;
+    }
+out:
+    if (!err)
+        sb->s_checksum = e4_csum_super(sb);
+    e4_os_free(buf);
+    e4_os_free(fs);
+    return err;
+}
+
+static const char damaged[] = "the superblock is damaged, and nothing vouches for the rest of it (e2fsck may repair it)";
+
+/* the superblock (bytes 1024-2047, read in device sectors), mended if it can be */
+static int load_super(void *dev, uint32_t sector_size, uint64_t dev_size, struct e4_super *out, struct e4_probe *p, bool *mended) {
+    uint32_t len = e4_max(sector_size, 4096u);
+    uint8_t *buf = e4_os_alloc(len);
+    int err;
+
+    *mended = false;
+    if (!buf)
+        return E4_ERR_NOMEM;
+    err = e4_os_read(dev, 0, buf, len);
+    if (!err)
+        e4_memcpy(out, buf + E4_SUPER_OFFSET, sizeof(*out));
+    e4_os_free(buf);
+    if (err)
+        return err;
+    e4_probe_super(out, dev_size, p);
+    if (!p->bad_csum)
+        return 0;
+    err = mend_super(dev, sector_size, dev_size, out);
+    if (err == E4_ERR_NOMEM)
+        return err;
+    if (!err) {
+        *mended = true;
+        e4_probe_super(out, dev_size, p);
+        return 0;
+    }
+    p->verdict = E4_REFUSE;
+    e4_strlcpy(p->why, damaged, sizeof(p->why));
+    return 0;
+}
+
+int e4_probe_dev(void *dev, uint64_t dev_size, uint32_t sector_size, struct e4_probe *out) {
+    struct e4_super *sb = e4_os_alloc(sizeof(*sb));
+    bool mended;
+    int err;
+
+    e4_memset(out, 0, sizeof(*out));
+    if (!sb)
+        return E4_ERR_NOMEM;
+    err = load_super(dev, sector_size, dev_size, sb, out, &mended);
+    e4_os_free(sb);
+    return err;
+}
+
+static int read_super(struct e4_fs *fs, struct e4_probe *p) {
+    bool mended;
+    int err = load_super(fs->dev, fs->sector_size, fs->dev_size, &fs->sb, p, &mended);
+
+    if (!err && mended)
+        E4_WARN("the superblock was only half written when the power went: put right");
+    return err;
 }
 
 static void fs_free(struct e4_fs *fs) {
@@ -467,10 +583,9 @@ static int mount_mmp(struct e4_fs *fs) {
     if (err || !fs->mmp_block)
         return err;
     /* another system may have been finishing with it when the superblock was read */
-    err = read_super(fs, &fs->sb);
+    err = read_super(fs, &p);
     if (err)
         return err;
-    e4_probe_super(&fs->sb, fs->dev_size, &p);
     if (p.verdict != E4_MOUNT_RW || fs->sb.s_log_block_size != (uint32_t)(fs->block_bits - 10))
         return E4_ERR_BUSY;
     geometry(fs);
@@ -577,12 +692,11 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
         goto fail;
     }
 
-    err = read_super(fs, &fs->sb);
+    err = read_super(fs, &p);
     if (err) {
         e4_snprintf(why, why_len, "can't read the superblock");
         goto fail;
     }
-    e4_probe_super(&fs->sb, dev_size, &p);
     if (p.verdict == E4_NOT_EXT4 || p.verdict == E4_REFUSE) {
         e4_strlcpy(why, p.verdict == E4_NOT_EXT4 ? "no ext4 superblock" : p.why, why_len);
         err = p.verdict == E4_NOT_EXT4 ? E4_ERR_INVAL : E4_ERR_UNSUPP;
@@ -629,7 +743,7 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
             e4_memcpy(&fs->sb, sbb->data + sboff, sizeof(fs->sb));
             e4_brelse(sbb);
         } else if (!fs->overlay_count) {
-            err = read_super(fs, &fs->sb);
+            err = read_super(fs, &p);
             if (err)
                 goto fail;
         }

@@ -196,11 +196,9 @@ static NTSTATUS mount_volume(PIRP Irp) {
     probe_dev.target = target;
     probe_dev.sector = sector;
     probe_dev.override_verify = TRUE;
-    Status = read_super(&probe_dev, sector, &sb, &sblen);
-    if (!NT_SUCCESS(Status))
-        return Status == STATUS_INSUFFICIENT_RESOURCES ? Status : STATUS_UNRECOGNIZED_VOLUME;
-    e4_probe_super(sb + 1024, length, &probe);
-    e4_free(sb);
+    err = e4_probe_dev(&probe_dev, length, sector, &probe);
+    if (err)
+        return err == E4_ERR_NOMEM ? STATUS_INSUFFICIENT_RESOURCES : STATUS_UNRECOGNIZED_VOLUME;
     if (probe.verdict == E4_NOT_EXT4)
         return STATUS_UNRECOGNIZED_VOLUME;
     if (probe.verdict == E4_REFUSE) {
@@ -372,7 +370,7 @@ static NTSTATUS verify_volume(PIRP Irp) {
     if (NT_SUCCESS(Status)) {
         e4_probe_super(sb + 1024, ~0ULL, &probe);
         e4_free(sb);
-        if (probe.verdict == E4_NOT_EXT4 || RtlCompareMemory(probe.uuid, vcb->uuid, 16) != 16)
+        if ((probe.verdict == E4_NOT_EXT4 && !probe.bad_csum) || RtlCompareMemory(probe.uuid, vcb->uuid, 16) != 16)
             Status = STATUS_WRONG_VOLUME;
     } else
         Status = STATUS_WRONG_VOLUME;
