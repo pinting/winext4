@@ -183,6 +183,29 @@ static void detach(struct open_req* r, e4_fcb* fcb) {
     InterlockedDecrement(&r->vcb->open_handles);
 }
 
+/* Whether this user may lock and dismount the volume: who may manage volumes, or may read or write this one by its device's
+ * permissions, also if the handle asks for less. (fsutil volume dismount asks for FILE_TRAVERSE alone, and an administrator's
+ * privileges are off until a program turns them on.) */
+static bool may_manage(struct open_req* r) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(r->Irp);
+    PACCESS_STATE state = sl->Parameters.Create.SecurityContext->AccessState;
+    KPROCESSOR_MODE mode = (sl->Flags & SL_FORCE_ACCESS_CHECK) ? UserMode : r->Irp->RequestorMode;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    BOOLEAN allocated = FALSE;
+    ACCESS_MASK granted = 0;
+    NTSTATUS Status;
+    bool may;
+
+    if (SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), mode))
+        return true;
+    if (!NT_SUCCESS(ObGetObjectSecurity(r->fo->DeviceObject, &sd, &allocated)))
+        return false;
+    may = sd && SeAccessCheck(sd, &state->SubjectSecurityContext, FALSE, MAXIMUM_ALLOWED, 0, NULL, IoGetFileObjectGenericMapping(),
+                              mode, &granted, &Status);
+    ObReleaseObjectSecurity(sd, allocated);
+    return may && (granted & (FILE_READ_DATA | FILE_WRITE_DATA));
+}
+
 static NTSTATUS open_volume(struct open_req* r) {
     e4_vcb* vcb = r->vcb;
     e4_ccb* ccb;
@@ -203,8 +226,7 @@ static NTSTATUS open_volume(struct open_req* r) {
     if (!ccb)
         return STATUS_INSUFFICIENT_RESOURCES;
     ccb->dasd = true;
-    ccb->manages = (granted & (FILE_READ_DATA | FILE_WRITE_DATA)) ||
-                   SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), r->Irp->RequestorMode);
+    ccb->manages = (granted & (FILE_READ_DATA | FILE_WRITE_DATA)) || may_manage(r);
     e4_fcb_ref(vcb->volume_fcb);
     Status = attach(r, vcb->volume_fcb, ccb, granted, false);
     if (!NT_SUCCESS(Status)) {
