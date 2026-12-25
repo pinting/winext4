@@ -516,7 +516,7 @@ done:
         uint64_t p;
         err = jmap(&j, 0, &p);
         if (!err)
-            err = e4_dev_write(fs, p, 1, j.buf, E4_IO_FUA);
+            err = e4_dev_write(fs, p, 1, j.buf, E4_IO_DURABLE);
     }
 out:
     e4_os_free(j.rv.blk);

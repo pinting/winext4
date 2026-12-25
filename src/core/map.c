@@ -201,17 +201,16 @@ int e4_free_range(struct e4_inode *in, uint32_t from, uint32_t to) {
 }
 
 /* writes whole blocks from a possibly unaligned buffer */
-static int write_blocks_flags(struct e4_fs *fs, uint64_t pblk, uint32_t n, const uint8_t *src, uint8_t **bounce,
-                              unsigned flags) {
+static int write_blocks(struct e4_fs *fs, uint64_t pblk, uint32_t n, const uint8_t *src, uint8_t **bounce) {
     if (!((uintptr_t)src & 7))
-        return e4_dev_write(fs, pblk, n, src, flags);
+        return e4_dev_write(fs, pblk, n, src, 0);
     uint32_t per = e4_max(1u, (64u << 10) >> fs->block_bits);
     if (!*bounce && !(*bounce = e4_os_alloc((size_t)per << fs->block_bits)))
         return E4_ERR_NOMEM;
     while (n) {
         uint32_t k = e4_min(n, per);
         e4_memcpy(*bounce, src, (size_t)k << fs->block_bits);
-        int err = e4_dev_write(fs, pblk, k, *bounce, flags);
+        int err = e4_dev_write(fs, pblk, k, *bounce, 0);
         if (err)
             return err;
         pblk += k;
@@ -219,10 +218,6 @@ static int write_blocks_flags(struct e4_fs *fs, uint64_t pblk, uint32_t n, const
         n -= k;
     }
     return 0;
-}
-
-static int write_blocks(struct e4_fs *fs, uint64_t pblk, uint32_t n, const uint8_t *src, uint8_t **bounce) {
-    return write_blocks_flags(fs, pblk, n, src, bounce, 0);
 }
 
 /* one block partly replaced: the rest is the old contents (keep_old) or zeros; in scratch,
@@ -340,62 +335,6 @@ int e4_inline_convert(struct e4_tx *h, struct e4_inode *in) {
 out:
     e4_xattr_change_free(xc);
     e4_os_free(data);
-    return err;
-}
-
-int e4_write_inplace(struct e4_inode *in, uint64_t off, const void *buf, size_t len, unsigned io_flags,
-                     size_t *done) {
-    struct e4_fs *fs = in->fs;
-    const uint8_t *src = buf;
-    uint8_t *bounce = NULL;
-    uint32_t bs = fs->block_size, mask = bs - 1;
-    int err;
-
-    *done = 0;
-    err = check_data_write(in);
-    if (err || !len)
-        return err;
-    if ((in->flags & (E4_INLINE_DATA_FL | E4_APPEND_FL)) || (off & mask) || (len & mask) || off > in->size ||
-        len > in->size - off)
-        return E4_ERR_UNSUPP;
-    if (((off + len - 1) >> fs->block_bits) >= max_blocks(in))
-        return E4_ERR_FBIG;
-
-    /* Pre-check that every block in [off, off+len) is already mapped data so a partial
-     * fallback never occurs. */
-    uint32_t total_blocks = (uint32_t)(len >> fs->block_bits);
-    uint32_t lblk = (uint32_t)(off >> fs->block_bits);
-    uint32_t rem = total_blocks;
-    while (rem) {
-        struct e4_map m;
-        err = e4_bmap(in, lblk, rem, &m);
-        if (err)
-            return err;
-        if (m.kind != E4_MAP_DATA || m.len == 0)
-            return E4_ERR_UNSUPP;
-        uint32_t step = e4_min(m.len, rem);
-        lblk += step;
-        rem -= step;
-    }
-
-    lblk = (uint32_t)(off >> fs->block_bits);
-    rem = total_blocks;
-    while (rem) {
-        struct e4_map m;
-        err = e4_bmap(in, lblk, rem, &m);
-        if (err)
-            break;
-        uint32_t nb = e4_min(m.len, rem);
-        err = write_blocks_flags(fs, m.pblk, nb, src, &bounce, io_flags);
-        if (err)
-            break;
-        size_t bytes = (size_t)nb << fs->block_bits;
-        src += bytes;
-        lblk += nb;
-        rem -= nb;
-        *done += bytes;
-    }
-    e4_os_free(bounce);
     return err;
 }
 

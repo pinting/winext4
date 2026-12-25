@@ -246,7 +246,7 @@ static NTSTATUS collect_write_runs(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, ULONG
 /* Zero-relock MDL in-place overwrite of already-allocated E4_MAP_DATA blocks within the
  * inode's on-disk size. Caller holds e4_ilock_shared(fcb->inode). Returns STATUS_NOT_SUPPORTED
  * if any block is not E4_MAP_DATA or extends past on-disk size (caller falls back to e4_write). */
-static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL mdl, ULONG len, unsigned io_flags) {
+static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL mdl, ULONG len) {
     uint32_t bs = vcb->block_size;
     uint32_t bbits = e4_block_bits(vcb);
     struct e4_attr attr;
@@ -272,7 +272,7 @@ static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL m
 
     /* Common case: single contiguous extent covers the whole write. */
     if (first.len >= total_blocks)
-        return e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, first.pblk << bbits, mdl, 0, len, io_flags);
+        return e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, first.pblk << bbits, mdl, 0, len);
 
     /* Multi-extent: verify remaining extents are all E4_MAP_DATA before writing. */
     uint32_t cur = lblk + first.len;
@@ -289,7 +289,7 @@ static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL m
         rem -= step;
     }
 
-    NTSTATUS st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, first.pblk << bbits, mdl, 0, first.len << bbits, io_flags);
+    NTSTATUS st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, first.pblk << bbits, mdl, 0, first.len << bbits);
     if (!NT_SUCCESS(st))
         return st;
     ULONG pos = first.len << bbits;
@@ -302,7 +302,7 @@ static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL m
             return core_status(err);
         uint32_t step = min(m.len, rem);
         ULONG bytes = step << bbits;
-        st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, m.pblk << bbits, mdl, pos, bytes, io_flags);
+        st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, m.pblk << bbits, mdl, pos, bytes);
         if (!NT_SUCCESS(st))
             return st;
         pos += bytes;
@@ -337,7 +337,7 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
             e4_fcb_async_begin(fcb);
             e4_iunlock(fcb->inode);
             NTSTATUS ast = e4_kdev_mdl_io_async(&fcb->vcb->kdev, fcb, Irp, NULL, IRP_MJ_WRITE, runs, nruns, off, wlen,
-                                                len, 0, false, false);
+                                                len, false, false);
             if (ast == STATUS_PENDING)
                 return STATUS_PENDING;
             e4_fcb_async_end(fcb);
@@ -345,7 +345,7 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
             return ast;
         }
         NTSTATUS fst = rst == STATUS_BUFFER_OVERFLOW
-                           ? write_inplace_mdl(fcb->vcb, fcb, off, Irp->MdlAddress, wlen, 0)
+                           ? write_inplace_mdl(fcb->vcb, fcb, off, Irp->MdlAddress, wlen)
                            : rst;
         e4_iunlock(fcb->inode);
         if (fst != STATUS_NOT_SUPPORTED) {
@@ -378,7 +378,6 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
  * also reports errors such as a full disk. */
 static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len) {
     PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
-    unsigned io_flags = (fo->Flags & FO_WRITE_THROUGH) ? E4_IO_FUA : 0;
     e4_io_run runs[E4_MAX_ASYNC_RUNS];
     ULONG nruns = 0, i;
     bool unwritten = false;
@@ -406,8 +405,7 @@ static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         goto out;
     }
     for (i = 0; i < nruns && NT_SUCCESS(st); i++)
-        st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, runs[i].disk_off, Irp->MdlAddress, runs[i].mdl_off, runs[i].len,
-                            io_flags);
+        st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, runs[i].disk_off, Irp->MdlAddress, runs[i].mdl_off, runs[i].len);
     if (NT_SUCCESS(st) && unwritten) {
         e4_ilock_excl(fcb->inode);
         err = e4_mark_written(fcb->inode, off, len);
@@ -573,16 +571,8 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
             if (!fcb->sop.DataSectionObject && !(fcb->attr.flags & E4_INLINE_DATA_FL) &&
                 (uint64_t)foff.QuadPart <= (uint64_t)fcb->header.FileSize.QuadPart &&
                 (uint64_t)len <= (uint64_t)fcb->header.FileSize.QuadPart - (uint64_t)foff.QuadPart) {
-                if ((fo->Flags & FO_WRITE_THROUGH) && e4_commit_pending(vcb->fs)) {
-                    int cerr = e4_commit(vcb->fs);
-                    if (cerr) {
-                        ExReleaseResourceLite(&fcb->main);
-                        return e4_complete(Irp, core_status(cerr), 0);
-                    }
-                }
-                unsigned io_flags = (fo->Flags & FO_WRITE_THROUGH) ? E4_IO_FUA : 0;
                 NTSTATUS fst;
-                if (!(fo->Flags & FO_SYNCHRONOUS_IO)) {
+                if (!(fo->Flags & (FO_SYNCHRONOUS_IO | FO_WRITE_THROUGH))) {
                     e4_io_run runs[E4_MAX_ASYNC_RUNS];
                     ULONG nruns = 0;
                     e4_ilock_shared(fcb->inode);
@@ -600,20 +590,25 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
                         e4_iunlock(fcb->inode);
                         ExReleaseResourceLite(&fcb->main);
                         NTSTATUS ast = e4_kdev_mdl_io_async(&vcb->kdev, fcb, Irp, fo, IRP_MJ_WRITE, runs, nruns,
-                                                            (uint64_t)foff.QuadPart, len, len, io_flags, true, false);
+                                                            (uint64_t)foff.QuadPart, len, len, true, false);
                         if (ast == STATUS_PENDING)
                             return STATUS_PENDING;
                         e4_fcb_async_end(fcb);
                         return e4_complete(Irp, ast, 0);
                     }
                     fst = rst == STATUS_BUFFER_OVERFLOW
-                              ? write_inplace_mdl(vcb, fcb, (uint64_t)foff.QuadPart, Irp->MdlAddress, len, io_flags)
+                              ? write_inplace_mdl(vcb, fcb, (uint64_t)foff.QuadPart, Irp->MdlAddress, len)
                               : rst;
                     e4_iunlock(fcb->inode);
                 } else {
                     e4_ilock_shared(fcb->inode);
-                    fst = write_inplace_mdl(vcb, fcb, (uint64_t)foff.QuadPart, Irp->MdlAddress, len, io_flags);
+                    fst = write_inplace_mdl(vcb, fcb, (uint64_t)foff.QuadPart, Irp->MdlAddress, len);
                     e4_iunlock(fcb->inode);
+                    if (NT_SUCCESS(fst) && (fo->Flags & FO_WRITE_THROUGH)) {
+                        int serr = e4_sync(vcb->fs);
+                        if (serr)
+                            fst = core_status(serr);
+                    }
                 }
                 if (fst != STATUS_NOT_SUPPORTED) {
                     Status = fst;
@@ -1042,9 +1037,7 @@ NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit) {
 
     e4_fcb_each(vcb, want_flush, flush_one, &Status);
     if (commit && !(vcb->flags & VCB_READONLY)) {
-        int err = e4_commit(vcb->fs);
-        if (!err)
-            err = e4_os_flush(&vcb->kdev);
+        int err = e4_sync(vcb->fs);
         if (err && NT_SUCCESS(Status))
             Status = core_status(err);
     }
@@ -1065,11 +1058,8 @@ NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, e4_flush_volume(vcb, true), 0);
     Status = e4_flush_file(fcb);
     if (NT_SUCCESS(Status)) {
-        /* the metadata, and the device's cache (overwrites in place need no transaction, and
-         * a USB bridge may ignore the commit block's FUA) */
-        err = e4_commit(vcb->fs);
-        if (!err)
-            err = e4_os_flush(&vcb->kdev);
+        /* the metadata, and the device's cache (overwrites in place need no transaction) */
+        err = e4_sync(vcb->fs);
         if (err)
             Status = core_status(err);
     }
@@ -1132,12 +1122,8 @@ static void tick_all(void) {
             written = InterlockedExchange(&vcb->unwritten, 0);
             if (written)
                 e4_fcb_each(vcb, is_behind, write_rest, NULL);
-            if (e4_commit_pending(vcb->fs)) {
-                err = e4_commit(vcb->fs);
-                written = true;
-            }
-            if (!err && written)
-                err = e4_os_flush(&vcb->kdev);
+            if (written || e4_commit_pending(vcb->fs))
+                err = e4_sync(vcb->fs);
         }
         if (!err) /* always: while files are being copied, every tick finds a commit to make */
             err = e4_tick(vcb->fs);

@@ -35,7 +35,7 @@ static int mmp_write(struct e4_fs *fs, struct e4_mmp *m) {
     if (!b)
         return E4_ERR_NOMEM;
     e4_memcpy(b, m, sizeof(*m));
-    int err = e4_dev_write(fs, fs->mmp_block, 1, b, E4_IO_FUA);
+    int err = e4_dev_write(fs, fs->mmp_block, 1, b, 0);
     e4_os_free(b);
     return err;
 }

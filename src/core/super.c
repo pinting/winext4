@@ -356,7 +356,7 @@ int e4_super_write(struct e4_fs *fs) {
     err = e4_os_read(fs->dev, start, buf, len);
     if (!err) {
         e4_memcpy(buf + (E4_SUPER_OFFSET - start), &fs->sb, sizeof(fs->sb));
-        err = e4_os_write(fs->dev, start, buf, len, E4_IO_FUA);
+        err = e4_os_write(fs->dev, start, buf, len, E4_IO_DURABLE);
     }
     e4_os_free(buf);
     return err;
@@ -642,8 +642,6 @@ static int mount_rw(struct e4_fs *fs, const struct e4_mount_opts *opts) {
     e4_super_update(fs);
     err = e4_super_write(fs);
     e4_os_unlock(fs->sb_lock);
-    if (!err)
-        err = e4_os_flush(fs->dev);
     if (err == E4_ERR_NOMEM)
         return err;
     if (err) {
@@ -860,8 +858,6 @@ static int write_clean(struct e4_fs *fs) {
         }
         err = e4_super_write(fs);
         e4_os_unlock(fs->sb_lock);
-        if (!err)
-            err = e4_os_flush(fs->dev);
     }
     e4_mmp_stop(fs);
     /* nothing is written after this: every later change fails as on a read-only volume */

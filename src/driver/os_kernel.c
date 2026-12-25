@@ -125,7 +125,7 @@ static NTSTATUS __stdcall io_done(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
 #define IO_CHUNK E4_IO_CHUNK
 
 /* one synchronous transfer of up to IO_CHUNK bytes */
-static NTSTATUS io_chunk(e4_kdev* d, UCHAR major, uint64_t off, void* buf, ULONG len, unsigned flags) {
+static NTSTATUS io_chunk(e4_kdev* d, UCHAR major, uint64_t off, void* buf, ULONG len) {
     PIRP irp;
     PMDL mdl;
     KEVENT ev;
@@ -167,8 +167,6 @@ static NTSTATUS io_chunk(e4_kdev* d, UCHAR major, uint64_t off, void* buf, ULONG
     } else {
         sp->Parameters.Write.Length = len;
         sp->Parameters.Write.ByteOffset.QuadPart = (LONGLONG)off;
-        if (flags & E4_IO_FUA)
-            sp->Flags |= SL_WRITE_THROUGH;
     }
     if (d->override_verify)
         sp->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
@@ -212,7 +210,7 @@ bool e4_kdev_same_medium(e4_kdev* d) {
     buf = e4_alloc(NonPagedPoolNx, len);
     /* after a reset the device may need a moment; one without a medium says so */
     for (ULONG tries = 0; buf && tries < VERIFY_TRIES; tries++) {
-        st = io_chunk(&probe, IRP_MJ_READ, 0, buf, len, 0);
+        st = io_chunk(&probe, IRP_MJ_READ, 0, buf, len);
         if (NT_SUCCESS(st) || device_gone(st))
             break;
         e4_os_sleep_ms(VERIFY_WAIT_MS);
@@ -249,7 +247,7 @@ static bool verify_retry(e4_kdev* d, NTSTATUS st, ULONG* tries) {
 
 /* Zero-relock MDL transfer using a caller-owned locked MDL (IoBuildPartialMdl, no
  * MmProbeAndLockPages / MmUnlockPages / MmGetSystemAddressForMdlSafe). */
-NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, ULONG mdl_off, ULONG len, unsigned flags) {
+NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, ULONG mdl_off, ULONG len) {
     PUCHAR base = (PUCHAR)MmGetMdlVirtualAddress(orig_mdl);
     bool write = major != IRP_MJ_READ;
     ULONG tries = 0, verify_tries = 0;
@@ -293,8 +291,6 @@ NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, UL
         } else {
             sp->Parameters.Write.Length = n;
             sp->Parameters.Write.ByteOffset.QuadPart = (LONGLONG)off;
-            if (flags & E4_IO_FUA)
-                sp->Flags |= SL_WRITE_THROUGH;
         }
         if (d->override_verify)
             sp->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
@@ -391,7 +387,7 @@ static NTSTATUS __stdcall async_io_done(PDEVICE_OBJECT dev, PIRP sub_irp, PVOID 
  * (caller must call e4_fcb_async_end(fcb)). */
 static NTSTATUS mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJECT fo, UCHAR major,
                              const e4_io_run* runs, ULONG nruns, uint64_t file_off, ULONG total_len,
-                             ULONG_PTR success_info, unsigned flags, bool mark_modified, bool update_pos) {
+                             ULONG_PTR success_info, bool mark_modified, bool update_pos) {
     PMDL orig_mdl = orig_irp->MdlAddress;
     PUCHAR base = (PUCHAR)MmGetMdlVirtualAddress(orig_mdl);
     PDEVICE_OBJECT target = d->target;
@@ -450,8 +446,6 @@ static NTSTATUS mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJEC
         } else {
             sp->Parameters.Write.Length = runs[i].len;
             sp->Parameters.Write.ByteOffset.QuadPart = (LONGLONG)runs[i].disk_off;
-            if (flags & E4_IO_FUA)
-                sp->Flags |= SL_WRITE_THROUGH;
         }
         if (d->override_verify)
             sp->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
@@ -474,7 +468,7 @@ fail:
 
 NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJECT fo, UCHAR major,
                               const e4_io_run* runs, ULONG nruns, uint64_t file_off, ULONG total_len,
-                              ULONG_PTR success_info, unsigned flags, bool mark_modified, bool update_pos) {
+                              ULONG_PTR success_info, bool mark_modified, bool update_pos) {
     ULONG tries = 0;
     NTSTATUS st;
 
@@ -488,19 +482,19 @@ NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJE
         IoMarkIrpPending(orig_irp);
         st = STATUS_SUCCESS;
         for (ULONG i = 0; i < nruns && NT_SUCCESS(st); i++)
-            st = e4_kdev_mdl_io(d, major, runs[i].disk_off, orig_irp->MdlAddress, runs[i].mdl_off, runs[i].len, flags);
+            st = e4_kdev_mdl_io(d, major, runs[i].disk_off, orig_irp->MdlAddress, runs[i].mdl_off, runs[i].len);
         async_finish(&c, st);
         return STATUS_PENDING;
     }
 
     do
-        st = mdl_io_async(d, fcb, orig_irp, fo, major, runs, nruns, file_off, total_len, success_info, flags,
+        st = mdl_io_async(d, fcb, orig_irp, fo, major, runs, nruns, file_off, total_len, success_info,
                           mark_modified, update_pos);
     while (nomem_retry(st, major != IRP_MJ_READ, &tries));
     return st;
 }
 
-static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsigned flags) {
+static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len) {
     uint8_t* p = buf;
     ULONG tries = 0, verify_tries = 0;
     LONG64 t0 = e4_perf_now();
@@ -512,7 +506,7 @@ static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsi
         NTSTATUS st;
         if (d->gone)
             return E4_ERR_IO;
-        st = io_chunk(d, major, off, p, n, flags);
+        st = io_chunk(d, major, off, p, n);
         if (nomem_retry(st, major != IRP_MJ_READ, &tries) || verify_retry(d, st, &verify_tries))
             continue;
         if (!NT_SUCCESS(st)) {
@@ -531,11 +525,13 @@ static int io(e4_kdev* d, UCHAR major, uint64_t off, void* buf, size_t len, unsi
 }
 
 int e4_os_read(void* dev, uint64_t off, void* buf, size_t len) {
-    return io(dev, IRP_MJ_READ, off, buf, len, 0);
+    return io(dev, IRP_MJ_READ, off, buf, len);
 }
 
 int e4_os_write(void* dev, uint64_t off, const void* buf, size_t len, unsigned flags) {
-    return io(dev, IRP_MJ_WRITE, off, (void*)buf, len, flags);
+    int err = io(dev, IRP_MJ_WRITE, off, (void*)buf, len);
+
+    return err || !(flags & E4_IO_DURABLE) ? err : e4_os_flush(dev);
 }
 
 int e4_os_flush(void* dev) {
@@ -580,7 +576,7 @@ again:
         /* a read, which can override it, tells whether the disk was pulled out: WinLUKS answers
          * flushes like this then, and its container stays open for as long as we try */
         uint8_t* buf = e4_alloc(NonPagedPoolNx, d->sector);
-        bool gone = buf && device_gone(io_chunk(d, IRP_MJ_READ, 0, buf, d->sector, 0));
+        bool gone = buf && device_gone(io_chunk(d, IRP_MJ_READ, 0, buf, d->sector));
 
         e4_free(buf);
         if (!gone) {

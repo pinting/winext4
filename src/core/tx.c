@@ -11,7 +11,8 @@
  * next transaction can change them at once. The commit flushes (the previous
  * transaction's home writes are durable: its log may be overwritten), writes the journal
  * superblock (pointing at the log's start) and the copies to the log, flushes, writes the
- * commit block through the device cache and writes the copies home without waiting. The
+ * commit block, flushes again (a home write that a power cut left on the disk without the commit
+ * block couldn't be undone) and writes the copies home without waiting. The
  * log holds at most the last committed transaction, which is replayed after a crash
  * (harmless: it's the newest state of those blocks). So that no revoke records are
  * needed, a freed cluster isn't reused while the transaction that freed it may still be
@@ -488,7 +489,7 @@ int e4_jw_init(struct e4_fs *fs, char *why, size_t why_len) {
     jw->seq = be32(s->s_sequence);
     if (want != incompat) {
         s->s_feature_incompat = be32(want);
-        err = jsb_write(fs, 0, jw->seq, E4_IO_FUA);
+        err = jsb_write(fs, 0, jw->seq, E4_IO_DURABLE);
         if (err)
             goto fail;
     }
@@ -533,7 +534,7 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
     if (jw->live && pos < jw->tend && pos + need > jw->tstart) {
         /* it would overwrite the last transaction (whose home writes are durable): the
          * journal is marked empty first */
-        err = jsb_write(fs, 0, tid, E4_IO_FUA);
+        err = jsb_write(fs, 0, tid, E4_IO_DURABLE);
         if (err)
             goto out;
     }
@@ -647,7 +648,7 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
         c->h_chksum_size = 4;
         c->h_chksum[0] = be32(e4_crc32c(jw->csum_seed, desc, bs));
     }
-    err = e4_dev_write(fs, jw->map[pos], 1, desc, E4_IO_FUA);
+    err = e4_dev_write(fs, jw->map[pos], 1, desc, E4_IO_DURABLE);
     if (!err) {
         jw->tstart = tstart;
         jw->tend = pos + 1;
@@ -931,7 +932,7 @@ int e4_checkpoint(struct e4_fs *fs) {
     }
     err = e4_os_flush(fs->dev);
     if (!err)
-        err = jsb_write(fs, 0, jw->seq, E4_IO_FUA);
+        err = jsb_write(fs, 0, jw->seq, E4_IO_DURABLE);
     if (err) {
         e4_write_failed(fs, err, "emptying the journal");
         e4_os_unlock(fs->commit_lock);

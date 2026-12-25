@@ -34,7 +34,9 @@ void e4_os_mutex_unlock(e4_mutex *m);
 
 /* Block I/O on the volume: byte offsets and lengths are multiples of the device's sector
  * size and buffers are 8-byte aligned. Returns 0 or a negative E4_ERR_*. */
-#define E4_IO_FUA   0x1     /* write through the device cache */
+/* on the medium when e4_os_write returns, and so before anything written later. (Not merely a write with FUA: many
+ * disks ignore that, and Windows then doesn't even pass it on.) */
+#define E4_IO_DURABLE   0x1
 int e4_os_read(void *dev, uint64_t off, void *buf, size_t len);
 int e4_os_write(void *dev, uint64_t off, const void *buf, size_t len, unsigned flags);
 int e4_os_flush(void *dev);

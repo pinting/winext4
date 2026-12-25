@@ -152,10 +152,10 @@ typedef struct e4_io_run {
 
 struct e4_fcb;
 
-NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, ULONG mdl_off, ULONG len, unsigned flags);
+NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, ULONG mdl_off, ULONG len);
 NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, struct e4_fcb* fcb, PIRP orig_irp, PFILE_OBJECT fo, UCHAR major,
                               const e4_io_run* runs, ULONG nruns, uint64_t file_off, ULONG total_len,
-                              ULONG_PTR success_info, unsigned flags, bool mark_modified, bool update_pos);
+                              ULONG_PTR success_info, bool mark_modified, bool update_pos);
 
 /* every device extension starts with its type */
 #define E4_NODE_VCB     0x34564358  /* file system volume device (the mounted ext4) */

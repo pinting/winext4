@@ -159,7 +159,7 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
                         *main_locked = false;
                     }
                     NTSTATUS ast = e4_kdev_mdl_io_async(&vcb->kdev, fcb, Irp, fo, IRP_MJ_READ, runs, nruns, off, len,
-                                                        paging ? len : n, 0, false, false);
+                                                        paging ? len : n, false, false);
                     if (ast == STATUS_PENDING)
                         return STATUS_PENDING;
                     e4_fcb_async_end(fcb);
@@ -179,7 +179,7 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
                 }
                 ULONG step = min(m.len, want) << bbits;
                 if (m.kind == E4_MAP_DATA) {
-                    st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_READ, m.pblk << bbits, Irp->MdlAddress, pos, step, 0);
+                    st = e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_READ, m.pblk << bbits, Irp->MdlAddress, pos, step);
                     if (!NT_SUCCESS(st))
                         break;
                 } else {
