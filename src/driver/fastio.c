@@ -118,7 +118,8 @@ static BOOLEAN __stdcall fast_read(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG le
 static bool plain_write(e4_fcb* fcb, PFILE_OBJECT fo, const LARGE_INTEGER* off, ULONG len) {
     uint64_t end = (uint64_t)off->QuadPart + len;
 
-    return !fcb->sparse && !fcb->deleted && !(fcb->vcb->flags & VCB_READONLY) && !(fo->Flags & FO_WRITE_THROUGH) &&
+    return !fcb->sparse && !fcb->deleted && !(fcb->vcb->flags & VCB_READONLY) &&
+           !(fo->Flags & (FO_WRITE_THROUGH | FO_NO_INTERMEDIATE_BUFFERING)) &&
            !fcb->attr.encrypted &&
            !(fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL | E4_APPEND_FL | E4_INLINE_DATA_FL)) &&
            off->QuadPart >= 0 && end <= (uint64_t)fcb->header.FileSize.QuadPart && end <= fcb->alloc_valid_end;
