@@ -1062,6 +1062,7 @@ static uint32_t parse_dos(const uint8_t *text, uint32_t len) {
 struct windows_values {
     uint32_t dos, reparse;
     bool elsewhere;             /* the reparse point is in an inode of its own */
+    bool acl;
 };
 
 static int dos_index(const struct e4_inode *in) {
@@ -1084,6 +1085,10 @@ static int find_windows(void *ctx, struct e4_inode *in, const struct xregion *r,
             v->elsewhere = true;
         else
             v->reparse = e4_le32(value);
+    } else if (is_called(e, E4_XATTR_INDEX_SECURITY, E4_XATTR_ACL, sizeof(E4_XATTR_ACL) - 1)) {
+        static const uint8_t header[] = E4_ACL_HEADER;
+
+        v->acl = e->e_value_inum || (e->e_value_size > sizeof(header) && !e4_memcmp(value, header, sizeof(header)));
     }
     return 0;
 }
@@ -1104,6 +1109,7 @@ void e4_windows_load(struct e4_inode *in) {
         e4_os_free(value);
     }
     in->dos = v.dos;
+    in->acl = v.acl;
     in->reparse = e4_is_reg(in) || e4_is_dir(in) ? v.reparse : 0;
 }
 

@@ -290,6 +290,7 @@ struct e4_inode {
     uint32_t names_added;       /* to a directory, since it's in memory */
     volatile uint32_t dos;      /* user.DOSATTRIB, as e4_attr.dos */
     volatile uint32_t reparse;  /* user.SmbReparse's tag, as e4_attr.reparse */
+    volatile bool acl;          /* as e4_attr.acl */
 
     /* writing */
     bool dying;                 /* being deleted at its last reference: iget refuses it */
@@ -557,7 +558,7 @@ bool e4_quota_has_pending(struct e4_fs *fs);
 int e4_quota_transfer(struct e4_inode *in, uint32_t uid, uint32_t gid, uint32_t projid);
 int e4_quota_sync(struct e4_tx *h);
 
-/* reads what Windows keeps in xattrs into in->dos and in->reparse: when the inode is loaded, and after its xattrs have changed */
+/* reads what Windows keeps in xattrs into in->dos, in->reparse and in->acl: when the inode is loaded, and after its xattrs have changed */
 void e4_windows_load(struct e4_inode *in);
 
 /* xattr writing (xattr.c) */

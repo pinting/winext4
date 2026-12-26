@@ -537,8 +537,26 @@ NTSTATUS e4_set_volume(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_dir_control(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_set_ea(e4_vcb* vcb, PIRP Irp);
+/* security.c */
+typedef struct {
+    PACCESS_STATE access;               /* of the create, or NULL */
+    PSECURITY_SUBJECT_CONTEXT subject;
+    KPROCESSOR_MODE mode;
+    bool backup;                        /* the backup and restore privileges count */
+    bool traverses;                     /* folders on the way aren't asked (SeChangeNotifyPrivilege) */
+} e4_caller;
+void e4_caller_of_create(e4_caller* c, PIRP Irp);
+bool e4_allows(const e4_caller* c, struct e4_inode* inode, ACCESS_MASK want);
+bool e4_may_add(const e4_caller* c, struct e4_inode* dir, bool is_dir);
+bool e4_may_replace(PIRP Irp, struct e4_inode* dir, struct e4_inode* victim);
+NTSTATUS e4_rights(const e4_caller* c, e4_vcb* vcb, struct e4_inode* inode, uint32_t folder, ACCESS_MASK want,
+                   ACCESS_MASK also, ACCESS_MASK* granted);
+ACCESS_MASK e4_effective_access(e4_fcb* file, e4_ccb* ccb, PIRP Irp);
+NTSTATUS e4_sd_for_new(const e4_caller* c, struct e4_inode* dir, bool is_dir, PSECURITY_DESCRIPTOR* out);
+int e4_sd_store(struct e4_inode* inode, PSECURITY_DESCRIPTOR sd);
 NTSTATUS e4_query_security(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_set_security(e4_vcb* vcb, PIRP Irp);
+NTSTATUS e4_xattr_status(const e4_fcb* file, int err);
 NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp);
 /* oplock.c */
 #ifndef STATUS_CANNOT_GRANT_REQUESTED_OPLOCK

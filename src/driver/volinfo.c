@@ -101,7 +101,8 @@ NTSTATUS e4_query_volume(e4_vcb* vcb, PIRP Irp) {
         a->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK |
                                   FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_SPARSE_FILES | FILE_SUPPORTS_HARD_LINKS |
                                   FILE_SUPPORTS_EXTENDED_ATTRIBUTES | FILE_SUPPORTS_OPEN_BY_FILE_ID |
-                                  FILE_SUPPORTS_POSIX_UNLINK_RENAME | FILE_NAMED_STREAMS;
+                                  FILE_SUPPORTS_POSIX_UNLINK_RENAME | FILE_NAMED_STREAMS |
+                                  FILE_PERSISTENT_ACLS;
         if (vcb->flags & VCB_READONLY)
             a->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
         a->MaximumComponentNameLength = 255;

@@ -172,6 +172,7 @@ struct e4_attr {
     bool encrypted;         /* no access to contents or names */
     uint32_t dos;           /* E4_DOS_KEPT and Windows' attributes, if the file has some of its own */
     uint32_t reparse;       /* the tag of the reparse point that is kept in E4_XATTR_REPARSE, or 0 */
+    bool acl;               /* it may have a security descriptor in E4_XATTR_ACL */
 };
 
 int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out);
@@ -353,6 +354,12 @@ int e4_dos_set(struct e4_inode *inode, uint32_t dos);
  * one of that type.) */
 #define E4_XATTR_REPARSE "SmbReparse"
 #define E4_REPARSE_MAX 16384
+
+/* Windows' security descriptor, in this attribute of E4_XATTR_INDEX_SECURITY, as Samba keeps it. In front of the
+ * descriptor is what NDR has there for version 1 of Samba's format: the version, the union's tag (the version again)
+ * and a pointer that isn't NULL. */
+#define E4_XATTR_ACL "NTACL"
+#define E4_ACL_HEADER { 1, 0, 1, 0, 0, 0, 2, 0 }
 
 /* ------------------------------------------------------------------------
  * Names (name.c): the name policy shared with the FSD

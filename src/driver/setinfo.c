@@ -634,6 +634,10 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
             Status = STATUS_ACCESS_DENIED;
             goto unlock_ns;
         }
+        if (!e4_may_replace(Irp, ndir, victim)) {
+            Status = STATUS_ACCESS_DENIED;
+            goto unlock_ns;
+        }
         vfcb = e4_fcb_find(vcb, vino);
         if (vfcb && !e4_unused(vfcb)) {
             if (busy && (FsRtlCurrentOplockH(&vfcb->oplock) || FsRtlCurrentBatchOplock(&vfcb->oplock))) {

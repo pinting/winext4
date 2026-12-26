@@ -437,6 +437,7 @@ void e4_getattr(struct e4_inode *in, struct e4_attr *a) {
     a->encrypted = in->flags & E4_ENCRYPT_FL;
     a->dos = in->dos;
     a->reparse = in->reparse;
+    a->acl = in->acl;
 }
 
 void e4_set_open_size(struct e4_inode *in, int64_t size) { *(volatile int64_t *)&in->open_size = size; }

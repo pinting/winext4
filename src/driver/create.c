@@ -31,33 +31,46 @@ struct open_req {
     bool readonly;
     UNICODE_STRING stream;  /* the named stream to open, if there's one in the path */
     bool underway;          /* an oplock's break has begun, and isn't waited for (FILE_COMPLETE_IF_OPLOCKED) */
+    e4_caller caller;
 };
 
-static NTSTATUS grant_access(struct open_req* r, const struct e4_attr* a, bool is_dir, ACCESS_MASK* granted) {
-    ACCESS_MASK want = r->want;
-    bool file_ro = a && !is_dir && e4_is_readonly(a) && !(a->flags & E4_IMMUTABLE_FL);
+/* What r gets of the rights it wants on a file that is in folder (inode NULL: on a new one, all of them). also: what the
+ * opening itself needs, overwriting for example. */
+static NTSTATUS grant_access(struct open_req* r, struct e4_inode* inode, uint32_t folder, ACCESS_MASK also, ACCESS_MASK* granted) {
+    ACCESS_MASK want = r->want & ~MAXIMUM_ALLOWED, got = want | FILE_ALL_ACCESS, never = 0;
+    bool all = (r->want & MAXIMUM_ALLOWED) != 0;
+    struct e4_attr a = { 0 };
+    NTSTATUS Status;
 
-    if (want & MAXIMUM_ALLOWED) {
-        want &= ~MAXIMUM_ALLOWED;
-        if (r->readonly || (a && (a->flags & E4_IMMUTABLE_FL)))
-            want |= READ_ACCESS | SYNCHRONIZE | READ_CONTROL;
-        else if (file_ro)
-            want |= FILE_ALL_ACCESS & ~(FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA);
-        else
-            want |= FILE_ALL_ACCESS;
-    }
-    if (want & WRITE_ACCESS) {
-        if (r->readonly)
-            return STATUS_MEDIA_WRITE_PROTECTED;
-        if (a && (a->flags & E4_IMMUTABLE_FL))
-            return STATUS_ACCESS_DENIED;
-    }
-    if (file_ro && (want & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA)))
+    if (inode)
+        e4_getattr(inode, &a);
+    if (r->readonly && (want & WRITE_ACCESS))
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    if (r->readonly || (a.flags & E4_IMMUTABLE_FL))
+        never = WRITE_ACCESS;
+    else if (inode && (a.mode & E4_S_IFMT) != E4_S_IFDIR && e4_is_readonly(&a))
+        never = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA;
+    if ((want & never) ||
+        (a.encrypted && (want & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE))))
         return STATUS_ACCESS_DENIED;
-    if (a && a->encrypted && (want & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE)))
-        return STATUS_ACCESS_DENIED;
-    *granted = want;
+    if (inode) {
+        Status = e4_rights(&r->caller, r->vcb, inode, folder, r->want, also, &got);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        /* who can't write to a file may not keep others from reading it */
+        if (a.acl && !(r->share & FILE_SHARE_READ) && !e4_allows(&r->caller, inode, FILE_GENERIC_WRITE)) {
+            if (r->options & FILE_DISALLOW_EXCLUSIVE)
+                return STATUS_ACCESS_DENIED;
+            r->share |= FILE_SHARE_READ;
+        }
+    }
+    *granted = all ? got & ~never : want;
     return STATUS_SUCCESS;
+}
+
+/* what emptying a file takes ([MS-FSA] 2.1.5.1.2) */
+static ACCESS_MASK rights_to_empty(ULONG disposition, bool stream) {
+    return (stream ? 0 : FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES) | (disposition == FILE_SUPERSEDE ? DELETE : FILE_WRITE_DATA);
 }
 
 #define DATA_ACCESS (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE | DELETE)
@@ -368,7 +381,8 @@ static bool is_overwrite_disposition(ULONG d) {
 }
 
 /* the stream that r asks for: found or made, by its disposition; the file's main held exclusively */
-static NTSTATUS find_or_make_stream(const struct open_req* r, e4_fcb* file, bool dot, e4_stream_name* stream, ULONG* result) {
+static NTSTATUS find_or_make_stream(const struct open_req* r, e4_fcb* file, bool new_file, bool dot, e4_stream_name* stream,
+                                    ULONG* result) {
     NTSTATUS Status = e4_stream_find(file, &r->stream, stream);
 
     if (NT_SUCCESS(Status)) {
@@ -381,6 +395,8 @@ static NTSTATUS find_or_make_stream(const struct open_req* r, e4_fcb* file, bool
         return Status;
     if (r->readonly)
         return STATUS_MEDIA_WRITE_PROTECTED;
+    if (!new_file && !e4_may_add(&r->caller, file->inode, false))   /* (the same right as FILE_WRITE_DATA) */
+        return STATUS_ACCESS_DENIED;
     *result = FILE_CREATED;
     Status = e4_stream_make(file, &r->stream, stream);
     if (NT_SUCCESS(Status))
@@ -415,7 +431,8 @@ static NTSTATUS open_stream(struct open_req* r, e4_fcb* file, e4_ccb* ccb, bool 
 
     if (r->options & FILE_DIRECTORY_FILE)
         return STATUS_NOT_A_DIRECTORY;
-    Status = grant_access(r, new_file ? NULL : &file->attr, file->is_dir, &granted);
+    Status = grant_access(r, new_file ? NULL : file->inode, ccb->parent,
+                          is_overwrite_disposition(r->disposition) ? rights_to_empty(r->disposition, true) : 0, &granted);
     if (!NT_SUCCESS(Status))
         return Status;
     if (r->options & FILE_DELETE_ON_CLOSE) {
@@ -429,7 +446,7 @@ static NTSTATUS open_stream(struct open_req* r, e4_fcb* file, e4_ccb* ccb, bool 
 
     for (int tries = 0; tries < 100; tries++) {
         ExAcquireResourceExclusiveLite(&file->main, TRUE);
-        Status = is_going(file) ? STATUS_DELETE_PENDING : find_or_make_stream(r, file, ccb->dot_name, &stream, &result);
+        Status = is_going(file) ? STATUS_DELETE_PENDING : find_or_make_stream(r, file, new_file, ccb->dot_name, &stream, &result);
         if (NT_SUCCESS(Status))
             Status = e4_fcb_stream(file, &stream, &fcb);
         ExReleaseResourceLite(&file->main);
@@ -491,6 +508,7 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     char* u8;
     char* name8;
     void* scratch;
+    PSECURITY_DESCRIPTOR sd;    /* a new file's own */
     int name8_len;
     uint32_t parent, names = 0;
     ACCESS_MASK granted;
@@ -515,6 +533,7 @@ from_the_start:
     found = NULL;
     u8 = name8 = NULL;
     scratch = NULL;
+    sd = NULL;
     name8_len = len = 0;
     parent = 0;
     trailing = exists = again = false;
@@ -528,6 +547,7 @@ from_the_start:
     r.want = sl->Parameters.Create.SecurityContext->DesiredAccess;
     r.ci = !(sl->Flags & SL_CASE_SENSITIVE);
     r.readonly = (vcb->flags & VCB_READONLY) != 0;
+    e4_caller_of_create(&r.caller, Irp);
     Irp->IoStatus.Information = 0;
 
     if (vcb->flags & VCB_LOCKED)
@@ -704,7 +724,7 @@ from_the_start:
             Status = STATUS_OBJECT_PATH_NOT_FOUND;
             goto out;
         }
-        if (a.encrypted) {
+        if (a.encrypted || (!r.caller.traverses && !e4_allows(&r.caller, cur, FILE_TRAVERSE))) {
             Status = STATUS_ACCESS_DENIED;
             goto out;
         }
@@ -879,7 +899,7 @@ opened:
             Status = STATUS_ACCESS_DENIED;
             goto out;
         }
-        Status = grant_access(&r, &a, is_dir, &granted);
+        Status = grant_access(&r, cur, parent, result == FILE_OPENED ? 0 : rights_to_empty(r.disposition, false), &granted);
         if (!NT_SUCCESS(Status))
             goto out;
 
@@ -1020,7 +1040,14 @@ create_new:
         }
         RtlZeroMemory(&ca, sizeof(ca));
         new_owner(&a, mkdir, sl->Parameters.Create.FileAttributes, &ca);
-        Status = grant_access(&r, NULL, mkdir, &granted);
+        if (!e4_may_add(&r.caller, cur, mkdir)) {
+            Status = STATUS_ACCESS_DENIED;
+            goto out;
+        }
+        Status = grant_access(&r, NULL, 0, 0, &granted);
+        if (!NT_SUCCESS(Status))
+            goto out;
+        Status = e4_sd_for_new(&r.caller, cur, mkdir, &sd);
         if (!NT_SUCCESS(Status))
             goto out;
 
@@ -1064,7 +1091,12 @@ create_new:
         /* its creator has it open before anyone else can find it: what others may do with it then is for the
          * creator to say */
         ino = e4_ino(in);
-        Status = e4_fcb_get(vcb, ino, &fcb);
+        if (sd) {
+            e4_ilock_excl(in);
+            err = e4_sd_store(in, sd);
+            e4_iunlock(in);
+        }
+        Status = err ? create_status(err) : e4_fcb_get(vcb, ino, &fcb);
         e4_iput(in);
         if (NT_SUCCESS(Status) && !r.stream.Length) {
             Status = attach(&r, fcb, ccb, granted, false);
@@ -1147,7 +1179,7 @@ open_target:
     /* cur is the target's parent directory; the I/O manager wants the last component in
      * the file object's name */
     e4_getattr(cur, &a);
-    Status = grant_access(&r, &a, true, &granted);
+    Status = grant_access(&r, cur, parent, 0, &granted);
     if (!NT_SUCCESS(Status))
         goto out;
     Status = e4_fcb_get(vcb, e4_ino(cur), &fcb);
@@ -1183,6 +1215,8 @@ out:
         e4_iput(cur);
     e4_free(path.buf);
     e4_free(scratch);
+    if (sd)
+        ExFreePool(sd);
     e4_free(own_buf);
     own_buf = NULL;
     if (again && tries++ < 100)
@@ -1227,6 +1261,7 @@ BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni
     LONG handles = 0;
     unsigned type;
     int err, len;
+    e4_caller caller;
     BOOLEAN done = FALSE;
     LONG64 t0 = e4_perf_now();
 
@@ -1235,8 +1270,9 @@ BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni
     if (sl->MajorFunction != IRP_MJ_CREATE || !fo || fo->RelatedFileObject || (sl->Flags & SL_OPEN_TARGET_DIRECTORY))
         return FALSE;
     options = sl->Parameters.Create.Options & FILE_VALID_OPTION_FLAGS;
-    if (options & FILE_OPEN_BY_FILE_ID)
+    if ((options & FILE_OPEN_BY_FILE_ID) || !sl->Parameters.Create.SecurityContext)
         return FALSE;
+    e4_caller_of_create(&caller, Irp);
     name = fo->FileName;
     n = name.Length / sizeof(WCHAR);
     if (n < 2 || name.Buffer[0] != L'\\' || name.Buffer[n - 1] == L'\\')
@@ -1266,7 +1302,8 @@ BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni
             (comp.Length == 2 * sizeof(WCHAR) && comp.Buffer[0] == L'.' && comp.Buffer[1] == L'.'))
             goto out;
         e4_getattr(cur, &a);
-        if ((a.mode & E4_S_IFMT) != E4_S_IFDIR || a.encrypted)
+        if ((a.mode & E4_S_IFMT) != E4_S_IFDIR || a.encrypted ||
+            (!caller.traverses && !e4_allows(&caller, cur, FILE_TRAVERSE)))
             goto out;
         len = e4_name_from_utf16((const uint16_t*)comp.Buffer, comp.Length / sizeof(WCHAR), u8, 256);
         if (len < 0 || !e4_name_allowed((const uint16_t*)comp.Buffer, comp.Length / sizeof(WCHAR)))
@@ -1290,6 +1327,8 @@ BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni
     if ((type != E4_S_IFREG && type != E4_S_IFDIR) || e4_ino(cur) == E4_ROOT_INO)
         goto out;
     if (((options & FILE_DIRECTORY_FILE) && type != E4_S_IFDIR) || ((options & FILE_NON_DIRECTORY_FILE) && type == E4_S_IFDIR))
+        goto out;
+    if (a.acl && !e4_allows(&caller, cur, FILE_READ_ATTRIBUTES))
         goto out;
     if (type == E4_S_IFREG && e4_fcb_open_size(vcb, e4_ino(cur), &open_size, &handles)) {
         /* open: its FCB has the say; closed, but still cached: as a listing shows it */

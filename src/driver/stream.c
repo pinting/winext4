@@ -25,7 +25,8 @@
 #define MAX_SIZE 65535u             /* and takes no value above 64 KiB */
 #define MAX_CHARS 255
 
-static NTSTATUS stream_status(const e4_fcb* file, int err) {
+/* what an error of writing the file's extended attributes is for Windows */
+NTSTATUS e4_xattr_status(const e4_fcb* file, int err) {
     struct e4_statfs st;
 
     switch (err) {
@@ -186,7 +187,7 @@ NTSTATUS e4_stream_make(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_na
     err = e4_xattr_set(file->inode, E4_XATTR_INDEX_USER, made->name, len, "", 1, E4_XATTR_CREATE);
     e4_iunlock(file->inode);
     e4_fcb_refresh(file);
-    return err ? stream_status(file, err) : STATUS_SUCCESS;
+    return err ? e4_xattr_status(file, err) : STATUS_SUCCESS;
 }
 
 NTSTATUS e4_stream_remove(e4_fcb* file, const e4_stream_name* stream) {
@@ -196,7 +197,7 @@ NTSTATUS e4_stream_remove(e4_fcb* file, const e4_stream_name* stream) {
     err = e4_xattr_set(file->inode, E4_XATTR_INDEX_USER, stream->name, stream->len, NULL, 0, 0);
     e4_iunlock(file->inode);
     e4_fcb_refresh(file);
-    return err && err != E4_ERR_NODATA ? stream_status(file, err) : STATUS_SUCCESS;
+    return err && err != E4_ERR_NODATA ? e4_xattr_status(file, err) : STATUS_SUCCESS;
 }
 
 static int first_stream(void* ctx, int index, const char* name, unsigned len, uint32_t value_size) {
@@ -369,7 +370,7 @@ static NTSTATUS put(e4_fcb* fcb, uint64_t off, const void* data, ULONG len, bool
         e4_free(value);
     }
     e4_iunlock(in);
-    return err ? stream_status(fcb->base, err) : STATUS_SUCCESS;
+    return err ? e4_xattr_status(fcb->base, err) : STATUS_SUCCESS;
 }
 
 /* what was written through a mapping goes into the attribute; main held */
@@ -467,7 +468,7 @@ NTSTATUS e4_stream_resize(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     }
     e4_iunlock(fcb->base->inode);
     if (err)
-        return stream_status(fcb->base, err);
+        return e4_xattr_status(fcb->base, err);
     Status = set_header_size(fcb, fo, size);
     forget_mapped(fcb);
     fo->Flags |= FO_FILE_SIZE_CHANGED;
@@ -489,7 +490,7 @@ static NTSTATUS read_attribute(e4_fcb* fcb, uint64_t off, void* buf, ULONG len, 
     err = load(fcb, 0, &value, &size);
     e4_iunlock(fcb->base->inode);
     if (err)
-        return stream_status(fcb->base, err);
+        return e4_xattr_status(fcb->base, err);
     if (off >= size) {
         e4_free(value);
         return STATUS_END_OF_FILE;
@@ -622,7 +623,7 @@ static NTSTATUS may_write(const e4_fcb* fcb) {
 static NTSTATUS sync_if_asked(e4_fcb* fcb, PFILE_OBJECT fo) {
     int err = fo->Flags & FO_WRITE_THROUGH ? e4_sync(fcb->vcb->fs) : 0;
 
-    return err ? stream_status(fcb->base, err) : STATUS_SUCCESS;
+    return err ? e4_xattr_status(fcb->base, err) : STATUS_SUCCESS;
 }
 
 NTSTATUS e4_stream_write(e4_fcb* fcb, PIRP Irp) {
@@ -804,7 +805,7 @@ NTSTATUS e4_stream_rename(e4_fcb* fcb, e4_ccb* ccb, const UNICODE_STRING* to, bo
     err = e4_xattr_rename(file->inode, E4_XATTR_INDEX_USER, fcb->stream.name, fcb->stream.len, names[1].name, names[1].len);
     e4_iunlock(file->inode);
     if (err)
-        return stream_status(fcb->base, err);
+        return e4_xattr_status(fcb->base, err);
     e4_notify(fcb->vcb, &ccb->name, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM);
     e4_fcb_rename_stream(fcb, &names[1]);
     rename_handles(fcb);

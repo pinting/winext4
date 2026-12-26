@@ -45,7 +45,7 @@ static void fill_standard(e4_fcb* fcb, FILE_STANDARD_INFORMATION* s) {
     s->Directory = fcb->is_dir || fcb->leads_to_folder;
 }
 
-static void fill_stat(e4_fcb* fcb, e4_ccb* ccb, E4_FILE_STAT_INFORMATION* s) {
+static void fill_stat(e4_fcb* fcb, e4_ccb* ccb, PIRP Irp, E4_FILE_STAT_INFORMATION* s) {
     FILE_BASIC_INFORMATION b;
     FILE_STANDARD_INFORMATION st;
 
@@ -63,7 +63,7 @@ static void fill_stat(e4_fcb* fcb, e4_ccb* ccb, E4_FILE_STAT_INFORMATION* s) {
     s->FileAttributes = b.FileAttributes;
     s->ReparseTag = fcb->inode ? e4_reparse_tag(&fcb->attr) : 0;
     s->NumberOfLinks = st.NumberOfLinks;
-    s->EffectiveAccess = (fcb->vcb->flags & VCB_READONLY) ? (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE) : FILE_ALL_ACCESS;
+    s->EffectiveAccess = e4_effective_access(fcb, ccb, Irp);
 }
 
 /* copies a name into a variable-length structure; STATUS_BUFFER_OVERFLOW if it's cut */
@@ -261,7 +261,7 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        fill_stat(fcb, ccb, buf);
+        fill_stat(fcb, ccb, Irp, buf);
         used = sizeof(E4_FILE_STAT_INFORMATION);
         break;
     case FileStatLxInformation: {
@@ -271,7 +271,7 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        fill_stat(fcb, ccb, (E4_FILE_STAT_INFORMATION*)x);
+        fill_stat(fcb, ccb, Irp, (E4_FILE_STAT_INFORMATION*)x);
         x->LxFlags = E4_LX_FILE_METADATA_HAS_UID | E4_LX_FILE_METADATA_HAS_GID | E4_LX_FILE_METADATA_HAS_MODE;
         x->LxUid = file->attr.uid;
         x->LxGid = file->attr.gid;
