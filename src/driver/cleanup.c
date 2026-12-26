@@ -38,12 +38,12 @@ static void free_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
     }
 }
 
-static bool want_unlinked(e4_fcb* fcb) { return fcb->deleted && !fcb->is_dir && fcb->sop.DataSectionObject; }
+static bool want_unlinked(e4_fcb* fcb) { return fcb->deleted && fcb->inode && !fcb->is_dir && fcb->sop.DataSectionObject; }
 
 static void purge_unlinked(e4_fcb* fcb, void* ctx) {
     UNREFERENCED_PARAMETER(ctx);
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-    if (!fcb->handles)
+    if (e4_unused(fcb))
         free_deleted(fcb, NULL);
     ExReleaseResourceLite(&fcb->main);
 }
@@ -73,9 +73,58 @@ static void delete_now(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, u
         fcb->deleted = true;
     if (fcb->deleted && last_handle)
         free_deleted(fcb, fo);
-    if (ccb)
-        e4_notify(vcb, &ccb->name, fcb->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
+    if (ccb) {
+        UNICODE_STRING path = e4_file_path(ccb);
+
+        e4_notify(vcb, &path, fcb->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
                   FILE_ACTION_REMOVED);
+    }
+}
+
+/* A handle of the file (fo) or of one of its streams (fo NULL) has gone: with the last one goes a file that is to be
+ * deleted. Whether it did; main held exclusively */
+static bool delete_if_last(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb) {
+    if (!e4_unused(fcb))
+        return false;
+    if (fcb->delete_pending) {
+        fcb->delete_pending = false;
+        if (!(vcb->flags & VCB_READONLY) && !fcb->deleted) {
+            delete_now(vcb, fcb, fo, ccb, fcb->del_parent, fcb->del_name, fcb->del_len, true);
+            return true;
+        }
+    } else if (fcb->deleted)
+        free_deleted(fcb, fo);
+    return false;
+}
+
+/* what the handle's user has done is committed, as far as somebody counts on that */
+static NTSTATUS finish_cleanup(e4_vcb* vcb, PIRP Irp, bool unlinked) {
+    PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
+
+    /* a write-through handle: the deletion is on the disk when CloseHandle returns */
+    if (unlinked && (fo->Flags & FO_WRITE_THROUGH) && e4_commit_pending(vcb->fs)) {
+        int err = e4_commit(vcb->fs);
+        if (err)
+            WARN("committing a deletion failed: %s\n", e4_strerror(err));
+    }
+    /* quick removal: the metadata soon after the data, together with what else changes meanwhile */
+    if (!(vcb->flags & VCB_READONLY) && vcb->quick_removal && vcb->fs && e4_commit_pending(vcb->fs))
+        e4_commit_soon(vcb);
+
+    fo->Flags |= FO_CLEANUP_COMPLETE;
+    InterlockedDecrement(&vcb->open_handles);
+    return e4_complete(Irp, STATUS_SUCCESS, 0);
+}
+
+static NTSTATUS cleanup_stream(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb) {
+    e4_fcb* file = fcb->base;
+    bool unlinked;
+
+    ExAcquireResourceExclusiveLite(&file->main, TRUE);
+    e4_stream_cleanup(fcb, Irp, ccb);
+    unlinked = delete_if_last(vcb, file, NULL, ccb) || fcb->deleted;
+    ExReleaseResourceLite(&file->main);
+    return finish_cleanup(vcb, Irp, unlinked);
 }
 
 NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
@@ -87,6 +136,8 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
 
     if (!fcb || fcb->type != E4_NODE_FCB)
         return e4_complete(Irp, STATUS_SUCCESS, 0);
+    if (fcb->base)
+        return cleanup_stream(vcb, Irp, fcb, ccb);
 
     if (ccb && ccb->dasd)
         e4_unlock_on_cleanup(vcb, fo);
@@ -124,21 +175,16 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         if (ccb && ccb->posix_delete) {
             ccb->posix_delete = false;
             fcb->delete_pending = false;
-            delete_now(vcb, fcb, fo, ccb, ccb->parent, ccb->name8, ccb->name8_len, fcb->handles <= 1);
+            delete_now(vcb, fcb, fo, ccb, ccb->parent, ccb->name8, ccb->name8_len,
+                       fcb->handles <= 1 && !fcb->stream_handles);
             unlinked = true;
         }
     }
     IoRemoveShareAccess(fo, &fcb->share);
     fcb->handles--;
-    if (fcb->handles == 0 && fcb->delete_pending) {
-        fcb->delete_pending = false;
-        if (writable && !fcb->deleted) {
-            delete_now(vcb, fcb, fo, ccb, fcb->del_parent, fcb->del_name, fcb->del_len, true);
-            unlinked = true;
-        }
-    } else if (fcb->handles == 0 && fcb->deleted) {
-        free_deleted(fcb, fo);
-    } else if (fcb->handles == 0 && writable && !fcb->is_dir && !fcb->is_volume && fcb->inode && fcb->prealloc_end) {
+    if (delete_if_last(vcb, fcb, fo, ccb))
+        unlinked = true;
+    else if (fcb->handles == 0 && !fcb->deleted && writable && !fcb->is_dir && !fcb->is_volume && fcb->inode && fcb->prealloc_end) {
         uint64_t bs = vcb->block_size;
         uint64_t rounded = ((uint64_t)fcb->header.FileSize.QuadPart + bs - 1) & ~(bs - 1);
         if (fcb->prealloc_end > rounded) {
@@ -167,19 +213,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     /* a deleted file's inode goes with its FCB, at the close: requests on it may still run */
     ExReleaseResourceLite(&fcb->main);
 
-    /* a write-through handle: the deletion is on the disk when CloseHandle returns */
-    if (unlinked && (fo->Flags & FO_WRITE_THROUGH) && e4_commit_pending(vcb->fs)) {
-        int err = e4_commit(vcb->fs);
-        if (err)
-            WARN("committing a deletion failed: %s\n", e4_strerror(err));
-    }
-    /* ... and the metadata soon after it, together with what else changes meanwhile */
-    if (writable && vcb->quick_removal && vcb->fs && e4_commit_pending(vcb->fs))
-        e4_commit_soon(vcb);
-
-    fo->Flags |= FO_CLEANUP_COMPLETE;
-    InterlockedDecrement(&vcb->open_handles);
-    return e4_complete(Irp, STATUS_SUCCESS, 0);
+    return finish_cleanup(vcb, Irp, unlinked);
 }
 
 NTSTATUS e4_close(e4_vcb* vcb, PIRP Irp) {

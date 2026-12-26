@@ -768,73 +768,149 @@ void e4_xattr_change_free(struct e4_xattr_change *c) {
     e4_os_free(c);
 }
 
-int e4_xattr_change_new(struct e4_inode *in, int index, const char *name, unsigned len, const void *value,
-                        size_t vlen, unsigned flags, struct e4_xattr_change **out) {
-    struct e4_fs *fs = in->fs;
+/* the attributes as they are, to be changed */
+static int change_begin(struct e4_inode *in, struct e4_xattr_change **out) {
+    struct e4_xattr_change *c = e4_os_zalloc(sizeof(*c));
     int err;
 
-    *out = NULL;
-    if (len == 0 || len > 255)
-        return E4_ERR_RANGE;
-    if (value && vlen > 65536)
-        return E4_ERR_RANGE;
-    struct e4_xattr_change *c = e4_os_zalloc(sizeof(*c));
+    *out = c;
     if (!c)
         return E4_ERR_NOMEM;
-    struct xlist *l = &c->l;
-    err = walk(in, collect_one, l);
+    err = walk(in, collect_one, &c->l);
     if (err < 0)
-        goto fail;
-    err = 0;
-    c->old_charge = ea_charge(fs, l, &c->old_refs);
-    int at = -1;
+        return err;
+    c->old_charge = ea_charge(in->fs, &c->l, &c->old_refs);
+    return 0;
+}
+
+/* the memory to lay the changed list out with */
+static int change_ready(struct e4_xattr_change *c) {
+    c->iv = e4_os_alloc((c->l.n + 1) * sizeof(*c->iv));
+    c->bv = e4_os_alloc((c->l.n + 1) * sizeof(*c->bv));
+    return c->iv && c->bv ? 0 : E4_ERR_NOMEM;
+}
+
+static int xlist_find(const struct xlist *l, int index, const char *name, unsigned len) {
     for (unsigned i = 0; i < l->n; i++)
         if (l->a[i].index == index && l->a[i].nlen == len && !e4_memcmp(l->a[i].name, name, len))
-            at = (int)i;
-    if (at >= 0 && (flags & E4_XATTR_CREATE)) {
-        err = E4_ERR_EXIST;
-        goto fail;
+            return (int)i;
+    return -1;
+}
+
+static void xlist_drop(struct xlist *l, int at) {
+    e4_os_free(l->a[at].value);
+    l->a[at] = l->a[l->n - 1];
+    l->n--;
+}
+
+/* the entry gets a value of its own (its EA inode's reference, if it has one, is given back when the change is applied) */
+static int give_value(struct e4_xattr_change *c, struct xa *x, const void *value, size_t vlen) {
+    uint8_t *copy = e4_os_alloc(vlen ? vlen : 1);
+
+    if (!copy)
+        return E4_ERR_NOMEM;
+    e4_memcpy(copy, value, vlen);
+    c->drop_inum = x->inum;
+    c->drop_from_block = x->from_block;
+    e4_os_free(x->value);
+    x->value = copy;
+    x->vsize = (uint32_t)vlen;
+    x->inum = 0;
+    x->hash = 0;
+    x->from_block = false;
+    return 0;
+}
+
+static int change_value(struct e4_xattr_change *c, int index, const char *name, unsigned len, const void *value,
+                        size_t vlen, unsigned flags) {
+    int at = xlist_find(&c->l, index, name, len);
+    struct xa *x;
+
+    if (at >= 0 && (flags & E4_XATTR_CREATE))
+        return E4_ERR_EXIST;
+    if (at < 0 && (!value || (flags & E4_XATTR_REPLACE)))
+        return E4_ERR_NODATA;
+    if (!value) {
+        c->drop_inum = c->l.a[at].inum;
+        c->drop_from_block = c->l.a[at].from_block;
+        xlist_drop(&c->l, at);
+        return 0;
     }
-    if (at < 0 && (!value || (flags & E4_XATTR_REPLACE))) {
-        err = E4_ERR_NODATA;
-        goto fail;
-    }
-    if (at >= 0) {
-        c->drop_inum = l->a[at].inum;
-        c->drop_from_block = l->a[at].from_block;
-        e4_os_free(l->a[at].value);
-        l->a[at].value = NULL;
-        if (!value) {
-            l->a[at] = l->a[l->n - 1];
-            l->n--;
-        }
-    }
-    if (value) {
-        struct xa *x = at >= 0 ? &l->a[at] : xlist_add(l);
-        if (!x) {
-            err = E4_ERR_NOMEM;
-            goto fail;
-        }
+    if (at >= 0)
+        x = &c->l.a[at];
+    else {
+        x = xlist_add(&c->l);
+        if (!x)
+            return E4_ERR_NOMEM;
         x->index = (uint8_t)index;
         x->nlen = (uint8_t)len;
         e4_memcpy(x->name, name, len);
-        x->vsize = (uint32_t)vlen;
-        x->inum = 0;
-        x->hash = 0;
-        x->from_block = false;
-        x->value = e4_os_alloc(vlen ? vlen : 1);
-        if (!x->value) {
-            err = E4_ERR_NOMEM;
-            goto fail;
-        }
-        e4_memcpy(x->value, value, vlen);
     }
-    c->iv = e4_os_alloc((l->n + 1) * sizeof(*c->iv));
-    c->bv = e4_os_alloc((l->n + 1) * sizeof(*c->bv));
-    if (!c->iv || !c->bv) {
-        err = E4_ERR_NOMEM;
+    return give_value(c, x, value, vlen);
+}
+
+int e4_xattr_change_new(struct e4_inode *in, int index, const char *name, unsigned len, const void *value,
+                        size_t vlen, unsigned flags, struct e4_xattr_change **out) {
+    struct e4_xattr_change *c;
+    int err;
+
+    *out = NULL;
+    if (len == 0 || len > 255 || (value && vlen > 65536))
+        return E4_ERR_RANGE;
+    err = change_begin(in, &c);
+    if (!err)
+        err = change_value(c, index, name, len, value, vlen, flags);
+    if (!err)
+        err = change_ready(c);
+    if (err)
+        e4_xattr_change_free(c);
+    else
+        *out = c;
+    return err;
+}
+
+/* name becomes to, in place of an attribute without a value of that name if there is one */
+static int change_name(struct e4_inode *in, int index, const char *name, unsigned len, const char *to, unsigned to_len,
+                       struct e4_xattr_change **out) {
+    struct e4_xattr_change *c;
+    struct xa *x;
+    int at, err;
+
+    *out = NULL;
+    if (to_len == 0 || to_len > 255)
+        return E4_ERR_RANGE;
+    err = change_begin(in, &c);
+    if (err)
         goto fail;
+    at = xlist_find(&c->l, index, to, to_len);
+    if (at >= 0) {
+        err = E4_ERR_EXIST;
+        if (c->l.a[at].inum || c->l.a[at].vsize > 1)
+            goto fail;
+        xlist_drop(&c->l, at);
     }
+    at = xlist_find(&c->l, index, name, len);
+    err = E4_ERR_NODATA;
+    if (at < 0)
+        goto fail;
+    x = &c->l.a[at];
+    if (x->inum) {
+        /* (an entry's hash has its name in it, and is only worked out for a value that is at hand) */
+        uint8_t *value = e4_os_alloc(x->vsize ? x->vsize : 1);
+
+        err = value ? ea_inode_read(in, x->inum, x->vsize, value) : E4_ERR_NOMEM;
+        if (!err)
+            err = give_value(c, x, value, x->vsize);
+        e4_os_free(value);
+        if (err)
+            goto fail;
+    }
+    x->nlen = (uint8_t)to_len;
+    e4_memcpy(x->name, to, to_len);
+    x->hash = 0;
+    err = change_ready(c);
+    if (err)
+        goto fail;
     *out = c;
     return 0;
 fail:
@@ -884,37 +960,72 @@ int e4_xattr_change_apply(struct e4_tx *h, struct e4_inode *in, struct e4_xattr_
     return err;
 }
 
-int e4_xattr_set(struct e4_inode *in, int index, const char *name, unsigned len, const void *value, size_t vlen,
-                 unsigned flags) {
+/* a change in a transaction of its own */
+static int commit_change(struct e4_inode *in, struct e4_xattr_change *c) {
     struct e4_tx h;
-    bool nospc_retried = false;
+    int err = e4_tx_begin(in->fs, 16, &h);
+
+    if (!err) {
+        err = e4_xattr_change_apply(&h, in, c);
+        if (!err) {
+            e4_inode_touch(in, E4_T_CTIME);
+            err = e4_inode_write(&h, in);
+        }
+        err = e4_tx_end_err(&h, err);
+    }
+    e4_xattr_change_free(c);
+    return err;
+}
+
+static int may_change(struct e4_inode *in, int index, const char *name, unsigned len) {
     int err = e4_writable(in->fs);
+
     if (err)
         return err;
     if (in->flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
         return E4_ERR_PERM;
     if (index == E4_XATTR_INDEX_SYSTEM && len == 4 && !e4_memcmp(name, "data", 4))
         return E4_ERR_PERM; /* inline data is the core's */
-    if (index == E4_XATTR_INDEX_ENCRYPTION)
-        return E4_ERR_PERM;
+    return index == E4_XATTR_INDEX_ENCRYPTION ? E4_ERR_PERM : 0;
+}
+
+int e4_xattr_set(struct e4_inode *in, int index, const char *name, unsigned len, const void *value, size_t vlen,
+                 unsigned flags) {
+    bool nospc_retried = false;
+    int err = may_change(in, index, name, len);
+
+    if (err)
+        return err;
     do {
-        /* (worked out before the transaction changes anything) */
         struct e4_xattr_change *c;
+
         err = e4_xattr_change_new(in, index, name, len, value, vlen, flags, &c);
         if (err)
             return err;
-        err = e4_tx_begin(in->fs, 16, &h);
-        if (err) {
-            e4_xattr_change_free(c);
+        err = commit_change(in, c);
+    } while (e4_retry_nospc(in->fs, err, &nospc_retried));
+    if (index == E4_XATTR_INDEX_USER)
+        e4_dos_load(in);
+    return err;
+}
+
+int e4_xattr_rename(struct e4_inode *in, int index, const char *name, unsigned len, const char *to, unsigned to_len) {
+    bool nospc_retried = false;
+    int err = may_change(in, index, name, len);
+
+    if (!err)
+        err = may_change(in, index, to, to_len);
+    if (err)
+        return err;
+    if (len == to_len && !e4_memcmp(name, to, len))
+        return 0;
+    do {
+        struct e4_xattr_change *c;
+
+        err = change_name(in, index, name, len, to, to_len, &c);
+        if (err)
             return err;
-        }
-        err = e4_xattr_change_apply(&h, in, c);
-        e4_xattr_change_free(c);
-        if (!err) {
-            e4_inode_touch(in, E4_T_CTIME);
-            err = e4_inode_write(&h, in);
-        }
-        err = e4_tx_end_err(&h, err);
+        err = commit_change(in, c);
     } while (e4_retry_nospc(in->fs, err, &nospc_retried));
     if (index == E4_XATTR_INDEX_USER)
         e4_dos_load(in);

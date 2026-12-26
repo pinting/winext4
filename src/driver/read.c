@@ -299,6 +299,10 @@ static NTSTATUS read_irp(e4_vcb* vcb, PIRP Irp);
  * program keeping many unbuffered requests in flight from one thread would pay it all on one
  * CPU, so requests that find others in flight go down from worker threads. */
 NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
+    e4_fcb* fcb = e4_named_stream(Irp);
+
+    if (fcb)
+        return e4_stream_read(fcb, Irp);
     if (e4_post_direct(vcb, Irp, read_irp))
         return STATUS_PENDING;
     return read_irp(vcb, Irp);

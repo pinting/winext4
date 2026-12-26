@@ -39,7 +39,8 @@ static bool name_eq(const char* a, unsigned alen, const char* b, unsigned blen) 
 static bool valid_ea_name(const char* name, unsigned len) {
     static const char bad[] = "\"*+,/:;<=>?[\\]|";
 
-    if (len == 0 || len > 254 || name_eq(name, len, "DOSATTRIB", 9))   /* (e4_dos_set's) */
+    /* (e4_dos_set's, and named streams) */
+    if (len == 0 || len > 254 || name_eq(name, len, "DOSATTRIB", 9) || e4_is_stream_attribute(name, len))
         return false;
     for (unsigned i = 0; i < len; i++) {
         unsigned char c = (unsigned char)name[i];
@@ -177,8 +178,9 @@ NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp) {
     NTSTATUS Status = STATUS_SUCCESS;
 
     UNREFERENCED_PARAMETER(vcb);
-    if (!fcb || fcb->type != E4_NODE_FCB || !fcb->inode)
+    if (!fcb || fcb->type != E4_NODE_FCB || !e4_file_of(fcb)->inode)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    fcb = e4_file_of(fcb);
     if (fcb->attr.encrypted)
         return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
     out = e4_user_buffer(Irp);
@@ -395,8 +397,9 @@ NTSTATUS e4_set_ea(e4_vcb* vcb, PIRP Irp) {
 
     if (vcb->flags & VCB_READONLY)
         return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
-    if (!fcb || fcb->type != E4_NODE_FCB || !fcb->inode)
+    if (!fcb || fcb->type != E4_NODE_FCB || !e4_file_of(fcb)->inode)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    fcb = e4_file_of(fcb);
     buf = e4_user_buffer(Irp);
     if (!buf || !len)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);

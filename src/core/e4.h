@@ -299,6 +299,17 @@ int e4_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx
 /* all entries, in the order that is the quickest (next means nothing); 1 if some of the directory
  * can't be read, after the entries that can */
 int e4_dir_scan(struct e4_inode *dir, e4_filldir fill, void *ctx);
+
+/* links.c: the names a file has, and the directories they are in. found is called under the directory's lock, and
+ * returns 1 to end the search; so does cancelled (may be NULL), which is called between the directories */
+struct e4_name_search {
+    int (*found)(void *ctx, uint32_t dir, const char *name, unsigned len);
+    bool (*cancelled)(void *ctx);
+    void *ctx;
+};
+/* Looks in the hints first (inode numbers of directories; 0 is none), and in the whole volume only if names are
+ * missing then. E4_ERR_NOENT: it has none; E4_ERR_BUSY: cancelled, after those that were found */
+int e4_find_names(struct e4_inode *file, const uint32_t *hints, unsigned nhints, const struct e4_name_search *s);
 /* changes when a name is added to the directory: one that wasn't there still isn't if it's the same (dir
  * locked, and referenced in between) */
 uint32_t e4_dir_names_added(struct e4_inode *dir);
@@ -324,6 +335,9 @@ int e4_xattr_list(struct e4_inode *inode, e4_xattr_cb cb, void *ctx);
 #define E4_XATTR_REPLACE 2      /* fail if it doesn't */
 int e4_xattr_set(struct e4_inode *inode, int index, const char *name, unsigned len, const void *value, size_t vlen,
                  unsigned flags);
+/* gives an xattr another name, in one transaction. One that has that name already goes if it's empty or a single
+ * byte (a stream without data), else: E4_ERR_EXIST */
+int e4_xattr_rename(struct e4_inode *inode, int index, const char *name, unsigned len, const char *to, unsigned to_len);
 int e4_xattr_get(struct e4_inode *inode, int index, const char *name, unsigned len, void *buf, size_t size,
                  size_t *vlen);
 

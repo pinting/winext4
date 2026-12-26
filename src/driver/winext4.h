@@ -283,6 +283,13 @@ static inline uint32_t e4_block_bits(const e4_vcb* vcb) {
     return b;
 }
 
+/* a named stream's attribute (stream.c): its name without "user.", and the size of the stream */
+typedef struct {
+    UCHAR len;
+    char name[256];
+    uint32_t size;
+} e4_stream_name;
+
 typedef struct e4_fcb {
     FSRTL_ADVANCED_FCB_HEADER header;   /* first: the cache manager and FsRtl look at it */
     FAST_MUTEX header_mutex;
@@ -322,6 +329,11 @@ typedef struct e4_fcb {
     uint32_t del_parent;
     UCHAR del_len;
     char del_name[256];
+    uint32_t seen_in[4];                /* directories with a name of the file, as far as known (links.c) */
+    struct e4_fcb* base;                /* a named stream's: its file's, referenced (inode is NULL then) */
+    e4_stream_name stream;              /* and what it is there (vcb resource; size: when it was opened) */
+    LIST_ENTRY streams;                 /* a file's: its named streams in use; a stream's: the entry there (vcb resource) */
+    LONG stream_handles;                /* a file's: the handles of all those */
     LIST_ENTRY list;                    /* vcb->fcbs */
     LIST_ENTRY hash_list;               /* vcb->fcb_hash[ino & (E4_FCB_BUCKETS - 1)] */
 } e4_fcb;
@@ -336,6 +348,8 @@ typedef struct e4_ccb {
     uint32_t parent;                    /* the directory of the name opened (0: unknown) */
     UCHAR name8_len;
     char name8[256];                    /* the name in it, as stored */
+    bool by_id;                         /* opened by its ID, not by one of its names */
+    bool looked_for_name;               /* and links.c has looked for one */
     bool delete_on_close;               /* FILE_DELETE_ON_CLOSE */
     bool posix_delete;                  /* unlink at this handle's cleanup */
     bool user_mtime, user_atime, user_ctime; /* times set explicitly: not touched at cleanup */
@@ -349,6 +363,18 @@ typedef struct e4_ccb {
     bool manages;                       /* and by somebody who may lock and dismount it */
     ULONG ea_index;                     /* EA enumeration */
 } e4_ccb;
+
+/* the FCB of the file: what isn't about one stream's data is asked of it */
+static inline e4_fcb* e4_file_of(e4_fcb* fcb) { return fcb->base ? fcb->base : fcb; }
+/* the FCB of the named stream that a request is for, or NULL */
+static inline e4_fcb* e4_named_stream(PIRP Irp) {
+    PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
+    e4_fcb* fcb = fo ? fo->FsContext : NULL;
+
+    return fcb && fcb->type == E4_NODE_FCB && fcb->base ? fcb : NULL;
+}
+/* nobody has the file open, or one of its named streams */
+static inline bool e4_unused(const e4_fcb* file) { return !file->handles && !file->stream_handles; }
 
 /* time conversion */
 LONGLONG e4_nt_time(const struct e4_time* t);
@@ -379,6 +405,10 @@ uint64_t e4_fcb_shown_size(e4_fcb* fcb);
 /* fcb.c */
 NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out);
 NTSTATUS e4_fcb_volume(e4_vcb* vcb, e4_fcb** out);
+NTSTATUS e4_fcb_stream(e4_fcb* file, const e4_stream_name* stream, e4_fcb** out);
+bool e4_fcb_forget_stream(e4_fcb* file, const e4_stream_name* stream, bool even_open);
+void e4_fcb_rename_stream(e4_fcb* fcb, const e4_stream_name* to);
+bool e4_fcb_streams_refuse_delete(e4_fcb* file);
 void e4_fcb_ref(e4_fcb* fcb);
 void e4_fcb_put(e4_fcb* fcb);
 /* fn on every FCB that want accepts, each once, referenced and without locks */
@@ -437,6 +467,36 @@ void e4_ci_cache_add(e4_vcb* vcb, uint32_t dir_ino, const WCHAR* name, USHORT ch
 void e4_ci_cache_del_utf8(e4_vcb* vcb, uint32_t dir_ino, const char* name, unsigned len);
 void e4_ci_cache_invalidate(e4_vcb* vcb, uint32_t dir_ino);
 void e4_ci_cache_free(e4_vcb* vcb);
+
+/* links.c: the names of files */
+void e4_note_directory(e4_fcb* file, uint32_t dir);
+void e4_find_own_name(e4_fcb* file, e4_ccb* ccb, PIRP Irp, bool patient);
+NTSTATUS e4_list_links(e4_fcb* file, PIRP Irp, void* out, ULONG room, ULONG* used);
+
+/* stream.c: named streams */
+enum e4_stream_kind {
+    E4_NO_STREAM,       /* the path has none */
+    E4_FILE_DATA,       /* "file::$DATA" */
+    E4_NAMED_STREAM,
+    E4_FOLDER_ITSELF,   /* "folder::$INDEX_ALLOCATION" */
+};
+NTSTATUS e4_stream_split(UNICODE_STRING* path, UNICODE_STRING* stream, enum e4_stream_kind* kind);
+bool e4_is_stream_attribute(const char* name, unsigned len);
+NTSTATUS e4_stream_find(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_name* found);
+NTSTATUS e4_stream_make(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_name* made);
+NTSTATUS e4_stream_remove(e4_fcb* file, const e4_stream_name* stream);
+NTSTATUS e4_stream_remove_all(e4_fcb* file);
+NTSTATUS e4_stream_list(e4_fcb* file, void* out, ULONG room, ULONG* used);
+NTSTATUS e4_stream_resize(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
+NTSTATUS e4_stream_read(e4_fcb* fcb, PIRP Irp);
+NTSTATUS e4_stream_write(e4_fcb* fcb, PIRP Irp);
+NTSTATUS e4_stream_zero(e4_fcb* fcb, PIRP Irp, uint64_t from, uint64_t to);
+void e4_cut_stream(const UNICODE_STRING* path, USHORT* file_len, UNICODE_STRING* stream);
+UNICODE_STRING e4_file_path(const e4_ccb* ccb);
+NTSTATUS e4_stream_append(e4_ccb* ccb, const e4_stream_name* stream);
+NTSTATUS e4_stream_dispose(e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, bool del, bool on_close, bool ignore_readonly);
+NTSTATUS e4_stream_rename(e4_fcb* fcb, e4_ccb* ccb, const UNICODE_STRING* to, bool replace);
+void e4_stream_cleanup(e4_fcb* fcb, PIRP Irp, e4_ccb* ccb);
 
 /* changes (write.c, fileinfo.c) */
 NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);

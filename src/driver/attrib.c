@@ -75,7 +75,11 @@ ULONG e4_file_attributes(const struct e4_attr* a, bool dot) {
 }
 
 ULONG e4_fcb_attributes(e4_fcb* fcb, e4_ccb* ccb) {
-    return fcb->is_volume ? FILE_ATTRIBUTE_NORMAL : e4_file_attributes(&fcb->attr, ccb && ccb->dot_name);
+    ULONG attributes = fcb->is_volume ? FILE_ATTRIBUTE_NORMAL : e4_file_attributes(&fcb->attr, ccb && ccb->dot_name);
+
+    if (ccb && ccb->fcb && ccb->fcb->base)
+        attributes &= ~FILE_ATTRIBUTE_DIRECTORY;    /* (a folder's stream is data) */
+    return attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
 }
 
 /* whether a file may be emptied by someone who asks for these attributes: one that is hidden or a system file, only if they

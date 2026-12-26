@@ -14,6 +14,7 @@ static LONGLONG creation_time(const struct e4_attr* a) {
 }
 
 static void fill_basic(e4_fcb* fcb, e4_ccb* ccb, FILE_BASIC_INFORMATION* b) {
+    fcb = e4_file_of(fcb);
     RtlZeroMemory(b, sizeof(*b));
     if (fcb->inode) {
         b->CreationTime.QuadPart = creation_time(&fcb->attr);
@@ -32,11 +33,14 @@ static void fill_standard(e4_fcb* fcb, FILE_STANDARD_INFORMATION* s) {
         s->NumberOfLinks = 1;
         return;
     }
-    if (!fcb->is_dir) {
+    if (fcb->base) {
+        s->EndOfFile = fcb->header.FileSize;
+        s->AllocationSize = fcb->header.AllocationSize;
+    } else if (!fcb->is_dir) {
         s->EndOfFile.QuadPart = (LONGLONG)e4_fcb_shown_size(fcb);
         s->AllocationSize.QuadPart = (LONGLONG)e4_fcb_shown_space(fcb);
     }
-    s->NumberOfLinks = e4_fcb_links(fcb);
+    s->NumberOfLinks = e4_fcb_links(e4_file_of(fcb));
     s->DeletePending = fcb->delete_pending;
     s->Directory = fcb->is_dir;
 }
@@ -48,6 +52,7 @@ static void fill_stat(e4_fcb* fcb, e4_ccb* ccb, E4_FILE_STAT_INFORMATION* s) {
     fill_basic(fcb, ccb, &b);
     fill_standard(fcb, &st);
     RtlZeroMemory(s, sizeof(*s));
+    fcb = e4_file_of(fcb);
     s->FileId.QuadPart = fcb->ino;
     s->CreationTime = b.CreationTime;
     s->LastAccessTime = b.LastAccessTime;
@@ -82,7 +87,8 @@ static const UNICODE_STRING* display_name(e4_ccb* ccb, UNICODE_STRING* tmp) {
 NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
-    e4_fcb* fcb = fo ? fo->FsContext : NULL;
+    e4_fcb* fcb = fo ? fo->FsContext : NULL;    /* the stream's, if one is open */
+    e4_fcb* file;
     e4_ccb* ccb = fo ? fo->FsContext2 : NULL;
     ULONG len = sl->Parameters.QueryFile.Length;
     void* buf = Irp->AssociatedIrp.SystemBuffer;
@@ -94,7 +100,20 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
     if (!fcb || fcb->type != E4_NODE_FCB)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
 
-    ExAcquireResourceSharedLite(&fcb->main, TRUE);
+    file = e4_file_of(fcb);
+    switch (sl->Parameters.QueryFile.FileInformationClass) {
+    case FileHardLinkInformation:
+        Status = e4_list_links(file, Irp, buf, len, &used);
+        return e4_complete(Irp, Status, NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW ? used : 0);
+    case FileNameInformation:
+    case FileNormalizedNameInformation:
+    case FileAllInformation:
+        e4_find_own_name(file, ccb, Irp, false);
+        break;
+    default:
+        break;
+    }
+    ExAcquireResourceSharedLite(&file->main, TRUE);
     switch (sl->Parameters.QueryFile.FileInformationClass) {
     case FileBasicInformation:
         if (len < sizeof(FILE_BASIC_INFORMATION)) {
@@ -117,7 +136,7 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        ((FILE_INTERNAL_INFORMATION*)buf)->IndexNumber.QuadPart = fcb->ino;
+        ((FILE_INTERNAL_INFORMATION*)buf)->IndexNumber.QuadPart = file->ino;
         used = sizeof(FILE_INTERNAL_INFORMATION);
         break;
     case FileEaInformation:
@@ -125,7 +144,7 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        ((FILE_EA_INFORMATION*)buf)->EaSize = e4_ea_size(fcb);
+        ((FILE_EA_INFORMATION*)buf)->EaSize = e4_ea_size(file);
         used = sizeof(FILE_EA_INFORMATION);
         break;
     case FilePositionInformation:
@@ -163,8 +182,8 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
         RtlZeroMemory(a, FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName));
         fill_basic(fcb, ccb, &a->BasicInformation);
         fill_standard(fcb, &a->StandardInformation);
-        a->InternalInformation.IndexNumber.QuadPart = fcb->ino;
-        a->EaInformation.EaSize = e4_ea_size(fcb);
+        a->InternalInformation.IndexNumber.QuadPart = file->ino;
+        a->EaInformation.EaSize = e4_ea_size(file);
         a->PositionInformation.CurrentByteOffset = fo->CurrentByteOffset;
         a->AlignmentInformation.AlignmentRequirement = vcb->vdo->AlignmentRequirement;
         ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);
@@ -203,31 +222,14 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        t->FileAttributes = e4_fcb_attributes(fcb, ccb);
-        t->ReparseTag = fcb->inode ? e4_reparse_tag(fcb->attr.mode) : 0;
+        t->FileAttributes = e4_fcb_attributes(file, ccb);
+        t->ReparseTag = file->inode ? e4_reparse_tag(file->attr.mode) : 0;
         used = sizeof(*t);
         break;
     }
-    case FileStreamInformation: {
-        FILE_STREAM_INFORMATION* s = buf;
-        UNICODE_STRING data;
-
-        if (fcb->is_dir || fcb->is_volume) {
-            used = 0;
-            break;
-        }
-        if (len < FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName)) {
-            Status = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        RtlInitUnicodeString(&data, L"::$DATA");
-        s->NextEntryOffset = 0;
-        s->StreamNameLength = data.Length;
-        s->StreamSize = fcb->header.FileSize;
-        s->StreamAllocationSize.QuadPart = (LONGLONG)e4_fcb_shown_space(fcb);
-        Status = put_name(s, FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName), len, s->StreamName, &data, &used);
+    case FileStreamInformation:
+        Status = file->is_volume ? STATUS_INVALID_PARAMETER : e4_stream_list(file, buf, len, &used);
         break;
-    }
     case FileStandardLinkInformation: {
         FILE_STANDARD_LINK_INFORMATION* l = buf;
 
@@ -235,9 +237,9 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        l->NumberOfAccessibleLinks = l->TotalNumberOfLinks = e4_fcb_links(fcb);
+        l->NumberOfAccessibleLinks = l->TotalNumberOfLinks = e4_fcb_links(file);
         l->DeletePending = fcb->delete_pending;
-        l->Directory = fcb->is_dir;
+        l->Directory = file->is_dir;
         used = sizeof(*l);
         break;
     }
@@ -250,7 +252,7 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
         }
         RtlZeroMemory(i, sizeof(*i));
         i->VolumeSerialNumber = vcb->vpb->SerialNumber;
-        RtlCopyMemory(i->FileId.Identifier, &fcb->ino, sizeof(fcb->ino));
+        RtlCopyMemory(i->FileId.Identifier, &file->ino, sizeof(file->ino));
         used = sizeof(*i);
         break;
     }
@@ -271,16 +273,16 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
         }
         fill_stat(fcb, ccb, (E4_FILE_STAT_INFORMATION*)x);
         x->LxFlags = E4_LX_FILE_METADATA_HAS_UID | E4_LX_FILE_METADATA_HAS_GID | E4_LX_FILE_METADATA_HAS_MODE;
-        x->LxUid = fcb->attr.uid;
-        x->LxGid = fcb->attr.gid;
-        x->LxMode = fcb->attr.mode;
+        x->LxUid = file->attr.uid;
+        x->LxGid = file->attr.gid;
+        x->LxMode = file->attr.mode;
         x->LxDeviceIdMajor = x->LxDeviceIdMinor = 0;
-        if ((fcb->attr.mode & E4_S_IFMT) == E4_S_IFCHR || (fcb->attr.mode & E4_S_IFMT) == E4_S_IFBLK) {
+        if ((file->attr.mode & E4_S_IFMT) == E4_S_IFCHR || (file->attr.mode & E4_S_IFMT) == E4_S_IFBLK) {
             x->LxFlags |= E4_LX_FILE_METADATA_HAS_DEVICE_ID;
-            x->LxDeviceIdMajor = fcb->attr.rdev_major;
-            x->LxDeviceIdMinor = fcb->attr.rdev_minor;
+            x->LxDeviceIdMajor = file->attr.rdev_major;
+            x->LxDeviceIdMinor = file->attr.rdev_minor;
         }
-        if (fcb->is_dir && !e4_dir_casefolded(fcb->inode))
+        if (file->is_dir && !e4_dir_casefolded(file->inode))
             x->LxFlags |= E4_LX_FILE_CASE_SENSITIVE_DIR;
         used = sizeof(*x);
         break;
@@ -292,11 +294,11 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INFO_LENGTH_MISMATCH;
             break;
         }
-        if (!fcb->is_dir) {
+        if (!file->is_dir) {
             Status = STATUS_INVALID_PARAMETER;
             break;
         }
-        c->Flags = e4_dir_casefolded(fcb->inode) ? 0 : E4_FILE_CS_FLAG_CASE_SENSITIVE_DIR;
+        c->Flags = e4_dir_casefolded(file->inode) ? 0 : E4_FILE_CS_FLAG_CASE_SENSITIVE_DIR;
         used = sizeof(*c);
         break;
     }
@@ -310,13 +312,15 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
         RtlZeroMemory(c, sizeof(*c));
         /* (the size itself, unless the file is one that can take less: GetCompressedFileSize) */
         c->CompressedFileSize.QuadPart =
-            (LONGLONG)(e4_is_sparse(&fcb->attr) ? e4_fcb_shown_space(fcb) : e4_fcb_shown_size(fcb));
+            fcb->base                    ? fcb->header.FileSize.QuadPart
+            : e4_is_sparse(&file->attr) ? (LONGLONG)e4_fcb_shown_space(file)
+                                        : (LONGLONG)e4_fcb_shown_size(file);
         used = sizeof(*c);
         break;
     }
     default:
         Status = STATUS_INVALID_PARAMETER;
     }
-    ExReleaseResourceLite(&fcb->main);
+    ExReleaseResourceLite(&file->main);
     return e4_complete(Irp, Status, NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW ? used : 0);
 }

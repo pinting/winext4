@@ -90,7 +90,7 @@ NTSTATUS e4_query_security(e4_vcb* vcb, PIRP Irp) {
         acl->AclSize = sizeof(acl1);
         acl->AceCount = 1;
         acl->ace.AceType = ACCESS_ALLOWED_ACE_TYPE;
-        acl->ace.AceFlags = fcb->is_dir ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : 0;
+        acl->ace.AceFlags = e4_file_of(fcb)->is_dir ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : 0;
         acl->ace.AceSize = sizeof(ace_everyone);
         acl->ace.Mask = FILE_ALL_ACCESS;
         acl->ace.Sid.Revision = 1;

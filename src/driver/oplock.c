@@ -15,7 +15,7 @@
 #include "winext4.h"
 #include "ondisk.h"
 
-static bool has_oplocks(e4_fcb* fcb) { return fcb->inode && !fcb->is_dir && !fcb->is_volume; }
+static bool has_oplocks(e4_fcb* fcb) { return (fcb->inode || fcb->base) && !fcb->is_dir && !fcb->is_volume; }
 
 void e4_fast_io_update(e4_fcb* fcb) {
     fcb->header.IsFastIoPossible = !FsRtlOplockIsFastIoPossible(&fcb->oplock)         ? FastIoIsNotPossible
@@ -72,7 +72,7 @@ NTSTATUS e4_oplock_fsctl(e4_fcb* fcb, PIRP Irp) {
     bool request = true, handle = false;
     NTSTATUS Status;
 
-    if (!has_oplocks(fcb) || (fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
+    if (!has_oplocks(fcb) || (!fcb->base && (fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG))
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     switch (code) {
     case FSCTL_REQUEST_OPLOCK:

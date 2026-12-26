@@ -8,10 +8,11 @@
 #include "ondisk.h"
 
 
+/* (a named stream is only read, written and asked for by IRP) */
 static e4_fcb* fast_fcb(PFILE_OBJECT fo) {
     e4_fcb* fcb = fo ? fo->FsContext : NULL;
 
-    if (!fcb || fcb->type != E4_NODE_FCB || (fcb->vcb->flags & VCB_DISMOUNTED))
+    if (!fcb || fcb->type != E4_NODE_FCB || fcb->base || (fcb->vcb->flags & VCB_DISMOUNTED))
         return NULL;
     return fcb;
 }
@@ -307,7 +308,7 @@ NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp) {
     NTSTATUS Status;
 
     UNREFERENCED_PARAMETER(vcb);
-    if (!fcb || fcb->type != E4_NODE_FCB || !fcb->inode || fcb->is_dir)
+    if (!fcb || fcb->type != E4_NODE_FCB || !e4_file_of(fcb)->inode || fcb->is_dir)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (sl->MinorFunction == IRP_MN_LOCK) {
         Status = e4_oplock_wait(fcb, Irp);

@@ -121,6 +121,7 @@ static e4_fcb* fcb_alloc(e4_vcb* vcb) {
     FsRtlInitializeFileLock(&fcb->lock, NULL, NULL);
     FsRtlInitializeOplock(&fcb->oplock);
     InitializeListHead(&fcb->list);
+    InitializeListHead(&fcb->streams);
     InitializeListHead(&fcb->hash_list);
     return fcb;
 }
@@ -315,6 +316,86 @@ NTSTATUS e4_fcb_volume(e4_vcb* vcb, e4_fcb** out) {
     return STATUS_SUCCESS;
 }
 
+static bool same_stream(const e4_stream_name* a, const e4_stream_name* b) {
+    return a->len == b->len && RtlEqualMemory(a->name, b->name, a->len);
+}
+
+/* the FCB of a file's stream, if it's in use; vcb->resource held */
+static e4_fcb* find_stream(e4_fcb* file, const e4_stream_name* stream) {
+    LIST_ENTRY* le;
+
+    for (le = file->streams.Flink; le != &file->streams; le = le->Flink) {
+        e4_fcb* fcb = CONTAINING_RECORD(le, e4_fcb, streams);
+
+        if (!fcb->deleted && same_stream(&fcb->stream, stream))
+            return fcb;
+    }
+    return NULL;
+}
+
+/* the FCB of a file's named stream, referenced; the file's main held exclusively */
+NTSTATUS e4_fcb_stream(e4_fcb* file, const e4_stream_name* stream, e4_fcb** out) {
+    e4_vcb* vcb = file->vcb;
+    e4_fcb* fcb;
+
+    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
+    fcb = find_stream(file, stream);
+    if (fcb)
+        fcb->refs++;
+    else {
+        fcb = fcb_alloc(vcb);
+        if (fcb) {
+            fcb->base = file;
+            file->refs++;
+            fcb->stream = *stream;
+            fcb->header.IsFastIoPossible = FastIoIsNotPossible;
+            e4_fcb_set_size(fcb, NULL, stream->size);
+            InsertTailList(&vcb->fcbs, &fcb->list);
+            InsertTailList(&file->streams, &fcb->streams);
+        }
+    }
+    ExReleaseResourceLite(&vcb->resource);
+    *out = fcb;
+    return fcb ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+/* the stream goes: false if somebody has it open, who then keeps it unless there's no mercy */
+bool e4_fcb_forget_stream(e4_fcb* file, const e4_stream_name* stream, bool even_open) {
+    e4_fcb* fcb;
+    bool open;
+
+    ExAcquireResourceExclusiveLite(&file->vcb->resource, TRUE);
+    fcb = find_stream(file, stream);
+    open = fcb && fcb->handles;
+    if (fcb && (!open || even_open))
+        fcb->deleted = true;    /* (its name is free now) */
+    ExReleaseResourceLite(&file->vcb->resource);
+    return !open;
+}
+
+void e4_fcb_rename_stream(e4_fcb* fcb, const e4_stream_name* to) {
+    ExAcquireResourceExclusiveLite(&fcb->vcb->resource, TRUE);
+    fcb->stream = *to;
+    ExReleaseResourceLite(&fcb->vcb->resource);
+}
+
+/* whether a named stream is open to somebody who doesn't share its deletion: the file goes with all its streams */
+bool e4_fcb_streams_refuse_delete(e4_fcb* file) {
+    bool refused = false;
+    LIST_ENTRY* le;
+
+    if (!file->stream_handles)
+        return false;
+    ExAcquireResourceSharedLite(&file->vcb->resource, TRUE);
+    for (le = file->streams.Flink; le != &file->streams; le = le->Flink) {
+        const SHARE_ACCESS* share = &CONTAINING_RECORD(le, e4_fcb, streams)->share;
+
+        refused = refused || share->SharedDelete < share->OpenCount;
+    }
+    ExReleaseResourceLite(&file->vcb->resource);
+    return refused;
+}
+
 void e4_fcb_ref(e4_fcb* fcb) {
     ExAcquireResourceExclusiveLite(&fcb->vcb->resource, TRUE);
     fcb->refs++;
@@ -323,19 +404,25 @@ void e4_fcb_ref(e4_fcb* fcb) {
 
 void e4_fcb_put(e4_fcb* fcb) {
     e4_vcb* vcb = fcb->vcb;
+    e4_fcb* file = fcb->base;
     bool last;
 
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     last = --fcb->refs == 0;
     if (last) {
         RemoveEntryList(&fcb->list);
+        if (file)
+            RemoveEntryList(&fcb->streams);
         ExAcquirePushLockExclusiveEx(&vcb->fcb_hash_lock, 0);
         RemoveEntryList(&fcb->hash_list);
         ExReleasePushLockExclusiveEx(&vcb->fcb_hash_lock, 0);
     }
     ExReleaseResourceLite(&vcb->resource);
-    if (last)
+    if (last) {
         fcb_free(fcb);
+        if (file)
+            e4_fcb_put(file);
+    }
 }
 
 void e4_fcb_each(e4_vcb* vcb, bool (*want)(e4_fcb* fcb), void (*fn)(e4_fcb* fcb, void* ctx), void* ctx) {
@@ -419,6 +506,7 @@ void e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb) {
     e4_vcb* vcb = fcb->vcb;
     ccb->vcb = vcb;
     ccb->fcb = fcb;
+    e4_note_directory(e4_file_of(fcb), ccb->parent);
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     InsertTailList(&vcb->ccbs, &ccb->list);
     ExReleaseResourceLite(&vcb->resource);

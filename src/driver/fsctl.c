@@ -38,6 +38,7 @@ static NTSTATUS neither_out(PIRP Irp, void* user, const void* data, ULONG len) {
 }
 
 static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* info) {
+    struct e4_inode* in = e4_file_of(fcb)->inode;
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     ULONG inlen = sl->Parameters.FileSystemControl.InputBufferLength;
     ULONG outlen = min(sl->Parameters.FileSystemControl.OutputBufferLength, MAX_RANGES_OUT);
@@ -65,7 +66,7 @@ static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* 
 
     /* written, but still without blocks (in ext2/3's block maps, and through a mapping): not
      * holes for whoever copies only what this returns */
-    if (!(vcb->flags & VCB_READONLY) && fcb->alloc_valid_end < (uint64_t)fcb->header.FileSize.QuadPart) {
+    if (!(vcb->flags & VCB_READONLY) && !fcb->base && fcb->alloc_valid_end < (uint64_t)fcb->header.FileSize.QuadPart) {
         Status = e4_flush_file(fcb);
         if (!NT_SUCCESS(Status)) {
             e4_free(out);
@@ -77,9 +78,9 @@ static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* 
     end = min(size, start + (uint64_t)q.Length.QuadPart);
     Status = STATUS_SUCCESS;
 
-    e4_ilock_shared(fcb->inode);
-    if (e4_read_needs_core(fcb->inode)) {
-        /* inline data: all of it is "allocated" */
+    e4_ilock_shared(in);
+    if (fcb->base || e4_read_needs_core(in)) {
+        /* inline data, or a named stream: all of it is "allocated" */
         if (start < end) {
             out[0].FileOffset.QuadPart = (LONGLONG)start;
             out[0].Length.QuadPart = (LONGLONG)(end - start);
@@ -94,7 +95,7 @@ static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* 
 
             if (lblk > 0xFFFFFFFFULL)
                 break;
-            err = e4_bmap(fcb->inode, (uint32_t)lblk, (uint32_t)min(0xFFFFFFFFULL - lblk, (end - pos + bs - 1) / bs), &m);
+            err = e4_bmap(in, (uint32_t)lblk, (uint32_t)min(0xFFFFFFFFULL - lblk, (end - pos + bs - 1) / bs), &m);
             if (err || m.len == 0)
                 break;
             a = max(start, (uint64_t)m.lblk * bs);
@@ -114,7 +115,7 @@ static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* 
             pos = ((uint64_t)m.lblk + m.len) * bs;
         }
     }
-    e4_iunlock(fcb->inode);
+    e4_iunlock(in);
 
     if (err)
         Status = e4_status(err);
@@ -216,6 +217,8 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
         return STATUS_INVALID_PARAMETER;
     if (z->FileOffset.QuadPart < 0 || z->BeyondFinalZero.QuadPart < z->FileOffset.QuadPart)
         return STATUS_INVALID_PARAMETER;
+    if (fcb->base)
+        return e4_stream_zero(fcb, Irp, (uint64_t)z->FileOffset.QuadPart, (uint64_t)z->BeyondFinalZero.QuadPart);
     if (fcb->is_dir || (fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
         return STATUS_INVALID_PARAMETER;
     if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
@@ -287,16 +290,18 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
 
     switch (code) {
     case FSCTL_GET_REPARSE_POINT:
-        if (!fcb->inode)
+        if (!e4_file_of(fcb)->inode)
             return e4_complete(Irp, STATUS_NOT_A_REPARSE_POINT, 0);
-        Status = e4_get_reparse(fcb, Irp, Irp->AssociatedIrp.SystemBuffer, outlen, &info);
+        Status = e4_get_reparse(e4_file_of(fcb), Irp, Irp->AssociatedIrp.SystemBuffer, outlen, &info);
         break;
     case FSCTL_QUERY_ALLOCATED_RANGES:
-        if (!fcb->inode)
+        if (!e4_file_of(fcb)->inode)
             return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
         Status = allocated_ranges(vcb, fcb, Irp, &info);
         break;
     case FSCTL_GET_RETRIEVAL_POINTERS:
+        if (fcb->base)  /* (a small file's data has no clusters on NTFS either) */
+            return e4_complete(Irp, STATUS_END_OF_FILE, 0);
         if (!fcb->inode)
             return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
         Status = retrieval_pointers(vcb, fcb, Irp, &info);
@@ -333,6 +338,8 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
         /* every ext4 file can have holes */
         if (vcb->flags & VCB_READONLY)
             Status = STATUS_MEDIA_WRITE_PROTECTED;
+        else if (fcb->base)     /* (it has no holes, whatever it is called) */
+            Status = STATUS_SUCCESS;
         else if (fcb->is_dir || !fcb->inode)
             Status = STATUS_INVALID_PARAMETER;
         else {
@@ -355,7 +362,7 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
         break;
     case FSCTL_SET_ZERO_DATA:
         Status = (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED
-                 : !fcb->inode                   ? STATUS_INVALID_PARAMETER
+                 : !e4_file_of(fcb)->inode       ? STATUS_INVALID_PARAMETER
                                                  : zero_data(fcb, Irp);
         break;
     case FSCTL_MARK_HANDLE:
