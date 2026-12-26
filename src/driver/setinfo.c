@@ -72,7 +72,7 @@ static NTSTATUS set_basic(e4_fcb* fcb, e4_ccb* ccb, const FILE_BASIC_INFORMATION
     int err;
 
     RtlZeroMemory(&sa, sizeof(sa));
-    if ((b->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !fcb->is_dir)
+    if ((b->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !fcb->is_dir && !fcb->leads_to_folder)
         return STATUS_INVALID_PARAMETER;
     if ((b->FileAttributes & FILE_ATTRIBUTE_TEMPORARY) && fcb->is_dir)
         return STATUS_INVALID_PARAMETER;

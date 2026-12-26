@@ -10,6 +10,9 @@
 
 #define MAX_NAME_UNITS 256
 
+/* symlinks in one answer: with more of them it ends */
+#define MAX_LINKS 64
+
 struct fill_ctx {
     e4_vcb* vcb;
     e4_fcb* dir;
@@ -27,6 +30,11 @@ struct fill_ctx {
     NTSTATUS fault;         /* an exception caught in fill (the walk stopped there) */
     WCHAR* name;            /* MAX_NAME_UNITS */
     UNICODE_STRING upat;    /* upcased pattern */
+    struct {
+        uint32_t ino;
+        ULONG at;           /* the entry */
+    } links[MAX_LINKS];     /* symlinks: whether they lead to folders is found out when no lock is held any more */
+    ULONG link_count;
 };
 
 static ULONG fixed_size(FILE_INFORMATION_CLASS cls) {
@@ -64,6 +72,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
                    c->cls == FileBothDirectoryInformation || c->cls == FileIdBothDirectoryInformation ||
                    c->cls == FileIdExtdDirectoryInformation || c->cls == FileIdExtdBothDirectoryInformation;
     bool dotdot = len == 2 && name[0] == '.' && name[1] == '.';
+    bool leads_somewhere = false;
     uint64_t space = 0;
     uint8_t* e;
     int n;
@@ -105,7 +114,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
 
             /* a cached inode without xattrs (the usual case) needs no reference */
             if (!e4_cached_attr(c->vcb->fs, ino, &a, &open_size, &xattrs) ||
-                (xattrs && want_ea && !a.encrypted && !e4_reparse_tag(a.mode))) {
+                (xattrs && want_ea && !a.encrypted && !e4_reparse_tag(&a))) {
                 err = e4_iget(c->vcb->fs, ino, &in);
                 if (err == E4_ERR_NOMEM)
                     return err; /* (the next call starts with this entry) */
@@ -117,7 +126,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
                 }
                 e4_getattr(in, &a);
                 open_size = e4_open_size(in);
-                if (want_ea && !e4_reparse_tag(a.mode)) {
+                if (want_ea && !e4_reparse_tag(&a)) {
                     /* waiting for a child's lock is fine (whoever has it doesn't wait for its
                      * directory's), for the parent's it isn't: a removal of this directory
                      * has it and waits for ours */
@@ -135,9 +144,14 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
         }
         attrs = e4_file_attributes(&a, e4_is_dot_name(us.Buffer, us.Length / sizeof(WCHAR)));
         space = e4_shown_space(c->vcb, &a, a.size);
-        tag = e4_reparse_tag(a.mode);
+        tag = e4_reparse_tag(&a);
     }
 
+    if (tag == IO_REPARSE_TAG_SYMLINK && !a.reparse && !e4_is_folder_link(&a)) {
+        if (c->link_count == MAX_LINKS)
+            return 1;       /* next time */
+        leads_somewhere = true;
+    }
     start = c->count ? (c->used + 7) & ~7UL : 0;
     size = fixed + us.Length;
     if (start > c->len || c->len - start < size) {
@@ -229,6 +243,10 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
 
     if (c->count)
         *(ULONG*)(c->buf + c->last) = start - c->last;     /* NextEntryOffset */
+    if (leads_somewhere) {
+        c->links[c->link_count].ino = ino;
+        c->links[c->link_count++].at = start;
+    }
     c->last = start;
     c->used = start + size;
     c->count++;
@@ -266,6 +284,29 @@ static NTSTATUS set_pattern(e4_ccb* ccb, PUNICODE_STRING pat) {
     ccb->pattern.Length = ccb->pattern.MaximumLength = pat->Length;
     RtlUpcaseUnicodeString(&ccb->pattern, pat, FALSE);
     return STATUS_SUCCESS;
+}
+
+/* symlinks to folders are folders for Windows. No lock is held: where they lead can be anywhere */
+static NTSTATUS mark_folder_links(struct fill_ctx* c) {
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    for (ULONG i = 0; i < c->link_count && NT_SUCCESS(Status); i++) {
+        struct e4_inode* in;
+        bool folder;
+
+        if (e4_iget(c->vcb->fs, c->links[i].ino, &in))
+            continue;
+        folder = e4_link_is_folder(c->vcb, c->dir->ino, in);
+        e4_iput(in);
+        if (!folder)
+            continue;
+        __try {
+            ((FILE_DIRECTORY_INFORMATION*)(c->buf + c->links[i].at))->FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            Status = GetExceptionCode();
+        }
+    }
+    return Status;
 }
 
 static NTSTATUS query_directory(e4_vcb* vcb, PIRP Irp) {
@@ -358,6 +399,8 @@ static NTSTATUS query_directory(e4_vcb* vcb, PIRP Irp) {
 
 out:
     ExReleaseResourceLite(&fcb->main);
+    if (c.link_count && NT_SUCCESS(Status))
+        Status = mark_folder_links(&c);
     return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? c.used : 0);
 }
 

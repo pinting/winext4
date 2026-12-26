@@ -1004,8 +1004,7 @@ int e4_xattr_set(struct e4_inode *in, int index, const char *name, unsigned len,
             return err;
         err = commit_change(in, c);
     } while (e4_retry_nospc(in->fs, err, &nospc_retried));
-    if (index == E4_XATTR_INDEX_USER)
-        e4_dos_load(in);
+    e4_windows_load(in);
     return err;
 }
 
@@ -1027,8 +1026,7 @@ int e4_xattr_rename(struct e4_inode *in, int index, const char *name, unsigned l
             return err;
         err = commit_change(in, c);
     } while (e4_retry_nospc(in->fs, err, &nospc_retried));
-    if (index == E4_XATTR_INDEX_USER)
-        e4_dos_load(in);
+    e4_windows_load(in);
     return err;
 }
 
@@ -1061,23 +1059,52 @@ static uint32_t parse_dos(const uint8_t *text, uint32_t len) {
     return value | E4_DOS_KEPT;
 }
 
-static int find_dos(void *ctx, struct e4_inode *in, const struct xregion *r, const struct e4_xattr_entry *e) {
-    (void)in;
-    if (e->e_name_index != E4_XATTR_INDEX_USER || e->e_name_len != DOS_NAME_LEN ||
-        e4_memcmp(e->e_name, dos_name, DOS_NAME_LEN))
-        return 0;
-    if (!e->e_value_inum)   /* (nobody puts ten bytes in an inode of their own) */
-        *(uint32_t *)ctx = parse_dos(r->vbase + e->e_value_offs, e->e_value_size);
-    return 1;
+struct windows_values {
+    uint32_t dos, reparse;
+    bool elsewhere;             /* the reparse point is in an inode of its own */
+};
+
+static int dos_index(const struct e4_inode *in) {
+    return e4_is_reg(in) || e4_is_dir(in) ? E4_XATTR_INDEX_USER : E4_XATTR_INDEX_TRUSTED;
 }
 
-void e4_dos_load(struct e4_inode *in) {
-    uint32_t dos = 0;
+static bool is_called(const struct e4_xattr_entry *e, int index, const char *name, unsigned len) {
+    return e->e_name_index == index && e->e_name_len == len && !e4_memcmp(e->e_name, name, len);
+}
 
-    /* (what can't be read has no attributes: whoever asks for its xattrs hears of the error) */
+static int find_windows(void *ctx, struct e4_inode *in, const struct xregion *r, const struct e4_xattr_entry *e) {
+    struct windows_values *v = ctx;
+    const uint8_t *value = r->vbase + e->e_value_offs;
+
+    if (is_called(e, dos_index(in), dos_name, DOS_NAME_LEN)) {
+        if (!e->e_value_inum)   /* (nobody puts ten bytes in an inode of their own) */
+            v->dos = parse_dos(value, e->e_value_size);
+    } else if (is_called(e, E4_XATTR_INDEX_USER, E4_XATTR_REPARSE, sizeof(E4_XATTR_REPARSE) - 1) && e->e_value_size >= 8) {
+        if (e->e_value_inum)
+            v->elsewhere = true;
+        else
+            v->reparse = e4_le32(value);
+    }
+    return 0;
+}
+
+void e4_windows_load(struct e4_inode *in) {
+    struct windows_values v = {0};
+
+    /* (what can't be read has none: whoever asks for its xattrs hears of the error) */
     if (!e4_xattr_none(in))
-        walk(in, find_dos, &dos);
-    in->dos = dos;
+        walk(in, find_windows, &v);
+    if (v.elsewhere) {
+        uint8_t *value = e4_os_alloc(E4_REPARSE_MAX);
+        size_t size;
+
+        if (value && !e4_xattr_get(in, E4_XATTR_INDEX_USER, E4_XATTR_REPARSE, sizeof(E4_XATTR_REPARSE) - 1, value,
+                                   E4_REPARSE_MAX, &size))
+            v.reparse = e4_le32(value);
+        e4_os_free(value);
+    }
+    in->dos = v.dos;
+    in->reparse = e4_is_reg(in) || e4_is_dir(in) ? v.reparse : 0;
 }
 
 int e4_dos_set(struct e4_inode *in, uint32_t dos) {
@@ -1088,14 +1115,14 @@ int e4_dos_set(struct e4_inode *in, uint32_t dos) {
     int shift = 28;
 
     if (!(dos & E4_DOS_KEPT)) {
-        int err = e4_xattr_set(in, E4_XATTR_INDEX_USER, dos_name, DOS_NAME_LEN, NULL, 0, 0);
+        int err = e4_xattr_set(in, dos_index(in), dos_name, DOS_NAME_LEN, NULL, 0, 0);
         return err == E4_ERR_NODATA ? 0 : err;
     }
     while (shift > 0 && !(value >> shift))
         shift -= 4;
     for (; shift >= 0; shift -= 4)
         text[len++] = digits[(value >> shift) & 15];
-    return e4_xattr_set(in, E4_XATTR_INDEX_USER, dos_name, DOS_NAME_LEN, text, len, 0);
+    return e4_xattr_set(in, dos_index(in), dos_name, DOS_NAME_LEN, text, len, 0);
 }
 
 int e4_xattr_delete_inode(struct e4_tx *h, struct e4_inode *in) {

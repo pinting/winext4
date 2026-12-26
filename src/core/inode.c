@@ -127,7 +127,7 @@ static int load(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode **o
     err = check_inode(fs, in, orphan);
     if (err)
         goto fail;
-    e4_dos_load(in);
+    e4_windows_load(in);
     *out = in;
     return 0;
 fail:
@@ -436,6 +436,7 @@ void e4_getattr(struct e4_inode *in, struct e4_attr *a) {
     }
     a->encrypted = in->flags & E4_ENCRYPT_FL;
     a->dos = in->dos;
+    a->reparse = in->reparse;
 }
 
 void e4_set_open_size(struct e4_inode *in, int64_t size) { *(volatile int64_t *)&in->open_size = size; }

@@ -308,6 +308,7 @@ typedef struct e4_fcb {
                                          * cached data isn't written yet) */
     ULONG attributes;                   /* FILE_ATTRIBUTE_* */
     bool is_dir, is_volume;
+    bool leads_to_folder;               /* a symlink that is one to a folder for Windows: a folder is what it looks like */
     /* FSCTL_SET_SPARSE or holes on disk. The attribute (e4_is_sparse) is for the first alone: any file made
      * longer has holes, and Windows won't attach a virtual disk whose file is "sparse" */
     bool sparse;
@@ -344,6 +345,7 @@ typedef struct e4_ccb {
     e4_vcb* vcb;
     e4_fcb* fcb;
     UNICODE_STRING name;                /* path from the root, \-separated, leading \ (name_lock) */
+    ACCESS_MASK granted;                /* what it was opened for */
     bool dot_name;                      /* its last component starts with a dot: hidden */
     uint32_t parent;                    /* the directory of the name opened (0: unknown) */
     UCHAR name8_len;
@@ -386,7 +388,8 @@ LONGLONG e4_fcb_mtime(e4_fcb* fcb);
 LONGLONG e4_fcb_ctime(e4_fcb* fcb);
 
 /* attrib.c; dot: the name starts with a dot (hidden, unless the file has attributes of its own) */
-ULONG e4_reparse_tag(uint16_t mode);
+ULONG e4_reparse_tag(const struct e4_attr* a);
+bool e4_is_folder_link(const struct e4_attr* a);
 bool e4_is_dot_name(const WCHAR* name, ULONG chars);
 bool e4_is_sparse(const struct e4_attr* a);
 bool e4_is_readonly(const struct e4_attr* a);
@@ -512,7 +515,6 @@ NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit);
 NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write);
 void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action);
 NTSTATUS e4_apply_eas(e4_fcb* fcb, const FILE_FULL_EA_INFORMATION* eas, ULONG len);
-NTSTATUS e4_set_symlink(e4_fcb* fcb, e4_ccb* ccb, const void* rp, ULONG len);
 bool e4_removable_refused(PDEVICE_OBJECT dev, PFILE_OBJECT fo);
 void e4_vcb_label_changed(e4_vcb* vcb);
 void e4_tick_start(void);
@@ -550,7 +552,10 @@ NTSTATUS e4_oplock_fsctl(e4_fcb* fcb, PIRP Irp);
 NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_fsd_pnp(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_get_reparse(e4_fcb* fcb, PIRP Irp, void* out, ULONG outlen, ULONG_PTR* written);
-NTSTATUS e4_build_symlink_reparse(e4_fcb* fcb, void** out, ULONG* outlen);
+NTSTATUS e4_build_reparse(e4_fcb* fcb, void** out, ULONG* outlen);
+NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len);
+NTSTATUS e4_delete_reparse(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len);
+bool e4_link_is_folder(e4_vcb* vcb, uint32_t dir, struct e4_inode* link);
 void e4_fastio_init(void);
 NTSTATUS e4_section_init(PDRIVER_OBJECT DriverObject);
 BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni, PDEVICE_OBJECT dev);

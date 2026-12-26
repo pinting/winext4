@@ -171,6 +171,7 @@ struct e4_attr {
     uint32_t rdev_major, rdev_minor;    /* character and block devices */
     bool encrypted;         /* no access to contents or names */
     uint32_t dos;           /* E4_DOS_KEPT and Windows' attributes, if the file has some of its own */
+    uint32_t reparse;       /* the tag of the reparse point that is kept in E4_XATTR_REPARSE, or 0 */
 };
 
 int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out);
@@ -342,10 +343,16 @@ int e4_xattr_get(struct e4_inode *inode, int index, const char *name, unsigned l
                  size_t *vlen);
 
 /* Windows' attributes (hidden, system, ...), which ext4 has no place for: Samba's extended attribute
- * user.DOSATTRIB keeps them, as text ("0x22"). Changing them needs the inode's lock exclusively;
+ * user.DOSATTRIB keeps them, as text ("0x22"), or trusted.DOSATTRIB for links, which can't have the other for Linux. Changing them needs the inode's lock exclusively;
  * dos without E4_DOS_KEPT: the file has none of its own any more. */
 #define E4_DOS_KEPT 0x80000000u
 int e4_dos_set(struct e4_inode *inode, uint32_t dos);
+
+/* A file's or directory's reparse point (junctions, ...), whole and as Windows has it, is in this attribute of
+ * E4_XATTR_INDEX_USER, as Samba keeps it: use e4_xattr_get and e4_xattr_set. (What Linux has an inode type for is
+ * one of that type.) */
+#define E4_XATTR_REPARSE "SmbReparse"
+#define E4_REPARSE_MAX 16384
 
 /* ------------------------------------------------------------------------
  * Names (name.c): the name policy shared with the FSD

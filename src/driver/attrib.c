@@ -5,7 +5,8 @@
  *
  * ext4 has a place only for "read-only": a file nobody may write to. The other attributes are kept in the
  * extended attribute user.DOSATTRIB (core: e4_attr.dos), as Samba does, but only if they aren't those that
- * a file has by itself: "archive" for files, "hidden" for names with a dot in front. */
+ * a file has by itself: "archive" for files, "hidden" for names with a dot in front. A symlink that was made
+ * for a folder has "directory" there. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -24,15 +25,20 @@
 
 static bool is_type(const struct e4_attr* a, unsigned type) { return (a->mode & E4_S_IFMT) == type; }
 
-ULONG e4_reparse_tag(uint16_t mode) {
-    switch (mode & E4_S_IFMT) {
+ULONG e4_reparse_tag(const struct e4_attr* a) {
+    switch (a->mode & E4_S_IFMT) {
     case E4_S_IFLNK: return IO_REPARSE_TAG_SYMLINK;
     case E4_S_IFIFO: return 0x80000024;     /* IO_REPARSE_TAG_LX_FIFO */
     case E4_S_IFCHR: return 0x80000025;     /* IO_REPARSE_TAG_LX_CHR */
     case E4_S_IFBLK: return 0x80000026;     /* IO_REPARSE_TAG_LX_BLK */
     case E4_S_IFSOCK: return 0x80000023;    /* IO_REPARSE_TAG_AF_UNIX */
-    default: return 0;
+    default: return a->reparse;
     }
+}
+
+/* A symlink that Windows was told leads to a folder. Of others it's found out where they lead (e4_link_is_folder). */
+bool e4_is_folder_link(const struct e4_attr* a) {
+    return is_type(a, E4_S_IFLNK) && (a->dos & E4_DOS_KEPT) && (a->dos & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 /* whether a name (its last component) starts with a dot */
@@ -63,9 +69,9 @@ ULONG e4_file_attributes(const struct e4_attr* a, bool dot) {
     if (a->ino == E4_ROOT_INO)
         dot = false;
     r = a->dos & E4_DOS_KEPT ? a->dos & (is_type(a, E4_S_IFDIR) ? KEPT_OF_ALL : KEPT_OF_FILES) : own_attributes(a, dot);
-    if (is_type(a, E4_S_IFDIR))
+    if (is_type(a, E4_S_IFDIR) || e4_is_folder_link(a))
         r |= FILE_ATTRIBUTE_DIRECTORY;
-    if (e4_reparse_tag(a->mode))
+    if (e4_reparse_tag(a))
         r |= FILE_ATTRIBUTE_REPARSE_POINT;
     if (e4_is_readonly(a) && a->ino != E4_ROOT_INO)
         r |= FILE_ATTRIBUTE_READONLY;
@@ -77,6 +83,8 @@ ULONG e4_file_attributes(const struct e4_attr* a, bool dot) {
 ULONG e4_fcb_attributes(e4_fcb* fcb, e4_ccb* ccb) {
     ULONG attributes = fcb->is_volume ? FILE_ATTRIBUTE_NORMAL : e4_file_attributes(&fcb->attr, ccb && ccb->dot_name);
 
+    if (fcb->leads_to_folder)
+        attributes |= FILE_ATTRIBUTE_DIRECTORY;
     if (ccb && ccb->fcb && ccb->fcb->base)
         attributes &= ~FILE_ATTRIBUTE_DIRECTORY;    /* (a folder's stream is data) */
     return attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
@@ -120,15 +128,17 @@ ULONG e4_new_attributes(const struct e4_attr* dir, bool is_dir, bool dot, ULONG 
 }
 
 /* keeps the wanted attributes (all of them, but for "read-only", which a file has in its mode); main held
- * exclusively. Links and special files can't have any: Linux doesn't let anybody see theirs. */
+ * exclusively. Special files can't have any. */
 NTSTATUS e4_keep_attributes(e4_fcb* fcb, bool dot, ULONG want) {
     const struct e4_attr* a = &fcb->attr;
     ULONG kept_of = fcb->is_dir ? KEPT_OF_DIRS : KEPT_OF_FILES | FILE_ATTRIBUTE_SPARSE_FILE;
     uint32_t keep = want & kept_of;
     int err;
 
-    if (!fcb->is_dir && !is_type(a, E4_S_IFREG))
+    if (!fcb->is_dir && !is_type(a, E4_S_IFREG) && !is_type(a, E4_S_IFLNK))
         return STATUS_SUCCESS;
+    if (e4_is_folder_link(a))
+        keep |= FILE_ATTRIBUTE_DIRECTORY;
     if (keep != own_attributes(a, dot && fcb->ino != E4_ROOT_INO))
         keep |= E4_DOS_KEPT;
     else
@@ -146,7 +156,7 @@ NTSTATUS e4_keep_attributes(e4_fcb* fcb, bool dot, ULONG want) {
 void e4_keep_archive(e4_fcb* fcb, bool dot) {
     ULONG now = e4_file_attributes(&fcb->attr, dot);
 
-    if (!fcb->is_dir && !(now & FILE_ATTRIBUTE_ARCHIVE))
+    if (!fcb->is_dir && !(now & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_DIRECTORY)))
         e4_keep_attributes(fcb, dot, now | FILE_ATTRIBUTE_ARCHIVE);
 }
 

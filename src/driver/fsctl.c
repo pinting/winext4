@@ -323,16 +323,22 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
             Status = STATUS_INVALID_PARAMETER;
         else {
             ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-            Status = e4_set_symlink(fcb, sl->FileObject->FsContext2, Irp->AssociatedIrp.SystemBuffer,
+            Status = e4_set_reparse(fcb, ccb, Irp->AssociatedIrp.SystemBuffer,
                                     sl->Parameters.FileSystemControl.InputBufferLength);
             ExReleaseResourceLite(&fcb->main);
         }
         break;
     case FSCTL_DELETE_REPARSE_POINT:
-        /* a symlink can't become a plain file again (delete it instead) */
-        Status = (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED
-                 : (fcb->inode && e4_reparse_tag(fcb->attr.mode)) ? STATUS_NOT_SUPPORTED
-                                                                  : STATUS_NOT_A_REPARSE_POINT;
+        if (vcb->flags & VCB_READONLY)
+            Status = STATUS_MEDIA_WRITE_PROTECTED;
+        else if (!fcb->inode || !ccb)
+            Status = STATUS_NOT_A_REPARSE_POINT;
+        else {
+            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+            Status = e4_delete_reparse(fcb, ccb, Irp->AssociatedIrp.SystemBuffer,
+                                       sl->Parameters.FileSystemControl.InputBufferLength);
+            ExReleaseResourceLite(&fcb->main);
+        }
         break;
     case FSCTL_SET_SPARSE:
         /* every ext4 file can have holes */

@@ -74,7 +74,7 @@ static BOOLEAN __stdcall fast_query_standard(PFILE_OBJECT fo, BOOLEAN wait, PFIL
     }
     s->NumberOfLinks = e4_fcb_links(fcb);
     s->DeletePending = fcb->delete_pending;
-    s->Directory = fcb->is_dir;
+    s->Directory = fcb->is_dir || fcb->leads_to_folder;
     ExReleaseResourceLite(&fcb->main);
     FsRtlExitFileSystem();
     iosb->Status = STATUS_SUCCESS;

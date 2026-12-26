@@ -42,7 +42,7 @@ static void fill_standard(e4_fcb* fcb, FILE_STANDARD_INFORMATION* s) {
     }
     s->NumberOfLinks = e4_fcb_links(e4_file_of(fcb));
     s->DeletePending = fcb->delete_pending;
-    s->Directory = fcb->is_dir;
+    s->Directory = fcb->is_dir || fcb->leads_to_folder;
 }
 
 static void fill_stat(e4_fcb* fcb, e4_ccb* ccb, E4_FILE_STAT_INFORMATION* s) {
@@ -61,7 +61,7 @@ static void fill_stat(e4_fcb* fcb, e4_ccb* ccb, E4_FILE_STAT_INFORMATION* s) {
     s->AllocationSize = st.AllocationSize;
     s->EndOfFile = st.EndOfFile;
     s->FileAttributes = b.FileAttributes;
-    s->ReparseTag = fcb->inode ? e4_reparse_tag(fcb->attr.mode) : 0;
+    s->ReparseTag = fcb->inode ? e4_reparse_tag(&fcb->attr) : 0;
     s->NumberOfLinks = st.NumberOfLinks;
     s->EffectiveAccess = (fcb->vcb->flags & VCB_READONLY) ? (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE) : FILE_ALL_ACCESS;
 }
@@ -223,7 +223,7 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
             break;
         }
         t->FileAttributes = e4_fcb_attributes(file, ccb);
-        t->ReparseTag = file->inode ? e4_reparse_tag(file->attr.mode) : 0;
+        t->ReparseTag = file->inode ? e4_reparse_tag(&file->attr) : 0;
         used = sizeof(*t);
         break;
     }
@@ -239,7 +239,7 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
         }
         l->NumberOfAccessibleLinks = l->TotalNumberOfLinks = e4_fcb_links(file);
         l->DeletePending = fcb->delete_pending;
-        l->Directory = file->is_dir;
+        l->Directory = file->is_dir || file->leads_to_folder;
         used = sizeof(*l);
         break;
     }

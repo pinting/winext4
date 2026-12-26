@@ -186,6 +186,7 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
     /* FsRtl goes by the access asked for: one that empties the file writes, whatever it asks for */
     if (overwrite)
         sc->DesiredAccess |= FILE_WRITE_DATA;
+    ccb->granted = granted;
     Status = attach_file(r, fcb, ccb, granted, overwrite);
     sc->DesiredAccess = desired;
     return Status;
@@ -766,15 +767,15 @@ from_the_start:
             goto out;
 
         e4_getattr(cur, &a);
-        if (!last && (a.mode & E4_S_IFMT) == E4_S_IFLNK) {
-            /* a symlink on the way: the I/O manager reparses with the rest of the name */
+        if (!last && ((a.mode & E4_S_IFMT) == E4_S_IFLNK || a.reparse)) {
+            /* a symlink or junction on the way: the I/O manager reparses with the rest of the name */
             fcb = NULL;
             Status = e4_fcb_get(vcb, ino, &fcb);
             if (NT_SUCCESS(Status)) {
                 void* rp;
                 ULONG rplen;
 
-                Status = e4_build_symlink_reparse(fcb, &rp, &rplen);
+                Status = e4_build_reparse(fcb, &rp, &rplen);
                 e4_fcb_put(fcb);
                 fcb = NULL;
                 if (NT_SUCCESS(Status)) {
@@ -797,8 +798,8 @@ from_the_start:
 opened:
     e4_getattr(cur, &a);
     {
-        bool is_dir = (a.mode & E4_S_IFMT) == E4_S_IFDIR;
-        ULONG tag = e4_reparse_tag(a.mode);
+        bool is_dir = (a.mode & E4_S_IFMT) == E4_S_IFDIR, is_folder = is_dir;
+        ULONG tag = e4_reparse_tag(&a);
         ULONG_PTR result = FILE_OPENED;
 
         if (tag && !(r.options & FILE_OPEN_REPARSE_POINT)) {
@@ -808,7 +809,7 @@ opened:
             Status = e4_fcb_get(vcb, e4_ino(cur), &fcb);
             if (!NT_SUCCESS(Status))
                 goto out;
-            Status = e4_build_symlink_reparse(fcb, &rp, &rplen);
+            Status = e4_build_reparse(fcb, &rp, &rplen);
             e4_fcb_put(fcb);
             fcb = NULL;
             if (NT_SUCCESS(Status)) {
@@ -844,7 +845,10 @@ opened:
                 again = Status == STATUS_DELETE_PENDING && fcb->deleted;
             goto out;       /* (the stream has its own reference to the file) */
         }
-        if ((r.options & FILE_NON_DIRECTORY_FILE) && is_dir) {
+        /* a link to a folder is one itself, for who opens the link */
+        if ((a.mode & E4_S_IFMT) == E4_S_IFLNK)
+            is_folder = e4_is_folder_link(&a) || (parent && e4_link_is_folder(vcb, parent, cur));
+        if ((r.options & FILE_NON_DIRECTORY_FILE) && is_folder) {
             Status = STATUS_FILE_IS_A_DIRECTORY;
             goto out;
         }
@@ -852,7 +856,7 @@ opened:
             Status = refuse_to_create(vcb, e4_ino(cur));
             goto out;
         }
-        if ((trailing || (r.options & FILE_DIRECTORY_FILE)) && !is_dir) {
+        if ((trailing || (r.options & FILE_DIRECTORY_FILE)) && !is_folder) {
             Status = trailing ? STATUS_OBJECT_NAME_INVALID : STATUS_NOT_A_DIRECTORY;
             goto out;
         }
@@ -882,6 +886,7 @@ opened:
         Status = e4_fcb_get(vcb, e4_ino(cur), &fcb);
         if (!NT_SUCCESS(Status))
             goto out;
+        fcb->leads_to_folder = is_folder && !is_dir;
         if (r.options & FILE_DELETE_ON_CLOSE) {
             Status = check_delete_on_close(fcb);
             if (!NT_SUCCESS(Status))
@@ -1276,7 +1281,7 @@ BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni
         e4_iput(cur);
         cur = next;
         e4_getattr(cur, &a);
-        if (e4_reparse_tag(a.mode))
+        if (e4_reparse_tag(&a))
             goto out;
         pos = end + 1;
     }

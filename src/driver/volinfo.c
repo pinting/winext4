@@ -5,7 +5,19 @@
 
 #include "winext4.h"
 
-static const WCHAR fs_name[] = L"ext4";
+NTKERNELAPI PCHAR NTAPI PsGetProcessImageFileName(PEPROCESS Process);
+
+/* cmd.exe's mklink makes junctions only on volumes that are called NTFS ("Local NTFS volumes are required"), whatever
+ * they can do: it hears that name, and nobody else does */
+static PCWSTR name_for(PIRP Irp) {
+    PEPROCESS process = IoGetRequestorProcess(Irp);
+    ANSI_STRING cmd = RTL_CONSTANT_STRING("cmd.exe"), caller;
+
+    if (!process || Irp->RequestorMode == KernelMode)
+        return L"ext4";
+    RtlInitAnsiString(&caller, PsGetProcessImageFileName(process));
+    return RtlEqualString(&cmd, &caller, TRUE) ? L"NTFS" : L"ext4";
+}
 
 static NTSTATUS var_copy(void* dst, ULONG room, const void* src, ULONG bytes, ULONG* copied) {
     ULONG n = min(room, bytes) & ~1UL;
@@ -93,9 +105,9 @@ NTSTATUS e4_query_volume(e4_vcb* vcb, PIRP Irp) {
         if (vcb->flags & VCB_READONLY)
             a->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
         a->MaximumComponentNameLength = 255;
-        a->FileSystemNameLength = sizeof(fs_name) - sizeof(WCHAR);
-        Status = var_copy(a->FileSystemName, len - FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName), fs_name,
-                          sizeof(fs_name) - sizeof(WCHAR), &n);
+        a->FileSystemNameLength = 4 * sizeof(WCHAR);
+        Status = var_copy(a->FileSystemName, len - FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName),
+                          name_for(Irp), 4 * sizeof(WCHAR), &n);
         used = FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName) + n;
         break;
     }
