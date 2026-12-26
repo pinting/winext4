@@ -63,6 +63,8 @@ WinExt4 draws on.
 
 ## Limitations
 
+* Volumes on USB and other removable disks aren't mounted unless you allow them with
+  `--allow-removable` when installing. If such a disk is pulled out, what isn't written yet is lost.
 * While hibernation is on (Windows' default on most machines), volumes are mounted read-only. Linux
   can change a volume while Windows is off and Windows must not go on with what it remembered. Turn
   off hibernation and Fast Startup with `powercfg /h off`, then restart or run
