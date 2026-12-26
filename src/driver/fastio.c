@@ -7,7 +7,6 @@
 #include "winext4.h"
 #include "ondisk.h"
 
-ULONG e4_fcb_attributes(e4_fcb* fcb, e4_ccb* ccb);
 
 static e4_fcb* fast_fcb(PFILE_OBJECT fo) {
     e4_fcb* fcb = fo ? fo->FsContext : NULL;
@@ -69,8 +68,8 @@ static BOOLEAN __stdcall fast_query_standard(PFILE_OBJECT fo, BOOLEAN wait, PFIL
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
     RtlZeroMemory(s, sizeof(*s));
     if (!fcb->is_dir) {
-        s->EndOfFile.QuadPart = fcb->header.FileSize.QuadPart;
-        s->AllocationSize.QuadPart = (LONGLONG)e4_fcb_alloc_size(fcb);
+        s->EndOfFile.QuadPart = (LONGLONG)e4_fcb_shown_size(fcb);
+        s->AllocationSize.QuadPart = (LONGLONG)e4_fcb_shown_space(fcb);
     }
     s->NumberOfLinks = e4_fcb_links(fcb);
     s->DeletePending = fcb->delete_pending;

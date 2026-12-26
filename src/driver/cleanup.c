@@ -105,6 +105,8 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     if (writable && fcb->inode && !fcb->is_volume) {
         if ((fo->Flags & FO_FILE_MODIFIED) && !fcb->deleted) {
             e4_store_write_time(fcb);
+            if (ccb && !ccb->user_attributes)
+                e4_keep_archive(fcb, ccb->dot_name);
             if (ccb) {
                 ULONG filter = FILE_NOTIFY_CHANGE_LAST_WRITE;
                 if (fo->Flags & FO_FILE_SIZE_CHANGED)

@@ -288,6 +288,7 @@ struct e4_inode {
     bool bad;                   /* failed validation after load */
     int64_t open_size;          /* the size the OS layer shows while it has the file open, -1: none */
     uint32_t names_added;       /* to a directory, since it's in memory */
+    volatile uint32_t dos;      /* user.DOSATTRIB, as e4_attr.dos */
 
     /* writing */
     bool dying;                 /* being deleted at its last reference: iget refuses it */
@@ -554,6 +555,9 @@ bool e4_quota_has_pending(struct e4_fs *fs);
 /* moves in's usage to new ids (prepared); E4_ERR_DQUOT if that passes their limits */
 int e4_quota_transfer(struct e4_inode *in, uint32_t uid, uint32_t gid, uint32_t projid);
 int e4_quota_sync(struct e4_tx *h);
+
+/* reads user.DOSATTRIB into in->dos: when the inode is loaded, and after its xattrs have changed */
+void e4_dos_load(struct e4_inode *in);
 
 /* xattr writing (xattr.c) */
 struct e4_xattr_change;

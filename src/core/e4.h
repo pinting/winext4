@@ -170,6 +170,7 @@ struct e4_attr {
     bool has_crtime;
     uint32_t rdev_major, rdev_minor;    /* character and block devices */
     bool encrypted;         /* no access to contents or names */
+    uint32_t dos;           /* E4_DOS_KEPT and Windows' attributes, if the file has some of its own */
 };
 
 int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out);
@@ -325,6 +326,12 @@ int e4_xattr_set(struct e4_inode *inode, int index, const char *name, unsigned l
                  unsigned flags);
 int e4_xattr_get(struct e4_inode *inode, int index, const char *name, unsigned len, void *buf, size_t size,
                  size_t *vlen);
+
+/* Windows' attributes (hidden, system, ...), which ext4 has no place for: Samba's extended attribute
+ * user.DOSATTRIB keeps them, as text ("0x22"). Changing them needs the inode's lock exclusively;
+ * dos without E4_DOS_KEPT: the file has none of its own any more. */
+#define E4_DOS_KEPT 0x80000000u
+int e4_dos_set(struct e4_inode *inode, uint32_t dos);
 
 /* ------------------------------------------------------------------------
  * Names (name.c): the name policy shared with the FSD

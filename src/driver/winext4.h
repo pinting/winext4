@@ -301,10 +301,9 @@ typedef struct e4_fcb {
                                          * cached data isn't written yet) */
     ULONG attributes;                   /* FILE_ATTRIBUTE_* */
     bool is_dir, is_volume;
-    bool sparse;                        /* FSCTL_SET_SPARSE or holes on disk */
-    /* FSCTL_SET_SPARSE: what the attribute says. Not for holes alone: any file made longer
-     * has some, and Windows won't attach a virtual disk whose file is "sparse" */
-    bool sparse_attr;
+    /* FSCTL_SET_SPARSE or holes on disk. The attribute (e4_is_sparse) is for the first alone: any file made
+     * longer has holes, and Windows won't attach a virtual disk whose file is "sparse" */
+    bool sparse;
     uint64_t prealloc_end;              /* preallocated tail end (freed on final cleanup) */
     uint64_t alloc_valid_end;           /* [0, alloc_valid_end) has no holes (main held excl to update) */
     /* From here to its end, the file was made longer (SetEndOfFile) without blocks of its own, or nowhere:
@@ -340,6 +339,7 @@ typedef struct e4_ccb {
     bool delete_on_close;               /* FILE_DELETE_ON_CLOSE */
     bool posix_delete;                  /* unlink at this handle's cleanup */
     bool user_mtime, user_atime, user_ctime; /* times set explicitly: not touched at cleanup */
+    bool user_attributes;               /* and attributes: a write doesn't make "archive" of them */
     uint64_t cookie;                    /* directory enumeration */
     bool enum_started, enum_done;
     UNICODE_STRING pattern;
@@ -358,8 +358,23 @@ void e4_note_write(e4_fcb* fcb, PFILE_OBJECT fo);
 void e4_store_write_time(e4_fcb* fcb);
 LONGLONG e4_fcb_mtime(e4_fcb* fcb);
 LONGLONG e4_fcb_ctime(e4_fcb* fcb);
-ULONG e4_file_attributes(const struct e4_attr* a, PCUNICODE_STRING name, bool readonly_vol);
+
+/* attrib.c; dot: the name starts with a dot (hidden, unless the file has attributes of its own) */
 ULONG e4_reparse_tag(uint16_t mode);
+bool e4_is_dot_name(const WCHAR* name, ULONG chars);
+bool e4_is_sparse(const struct e4_attr* a);
+bool e4_is_readonly(const struct e4_attr* a);
+ULONG e4_file_attributes(const struct e4_attr* a, bool dot);
+ULONG e4_fcb_attributes(e4_fcb* fcb, e4_ccb* ccb);
+bool e4_may_overwrite(const struct e4_attr* a, ULONG asked);
+bool e4_want_readonly(const struct e4_attr* a, ULONG want, struct e4_setattr* sa);
+NTSTATUS e4_keep_attributes(e4_fcb* fcb, bool dot, ULONG want);
+ULONG e4_new_attributes(const struct e4_attr* dir, bool is_dir, bool dot, ULONG asked);
+void e4_keep_archive(e4_fcb* fcb, bool dot);
+NTSTATUS e4_keep_sparse(e4_fcb* fcb, bool dot, bool sparse);
+uint64_t e4_shown_space(const e4_vcb* vcb, const struct e4_attr* a, uint64_t size);
+uint64_t e4_fcb_shown_space(e4_fcb* fcb);
+uint64_t e4_fcb_shown_size(e4_fcb* fcb);
 
 /* fcb.c */
 NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out);
@@ -412,7 +427,7 @@ NTSTATUS e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
 NTSTATUS e4_init_cache(e4_fcb* fcb, PFILE_OBJECT fo);
 ULONG e4_ea_size(e4_fcb* fcb);
 ULONG e4_ea_size_inode(struct e4_inode* in, bool encrypted, bool locked);
-uint64_t e4_fcb_alloc_size(e4_fcb* fcb);
+uint64_t e4_fcb_alloc_size(e4_fcb* fcb);     /* the blocks it has: Windows is told e4_fcb_shown_space */
 NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir);
 e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino);
 bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size, LONG* handles);

@@ -942,6 +942,8 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     /* (also when it failed half-way, and when only blocks past the end were freed) */
     if (fcb->alloc_valid_end > size)
         fcb->alloc_valid_end = size;
+    if (NT_SUCCESS(Status) && size < old)
+        fcb->prealloc_end = 0;      /* (cut off with the rest) */
     if (NT_SUCCESS(Status) && size > old)
         fcb->grown_from = min(fcb->grown_from, old);
     else if (fcb->grown_from >= size)
@@ -958,7 +960,7 @@ NTSTATUS e4_alloc_grown(e4_fcb* fcb) {
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart, from = fcb->grown_from;
     int err;
 
-    if (from >= size || fcb->sparse_attr || fcb->is_dir || fcb->is_volume || !fcb->inode || fcb->deleted ||
+    if (from >= size || e4_is_sparse(&fcb->attr) || fcb->is_dir || fcb->is_volume || !fcb->inode || fcb->deleted ||
         (fcb->vcb->flags & VCB_READONLY))
         return STATUS_SUCCESS;
     e4_ilock_excl(fcb->inode);

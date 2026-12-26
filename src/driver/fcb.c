@@ -99,40 +99,6 @@ void e4_store_write_time(e4_fcb* fcb) {
     e4_fcb_refresh(fcb);
 }
 
-ULONG e4_reparse_tag(uint16_t mode) {
-    switch (mode & E4_S_IFMT) {
-    case E4_S_IFLNK: return IO_REPARSE_TAG_SYMLINK;
-    case E4_S_IFIFO: return 0x80000024;     /* IO_REPARSE_TAG_LX_FIFO */
-    case E4_S_IFCHR: return 0x80000025;     /* IO_REPARSE_TAG_LX_CHR */
-    case E4_S_IFBLK: return 0x80000026;     /* IO_REPARSE_TAG_LX_BLK */
-    case E4_S_IFSOCK: return 0x80000023;    /* IO_REPARSE_TAG_AF_UNIX */
-    default: return 0;
-    }
-}
-
-ULONG e4_file_attributes(const struct e4_attr* a, PCUNICODE_STRING name, bool readonly_vol) {
-    ULONG r = 0;
-    unsigned type = a->mode & E4_S_IFMT;
-
-    UNREFERENCED_PARAMETER(readonly_vol);
-    if (type == E4_S_IFDIR)
-        r |= FILE_ATTRIBUTE_DIRECTORY;
-    if (e4_reparse_tag(a->mode))
-        r |= FILE_ATTRIBUTE_REPARSE_POINT;
-    if (!(a->mode & 0222) && type != E4_S_IFLNK)
-        r |= FILE_ATTRIBUTE_READONLY;
-    if (a->flags & E4_IMMUTABLE_FL)
-        r |= FILE_ATTRIBUTE_READONLY;
-    if (name && name->Length >= 2 * sizeof(WCHAR) && name->Buffer[0] == L'.' &&
-        !(name->Length == 2 * sizeof(WCHAR) && name->Buffer[1] == L'.'))
-        r |= FILE_ATTRIBUTE_HIDDEN;
-    if (!r)
-        r = FILE_ATTRIBUTE_ARCHIVE;
-    else if (type == E4_S_IFREG && !(r & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)))
-        r |= FILE_ATTRIBUTE_ARCHIVE;
-    return r;
-}
-
 static e4_fcb* fcb_alloc(e4_vcb* vcb) {
     e4_fcb* fcb = e4_zalloc(NonPagedPoolNx, sizeof(e4_fcb));
     if (!fcb)
@@ -275,7 +241,7 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out) {
     fcb->inode = inode;
     fcb->ino = ino;
     e4_fcb_refresh(fcb);
-    if (!fcb->is_dir && (fcb->attr.mode & E4_S_IFMT) == E4_S_IFREG && fcb->attr.alloc_bytes < fcb->attr.size)
+    if ((fcb->attr.mode & E4_S_IFMT) == E4_S_IFREG && (fcb->attr.alloc_bytes < fcb->attr.size || e4_is_sparse(&fcb->attr)))
         fcb->sparse = true;
     e4_fcb_set_size(fcb, NULL, fcb->attr.size);
     InsertTailList(&vcb->fcbs, &fcb->list);
@@ -446,7 +412,7 @@ void e4_ccb_set_name(e4_ccb* ccb, WCHAR* buf, USHORT len, USHORT max) {
     ccb->name.MaximumLength = max;
     while (i > 0 && buf[i - 1] != L'\\')
         i--;
-    ccb->dot_name = n - i >= 2 && buf[i] == L'.' && !(n - i == 2 && buf[i + 1] == L'.');
+    ccb->dot_name = e4_is_dot_name(buf + i, n - i);
 }
 
 void e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb) {

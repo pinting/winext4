@@ -62,9 +62,6 @@ static NTSTATUS core_status(int err) {
     return e4_status(err);
 }
 
-static bool deletable_mode(const struct e4_attr* a) {
-    return (a->mode & 0222) || (a->mode & E4_S_IFMT) == E4_S_IFLNK;
-}
 
 /* ------------------------------------------------------------------------
  * Times and attributes
@@ -111,19 +108,21 @@ static NTSTATUS set_basic(e4_fcb* fcb, e4_ccb* ccb, const FILE_BASIC_INFORMATION
         e4_from_nt_time(b->CreationTime.QuadPart, &sa.crtime);
         sa.mask |= E4_SET_CRTIME;
     }
-    /* read-only is the lack of write permission (directories: Windows' "customized
-     * folder" marker, ignored) */
-    if (b->FileAttributes && !fcb->is_dir && (fcb->attr.mode & E4_S_IFMT) != E4_S_IFLNK) {
-        uint16_t perm = fcb->attr.mode & 07777;
-        uint16_t want = perm;
+    /* (0: they stay as they are; FILE_ATTRIBUTE_NORMAL: none of them) */
+    if (b->FileAttributes) {
+        ULONG want = b->FileAttributes & ~FILE_ATTRIBUTE_SPARSE_FILE;
+        uint32_t before = fcb->attr.dos;
+        NTSTATUS Status;
 
-        if (b->FileAttributes & FILE_ATTRIBUTE_READONLY)
-            want &= (uint16_t)~0222;
-        else if (!(perm & 0222))
-            want |= (uint16_t)(0222 & g_e4.file_mode) | 0200;
-        if (want != perm) {
-            sa.mode = want;
-            sa.mask |= E4_SET_MODE;
+        if (e4_is_sparse(&fcb->attr))
+            want |= FILE_ATTRIBUTE_SPARSE_FILE;     /* (that one has its own request) */
+        Status = e4_keep_attributes(fcb, ccb->dot_name, want);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        ccb->user_attributes = true;
+        if (!e4_want_readonly(&fcb->attr, want, &sa) && before != fcb->attr.dos && !sa.mask) {
+            e4_now(&sa.ctime);
+            sa.mask |= E4_SET_CTIME;
         }
     }
     if (!sa.mask)
@@ -174,7 +173,7 @@ static NTSTATUS set_disposition(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_cc
         return STATUS_CANNOT_DELETE;
     if (!ccb->parent)
         return STATUS_CANNOT_DELETE;    /* opened by ID: which name? */
-    if (!deletable_mode(&fcb->attr) && !(flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE))
+    if (e4_is_readonly(&fcb->attr) && !(flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE))
         return STATUS_CANNOT_DELETE;
     if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
         return STATUS_CANNOT_DELETE;
@@ -591,7 +590,7 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
         }
         /* only POSIX semantics replace a directory, if it's empty (e4_rename says so) */
         if ((!posix && (fcb->is_dir || victim_dir)) || (va.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)) ||
-            (!victim_dir && !deletable_mode(&va) && !ignore_ro)) {
+            (!victim_dir && e4_is_readonly(&va) && !ignore_ro)) {
             Status = STATUS_ACCESS_DENIED;
             goto unlock_ns;
         }
@@ -688,6 +687,8 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
     } else
         e4_notify(vcb, &new_path, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     e4_fcb_refresh(fcb);
+    if (!link)
+        e4_keep_archive(fcb, ccb->dot_name);
 
 unlock_ns:
     ExReleaseResourceLite(&vcb->ns);

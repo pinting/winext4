@@ -21,10 +21,25 @@ struct collect {
     ULONG n;
 };
 
+static bool name_eq(const char* a, unsigned alen, const char* b, unsigned blen) {
+    if (alen != blen)
+        return false;
+    for (unsigned i = 0; i < alen; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'a' && x <= 'z')
+            x -= 32;
+        if (y >= 'a' && y <= 'z')
+            y -= 32;
+        if (x != y)
+            return false;
+    }
+    return true;
+}
+
 static bool valid_ea_name(const char* name, unsigned len) {
     static const char bad[] = "\"*+,/:;<=>?[\\]|";
 
-    if (len == 0 || len > 254)
+    if (len == 0 || len > 254 || name_eq(name, len, "DOSATTRIB", 9))   /* (e4_dos_set's) */
         return false;
     for (unsigned i = 0; i < len; i++) {
         unsigned char c = (unsigned char)name[i];
@@ -90,21 +105,6 @@ ULONG e4_ea_size_inode(struct e4_inode* in, bool encrypted, bool locked) {
 /* FileEaInformation: what a full listing would take */
 ULONG e4_ea_size(e4_fcb* fcb) {
     return e4_ea_size_inode(fcb->inode, fcb->attr.encrypted, false);
-}
-
-static bool name_eq(const char* a, unsigned alen, const char* b, unsigned blen) {
-    if (alen != blen)
-        return false;
-    for (unsigned i = 0; i < alen; i++) {
-        char x = a[i], y = b[i];
-        if (x >= 'a' && x <= 'z')
-            x -= 32;
-        if (y >= 'a' && y <= 'z')
-            y -= 32;
-        if (x != y)
-            return false;
-    }
-    return true;
 }
 
 /* a synthesized WSL EA; false if name isn't one */

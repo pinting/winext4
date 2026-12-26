@@ -44,16 +44,14 @@ static ULONG fixed_size(FILE_INFORMATION_CLASS cls) {
 }
 
 /* the common part of FILE_DIRECTORY_INFORMATION and the classes that extend it */
-static void fill_common(FILE_DIRECTORY_INFORMATION* d, const struct e4_attr* a, ULONG attrs) {
-    bool dir = (a->mode & E4_S_IFMT) == E4_S_IFDIR;
-
+static void fill_common(FILE_DIRECTORY_INFORMATION* d, const struct e4_attr* a, uint64_t space, ULONG attrs) {
     d->FileIndex = 0;
     d->CreationTime.QuadPart = e4_nt_time(a->has_crtime ? &a->crtime : &a->mtime);
     d->LastAccessTime.QuadPart = e4_nt_time(&a->atime);
     d->LastWriteTime.QuadPart = e4_nt_time(&a->mtime);
     d->ChangeTime.QuadPart = e4_nt_time(&a->ctime);
-    d->EndOfFile.QuadPart = dir ? 0 : (LONGLONG)a->size;
-    d->AllocationSize.QuadPart = dir ? 0 : (LONGLONG)a->alloc_bytes;
+    d->EndOfFile.QuadPart = (a->mode & E4_S_IFMT) == E4_S_IFREG ? (LONGLONG)a->size : 0;
+    d->AllocationSize.QuadPart = (LONGLONG)space;
     d->FileAttributes = attrs;
 }
 
@@ -66,6 +64,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
                    c->cls == FileBothDirectoryInformation || c->cls == FileIdBothDirectoryInformation ||
                    c->cls == FileIdExtdDirectoryInformation || c->cls == FileIdExtdBothDirectoryInformation;
     bool dotdot = len == 2 && name[0] == '.' && name[1] == '.';
+    uint64_t space = 0;
     uint8_t* e;
     int n;
 
@@ -131,18 +130,11 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
                 }
                 e4_iput(in);
             }
-            if ((a.mode & E4_S_IFMT) == E4_S_IFREG) {
-                if (open_size >= 0 && (uint64_t)open_size != a.size) {
-                    uint64_t bs = c->vcb->block_size;
-                    uint64_t alloc = ((uint64_t)open_size + bs - 1) & ~(bs - 1);
-                    a.size = (uint64_t)open_size;
-                    if (alloc > a.alloc_bytes)
-                        a.alloc_bytes = alloc;
-                }
-            }
+            if ((a.mode & E4_S_IFMT) == E4_S_IFREG && open_size >= 0)
+                a.size = (uint64_t)open_size;
         }
-        attrs = ino == E4_ROOT_INO ? FILE_ATTRIBUTE_DIRECTORY
-                                   : e4_file_attributes(&a, &us, (c->vcb->flags & VCB_READONLY) != 0);
+        attrs = e4_file_attributes(&a, e4_is_dot_name(us.Buffer, us.Length / sizeof(WCHAR)));
+        space = e4_shown_space(c->vcb, &a, a.size);
         tag = e4_reparse_tag(a.mode);
     }
 
@@ -166,14 +158,14 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
     switch (c->cls) {
     case FileDirectoryInformation: {
         FILE_DIRECTORY_INFORMATION* d = (void*)e;
-        fill_common(d, &a, attrs);
+        fill_common(d, &a, space, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
         RtlCopyMemory(d->FileName, us.Buffer, us.Length);
         break;
     }
     case FileFullDirectoryInformation: {
         FILE_FULL_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
         d->EaSize = tag ? tag : ea_size;
         RtlCopyMemory(d->FileName, us.Buffer, us.Length);
@@ -181,7 +173,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
     }
     case FileIdFullDirectoryInformation: {
         FILE_ID_FULL_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
         d->EaSize = tag ? tag : ea_size;
         d->FileId.QuadPart = ino;
@@ -190,7 +182,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
     }
     case FileBothDirectoryInformation: {
         FILE_BOTH_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
         d->EaSize = tag ? tag : ea_size;
         RtlCopyMemory(d->FileName, us.Buffer, us.Length);
@@ -198,7 +190,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
     }
     case FileIdBothDirectoryInformation: {
         FILE_ID_BOTH_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
         d->EaSize = tag ? tag : ea_size;
         d->FileId.QuadPart = ino;
@@ -213,7 +205,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
     }
     case FileIdExtdDirectoryInformation: {
         E4_FILE_ID_EXTD_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
         d->EaSize = ea_size;
         d->ReparsePointTag = tag;
@@ -223,7 +215,7 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
     }
     case FileIdExtdBothDirectoryInformation: {
         E4_FILE_ID_EXTD_BOTH_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, attrs);
+        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
         d->FileNameLength = (ULONG)n * sizeof(WCHAR);
         d->EaSize = ea_size;
         d->ReparsePointTag = tag;

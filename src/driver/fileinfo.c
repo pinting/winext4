@@ -13,21 +13,6 @@ static LONGLONG creation_time(const struct e4_attr* a) {
     return e4_nt_time(a->has_crtime ? &a->crtime : &a->mtime);
 }
 
-ULONG e4_fcb_attributes(e4_fcb* fcb, e4_ccb* ccb) {
-    static const UNICODE_STRING dot = RTL_CONSTANT_STRING(L".x");
-    ULONG r;
-
-    if (fcb->is_volume)
-        return FILE_ATTRIBUTE_NORMAL;
-    if (fcb->ino == E4_ROOT_INO)
-        return FILE_ATTRIBUTE_DIRECTORY;
-    r = e4_file_attributes(&fcb->attr, ccb && ccb->dot_name ? &dot : NULL,
-                           (fcb->vcb->flags & VCB_READONLY) != 0);
-    if (fcb->sparse_attr && !fcb->is_dir)
-        r |= FILE_ATTRIBUTE_SPARSE_FILE;
-    return r;
-}
-
 static void fill_basic(e4_fcb* fcb, e4_ccb* ccb, FILE_BASIC_INFORMATION* b) {
     RtlZeroMemory(b, sizeof(*b));
     if (fcb->inode) {
@@ -48,8 +33,8 @@ static void fill_standard(e4_fcb* fcb, FILE_STANDARD_INFORMATION* s) {
         return;
     }
     if (!fcb->is_dir) {
-        s->EndOfFile = fcb->header.FileSize;
-        s->AllocationSize.QuadPart = (LONGLONG)e4_fcb_alloc_size(fcb);
+        s->EndOfFile.QuadPart = (LONGLONG)e4_fcb_shown_size(fcb);
+        s->AllocationSize.QuadPart = (LONGLONG)e4_fcb_shown_space(fcb);
     }
     s->NumberOfLinks = e4_fcb_links(fcb);
     s->DeletePending = fcb->delete_pending;
@@ -239,7 +224,7 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
         s->NextEntryOffset = 0;
         s->StreamNameLength = data.Length;
         s->StreamSize = fcb->header.FileSize;
-        s->StreamAllocationSize.QuadPart = (LONGLONG)e4_fcb_alloc_size(fcb);
+        s->StreamAllocationSize.QuadPart = (LONGLONG)e4_fcb_shown_space(fcb);
         Status = put_name(s, FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName), len, s->StreamName, &data, &used);
         break;
     }
@@ -323,7 +308,9 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
             break;
         }
         RtlZeroMemory(c, sizeof(*c));
-        c->CompressedFileSize.QuadPart = fcb->is_dir ? 0 : (LONGLONG)fcb->attr.alloc_bytes;
+        /* (the size itself, unless the file is one that can take less: GetCompressedFileSize) */
+        c->CompressedFileSize.QuadPart =
+            (LONGLONG)(e4_is_sparse(&fcb->attr) ? e4_fcb_shown_space(fcb) : e4_fcb_shown_size(fcb));
         used = sizeof(*c);
         break;
     }

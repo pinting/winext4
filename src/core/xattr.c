@@ -916,7 +916,75 @@ int e4_xattr_set(struct e4_inode *in, int index, const char *name, unsigned len,
         }
         err = e4_tx_end_err(&h, err);
     } while (e4_retry_nospc(in->fs, err, &nospc_retried));
+    if (index == E4_XATTR_INDEX_USER)
+        e4_dos_load(in);
     return err;
+}
+
+/* ------------------------------------------------------------------------
+ * Windows' attributes
+ * ------------------------------------------------------------------------ */
+
+static const char dos_name[] = "DOSATTRIB";
+#define DOS_NAME_LEN (sizeof(dos_name) - 1)
+
+/* "0x" and up to eight hexadecimal digits, perhaps with a zero at the end; 0 if it's something else (newer
+ * versions of Samba have a binary format) */
+static uint32_t parse_dos(const uint8_t *text, uint32_t len) {
+    uint32_t value = 0;
+
+    if (len && !text[len - 1])
+        len--;
+    if (len < 3 || len > 10 || text[0] != '0' || (text[1] | 0x20) != 'x')
+        return 0;
+    for (uint32_t i = 2; i < len; i++) {
+        uint8_t c = text[i], lower = c | 0x20;
+
+        if (c >= '0' && c <= '9')
+            value = value << 4 | (uint32_t)(c - '0');
+        else if (lower >= 'a' && lower <= 'f')
+            value = value << 4 | (uint32_t)(lower - 'a' + 10);
+        else
+            return 0;
+    }
+    return value | E4_DOS_KEPT;
+}
+
+static int find_dos(void *ctx, struct e4_inode *in, const struct xregion *r, const struct e4_xattr_entry *e) {
+    (void)in;
+    if (e->e_name_index != E4_XATTR_INDEX_USER || e->e_name_len != DOS_NAME_LEN ||
+        e4_memcmp(e->e_name, dos_name, DOS_NAME_LEN))
+        return 0;
+    if (!e->e_value_inum)   /* (nobody puts ten bytes in an inode of their own) */
+        *(uint32_t *)ctx = parse_dos(r->vbase + e->e_value_offs, e->e_value_size);
+    return 1;
+}
+
+void e4_dos_load(struct e4_inode *in) {
+    uint32_t dos = 0;
+
+    /* (what can't be read has no attributes: whoever asks for its xattrs hears of the error) */
+    if (!e4_xattr_none(in))
+        walk(in, find_dos, &dos);
+    in->dos = dos;
+}
+
+int e4_dos_set(struct e4_inode *in, uint32_t dos) {
+    static const char digits[] = "0123456789abcdef";
+    uint32_t value = dos & ~E4_DOS_KEPT;
+    char text[10] = "0x";
+    unsigned len = 2;
+    int shift = 28;
+
+    if (!(dos & E4_DOS_KEPT)) {
+        int err = e4_xattr_set(in, E4_XATTR_INDEX_USER, dos_name, DOS_NAME_LEN, NULL, 0, 0);
+        return err == E4_ERR_NODATA ? 0 : err;
+    }
+    while (shift > 0 && !(value >> shift))
+        shift -= 4;
+    for (; shift >= 0; shift -= 4)
+        text[len++] = digits[(value >> shift) & 15];
+    return e4_xattr_set(in, E4_XATTR_INDEX_USER, dos_name, DOS_NAME_LEN, text, len, 0);
 }
 
 int e4_xattr_delete_inode(struct e4_tx *h, struct e4_inode *in) {

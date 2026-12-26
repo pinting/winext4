@@ -34,7 +34,7 @@ struct open_req {
 
 static NTSTATUS grant_access(struct open_req* r, const struct e4_attr* a, bool is_dir, ACCESS_MASK* granted) {
     ACCESS_MASK want = r->want;
-    bool file_ro = a && !is_dir && (a->mode & E4_S_IFMT) != E4_S_IFLNK && !(a->mode & 0222);
+    bool file_ro = a && !is_dir && e4_is_readonly(a) && !(a->flags & E4_IMMUTABLE_FL);
 
     if (want & MAXIMUM_ALLOWED) {
         want &= ~MAXIMUM_ALLOWED;
@@ -324,7 +324,7 @@ static NTSTATUS create_status(int err) {
  * the parent's setgid bit (as Linux does) */
 static void new_owner(const struct e4_attr* parent, bool dir, ULONG attrs, struct e4_create_args* a) {
     a->mode = (uint16_t)(dir ? (E4_S_IFDIR | g_e4.dir_mode) : (E4_S_IFREG | g_e4.file_mode));
-    if (attrs & FILE_ATTRIBUTE_READONLY)
+    if (!dir && (attrs & FILE_ATTRIBUTE_READONLY))
         a->mode &= (uint16_t)~0222;
     a->uid = g_e4.default_uid;
     a->gid = g_e4.default_gid;
@@ -335,12 +335,27 @@ static void new_owner(const struct e4_attr* parent, bool dir, ULONG attrs, struc
     }
 }
 
+/* a file that was overwritten gets the attributes asked for besides its own, a superseded one instead of them */
+static NTSTATUS attributes_of_emptied(e4_fcb* fcb, bool dot, bool superseded, ULONG asked) {
+    ULONG want = e4_new_attributes(&fcb->attr, false, false, asked) | (dot ? e4_file_attributes(&fcb->attr, dot) & FILE_ATTRIBUTE_HIDDEN : 0);
+    struct e4_setattr sa = { 0 };
+    int err = 0;
+
+    if (!superseded)
+        want |= e4_file_attributes(&fcb->attr, dot) & ~FILE_ATTRIBUTE_SPARSE_FILE;
+    if (e4_want_readonly(&fcb->attr, want, &sa)) {
+        e4_ilock_excl(fcb->inode);
+        err = e4_setattr(fcb->inode, &sa);
+        e4_iunlock(fcb->inode);
+        e4_fcb_refresh(fcb);
+    }
+    return err ? create_status(err) : e4_keep_attributes(fcb, dot, want & ~FILE_ATTRIBUTE_SPARSE_FILE);
+}
+
 static NTSTATUS check_delete_on_close(e4_fcb* fcb) {
     if (fcb->ino == E4_ROOT_INO)
         return STATUS_CANNOT_DELETE;
-    if (!(fcb->attr.mode & 0222) && (fcb->attr.mode & E4_S_IFMT) != E4_S_IFLNK)
-        return STATUS_CANNOT_DELETE;
-    if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
+    if (e4_is_readonly(&fcb->attr) || (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)))
         return STATUS_CANNOT_DELETE;
     if (fcb->is_dir)
         return e4_fsd_dir_empty(fcb->inode);
@@ -691,6 +706,10 @@ opened:
                 Status = STATUS_ACCESS_DENIED;
                 goto out;
             }
+            if (!e4_may_overwrite(&a, sl->Parameters.Create.FileAttributes)) {
+                Status = STATUS_ACCESS_DENIED;
+                goto out;
+            }
             result = r.disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
         }
         if ((r.options & FILE_DELETE_ON_CLOSE) && !(r.want & (DELETE | MAXIMUM_ALLOWED))) {
@@ -742,7 +761,9 @@ opened:
                 Status = STATUS_SHARING_VIOLATION;
             if (NT_SUCCESS(Status)) {
                 fcb->prealloc_end = 0;
-                fcb->sparse = fcb->sparse_attr = false;
+                fcb->sparse = false;
+                Status = attributes_of_emptied(fcb, ccb->dot_name, r.disposition == FILE_SUPERSEDE,
+                                               sl->Parameters.Create.FileAttributes);
             }
             if (NT_SUCCESS(Status) && Irp->Overlay.AllocationSize.QuadPart > 0) {
                 uint64_t alloc = (uint64_t)Irp->Overlay.AllocationSize.QuadPart;
@@ -875,6 +896,14 @@ create_new:
         ExReleaseResourceLite(&vcb->ns);
         if (!NT_SUCCESS(Status))
             goto undo_create;
+        ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+        Status = e4_keep_attributes(fcb, ccb->dot_name,
+                                    e4_new_attributes(&a, mkdir, ccb->dot_name, sl->Parameters.Create.FileAttributes));
+        ExReleaseResourceLite(&fcb->main);
+        if (!NT_SUCCESS(Status)) {
+            detach(&r, fcb);
+            goto undo_create;
+        }
         if (!mkdir && Irp->Overlay.AllocationSize.QuadPart > 0) {
             uint64_t alloc = (uint64_t)Irp->Overlay.AllocationSize.QuadPart;
             uint64_t bs = vcb->block_size;
@@ -1075,12 +1104,7 @@ BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni
         /* open: its FCB has the say; closed, but still cached: as a listing shows it */
         if (handles)
             goto out;
-        if (open_size != a.size) {
-            uint64_t bs = vcb->block_size, alloc = (open_size + bs - 1) & ~(bs - 1);
-            a.size = open_size;
-            if (alloc > a.alloc_bytes)
-                a.alloc_bytes = alloc;
-        }
+        a.size = open_size;
     }
 
     RtlZeroMemory(ni, sizeof(*ni));
@@ -1089,15 +1113,11 @@ BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni
     ni->LastWriteTime.QuadPart = e4_nt_time(&a.mtime);
     ni->ChangeTime.QuadPart = e4_nt_time(&a.ctime);
     if (type == E4_S_IFREG) {
-        /* as an open file reports them (e4_fcb_alloc_size) */
-        uint64_t bs = vcb->block_size, rounded = (a.size + bs - 1) & ~(bs - 1);
-        bool sparse = a.alloc_bytes < a.size;
+        /* as an open file reports them */
         ni->EndOfFile.QuadPart = (LONGLONG)a.size;
-        ni->AllocationSize.QuadPart =
-            (LONGLONG)(sparse || ((a.flags & E4_EXTENTS_FL) && a.alloc_bytes < a.size) ? a.alloc_bytes
-                                                                                        : max(a.alloc_bytes, rounded));
+        ni->AllocationSize.QuadPart = (LONGLONG)e4_shown_space(vcb, &a, a.size);
     }
-    ni->FileAttributes = e4_file_attributes(&a, &comp, (vcb->flags & VCB_READONLY) != 0);
+    ni->FileAttributes = e4_file_attributes(&a, e4_is_dot_name(comp.Buffer, comp.Length / sizeof(WCHAR)));
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = sizeof(*ni);
     done = TRUE;

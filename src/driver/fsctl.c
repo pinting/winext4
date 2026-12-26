@@ -274,6 +274,7 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
     ULONG code = sl->Parameters.FileSystemControl.FsControlCode;
     ULONG outlen = sl->Parameters.FileSystemControl.OutputBufferLength;
     e4_fcb* fcb = sl->FileObject ? sl->FileObject->FsContext : NULL;
+    e4_ccb* ccb = sl->FileObject ? sl->FileObject->FsContext2 : NULL;
     ULONG_PTR info = 0;
     NTSTATUS Status;
     bool handled;
@@ -346,9 +347,10 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
                 set = sb->SetSparse != FALSE;
             }
             ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-            fcb->sparse = fcb->sparse_attr = set;
+            Status = e4_keep_sparse(fcb, ccb && ccb->dot_name, set);
+            if (NT_SUCCESS(Status))
+                fcb->sparse = set;
             ExReleaseResourceLite(&fcb->main);
-            Status = STATUS_SUCCESS;
         }
         break;
     case FSCTL_SET_ZERO_DATA:
