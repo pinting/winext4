@@ -66,6 +66,13 @@ typedef struct {
     ace2 administrators;
     ace1 everyone, handed_down;
 } root_sd;
+
+typedef struct {
+    SECURITY_DESCRIPTOR_RELATIVE sd;
+    sid2 owner, group;
+    ACL acl;
+    ace2 administrators;
+} closed_sd;
 #pragma pack(pop)
 
 #define ADMINISTRATORS { 1, 2, { 0, 0, 0, 0, 0, 5 }, { 32, 544 } }
@@ -93,6 +100,15 @@ static const root_sd default_of_root = {
     .handed_down = { { ACCESS_ALLOWED_ACE_TYPE, FOLDERS_HAND_DOWN | INHERIT_ONLY_ACE, sizeof(ace1) }, FILE_ALL_ACCESS, EVERYONE },
 };
 
+/* instead of one on the disk that isn't valid: nobody is let in by it, but an administrator can give the file another */
+static const closed_sd descriptor_of_damaged = {
+    .sd = SD_HEADER(closed_sd),
+    .owner = ADMINISTRATORS,
+    .group = ADMINISTRATORS,
+    .acl = { ACL_REVISION, 0, sizeof(closed_sd) - FIELD_OFFSET(closed_sd, acl), 1, 0 },
+    .administrators = { { ACCESS_ALLOWED_ACE_TYPE, 0, sizeof(ace2) }, FILE_ALL_ACCESS, ADMINISTRATORS },
+};
+
 /* anybody may do anything with it */
 static bool open_to_all(const struct e4_attr* a) { return !a->acl && a->ino != E4_ROOT_INO; }
 
@@ -100,7 +116,12 @@ static bool open_to_all(const struct e4_attr* a) { return !a->acl && a->ino != E
  * Descriptors
  * ------------------------------------------------------------------------ */
 
-/* the descriptor that the inode has of its own, for ExFreePool; E4_ERR_NODATA: it has none */
+/* what is stored and what is read back pass the same check */
+static bool is_valid(PSECURITY_DESCRIPTOR sd, size_t size) {
+    return size <= SD_MAX && RtlValidRelativeSecurityDescriptor(sd, (ULONG)size, OWNER_SECURITY_INFORMATION);
+}
+
+/* the descriptor that the inode has of its own, for ExFreePool; E4_ERR_NODATA: it has none, E4_ERR_INVAL: it isn't valid */
 static int load_own(struct e4_inode* inode, PSECURITY_DESCRIPTOR* out) {
     uint8_t* value = NULL;
     size_t size = 0;
@@ -109,7 +130,7 @@ static int load_own(struct e4_inode* inode, PSECURITY_DESCRIPTOR* out) {
     e4_ilock_shared(inode);
     err = e4_xattr_get(inode, E4_XATTR_INDEX_SECURITY, E4_XATTR_ACL, sizeof(E4_XATTR_ACL) - 1, NULL, 0, &size);
     if (!err && size > SD_MAX + sizeof(header))
-        err = E4_ERR_CORRUPT;
+        err = E4_ERR_INVAL;
     if (!err) {
         value = ExAllocatePoolWithTag(PagedPool, max(size, 1), E4_TAG);
         err = value ? e4_xattr_get(inode, E4_XATTR_INDEX_SECURITY, E4_XATTR_ACL, sizeof(E4_XATTR_ACL) - 1, value, size,
@@ -121,8 +142,8 @@ static int load_own(struct e4_inode* inode, PSECURITY_DESCRIPTOR* out) {
     if (!err) {
         size -= sizeof(header);
         RtlMoveMemory(value, value + sizeof(header), size);
-        if (!RtlValidRelativeSecurityDescriptor(value, (ULONG)size, OWNER_SECURITY_INFORMATION))
-            err = E4_ERR_CORRUPT;
+        if (!is_valid(value, size))
+            err = E4_ERR_INVAL;
     }
     if (err && value)
         ExFreePool(value);
@@ -131,34 +152,38 @@ static int load_own(struct e4_inode* inode, PSECURITY_DESCRIPTOR* out) {
     return err;
 }
 
+static PSECURITY_DESCRIPTOR copy_of(const void* sd, ULONG size) {
+    void* copy = ExAllocatePoolWithTag(PagedPool, size, E4_TAG);
+
+    if (copy)
+        RtlCopyMemory(copy, sd, size);
+    return copy;
+}
+
 /* The file's descriptor, its own or the default one: from the paged pool, for ExFreePool. The inode's lock isn't held.
  * Nobody is let in because a descriptor can't be read: that's an error. */
 static NTSTATUS load(struct e4_inode* inode, PSECURITY_DESCRIPTOR* out) {
     struct e4_attr a;
-    bool is_root;
-    void* sd;
     int err;
 
     e4_getattr(inode, &a);
     err = a.acl ? load_own(inode, out) : E4_ERR_NODATA;
-    if (err != E4_ERR_NODATA)
+    if (err == E4_ERR_INVAL)
+        *out = copy_of(&descriptor_of_damaged, sizeof(descriptor_of_damaged));
+    else if (err != E4_ERR_NODATA)
         return e4_status(err);
-    is_root = a.ino == E4_ROOT_INO;
-    sd = ExAllocatePoolWithTag(PagedPool, is_root ? sizeof(root_sd) : sizeof(default_sd), E4_TAG);
-    if (!sd)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    if (is_root)
-        *(root_sd*)sd = default_of_root;
+    else if (a.ino == E4_ROOT_INO)
+        *out = copy_of(&default_of_root, sizeof(default_of_root));
     else {
-        *(default_sd*)sd = default_of_files;
-        if ((a.mode & E4_S_IFMT) == E4_S_IFDIR)
-            ((default_sd*)sd)->everyone.header.AceFlags = FOLDERS_HAND_DOWN;
+        *out = copy_of(&default_of_files, sizeof(default_of_files));
+        if (*out && (a.mode & E4_S_IFMT) == E4_S_IFDIR)
+            ((default_sd*)*out)->everyone.header.AceFlags = FOLDERS_HAND_DOWN;
     }
-    *out = sd;
-    return STATUS_SUCCESS;
+    return *out ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
-/* sd becomes the file's; its inode's lock is held exclusively */
+/* sd becomes the file's; its inode's lock is held exclusively. E4_ERR_INVAL: it isn't valid (Se*'s functions let
+ * a group pass that is no SID) */
 int e4_sd_store(struct e4_inode* inode, PSECURITY_DESCRIPTOR sd) {
     ULONG size = RtlLengthSecurityDescriptor(sd);
     uint8_t* value;
@@ -166,6 +191,8 @@ int e4_sd_store(struct e4_inode* inode, PSECURITY_DESCRIPTOR sd) {
 
     if (size > SD_MAX)
         return E4_ERR_RANGE;
+    if (!is_valid(sd, size))
+        return E4_ERR_INVAL;
     value = e4_alloc(PagedPool, sizeof(header) + size);
     if (!value)
         return E4_ERR_NOMEM;
@@ -430,7 +457,7 @@ static NTSTATUS set_security(e4_fcb* fcb, SECURITY_INFORMATION si, PSECURITY_DES
         err = e4_sd_store(fcb->inode, sd);
         e4_iunlock(fcb->inode);
         e4_fcb_refresh(fcb);
-        Status = err ? e4_xattr_status(fcb, err) : STATUS_SUCCESS;
+        Status = err == E4_ERR_INVAL ? STATUS_INVALID_SECURITY_DESCR : err ? e4_xattr_status(fcb, err) : STATUS_SUCCESS;
         if (sd != before)
             ExFreePool(sd);
     }

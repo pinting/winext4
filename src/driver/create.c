@@ -440,7 +440,7 @@ static NTSTATUS empty_stream(e4_fcb* fcb, PFILE_OBJECT fo) {
 }
 
 /* Opens file's stream; ccb has the file's name. new_file: it was made for this stream just now, so that its attributes
- * don't matter yet. */
+ * don't matter yet, and its main is held. */
 static NTSTATUS open_stream(struct open_req* r, e4_fcb* file, e4_ccb* ccb, bool new_file, ULONG_PTR* info) {
     e4_vcb* vcb = r->vcb;
     e4_stream_name stream;
@@ -497,7 +497,7 @@ static NTSTATUS open_stream(struct open_req* r, e4_fcb* file, e4_ccb* ccb, bool 
     ccb->delete_on_close = (r->options & FILE_DELETE_ON_CLOSE) != 0;
     if (result == FILE_CREATED)
         e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_ADDED_STREAM);
-    *info = new_file ? FILE_CREATED : result;
+    *info = result;
     return Status;
 }
 
@@ -1000,7 +1000,8 @@ static NTSTATUS check_new(const struct open_req* r, const struct e4_attr* a) {
 }
 
 /* Makes the file and opens it (not if it's one of its streams that is to be opened) before anyone else can find it: what
- * others may do with it then is for its maker to say. ino: 0 if there is no new file */
+ * others may do with it then is for its maker to say. If it's one of its streams, the file's main is held on success: that
+ * is the maker's to make and to open, too. ino: 0 if there is no new file */
 static NTSTATUS make_file(struct open_req* r, const struct e4_create_args* ca, ACCESS_MASK granted, uint32_t* ino, bool* attached) {
     e4_vcb* vcb = r->vcb;
     struct e4_inode* in = NULL;
@@ -1032,7 +1033,9 @@ static NTSTATUS make_file(struct open_req* r, const struct e4_create_args* ca, A
         err = e4_sd_store(in, r->sd);
         e4_iunlock(in);
     }
-    Status = err ? create_status(err) : e4_fcb_get(vcb, *ino, &r->fcb);
+    Status = err == E4_ERR_INVAL ? STATUS_INVALID_SECURITY_DESCR
+             : err               ? create_status(err)
+                                 : e4_fcb_get(vcb, *ino, &r->fcb);
     e4_iput(in);
     if (NT_SUCCESS(Status) && !r->stream.Length) {
         Status = attach(r, r->fcb, r->ccb, granted, false);
@@ -1040,6 +1043,8 @@ static NTSTATUS make_file(struct open_req* r, const struct e4_create_args* ca, A
     }
     if (*attached)
         reserve_oplock(r, r->fcb);
+    if (NT_SUCCESS(Status) && r->stream.Length)
+        ExAcquireResourceExclusiveLite(&r->fcb->main, TRUE);
 unlock:
     e4_iunlock(r->cur);
     ExReleaseResourceLite(&vcb->ns);
@@ -1070,7 +1075,7 @@ static void unmake_file(struct open_req* r, uint32_t ino) {
 
 /* cur is the folder that the new file or folder goes into, comp its name */
 static NTSTATUS create_new(struct open_req* r) {
-    bool mkdir = (r->options & FILE_DIRECTORY_FILE) != 0, attached = false;
+    bool mkdir = (r->options & FILE_DIRECTORY_FILE) != 0, attached = false, held;
     ULONG attrs = r->sl->Parameters.Create.FileAttributes;
     struct e4_create_args ca;
     UNICODE_STRING path;
@@ -1100,6 +1105,7 @@ static NTSTATUS create_new(struct open_req* r) {
     RtlZeroMemory(&ca, sizeof(ca));
     new_owner(&a, mkdir, attrs, &ca);
     Status = make_file(r, &ca, granted, &ino, &attached);
+    held = NT_SUCCESS(Status) && r->stream.Length;
     if (NT_SUCCESS(Status)) {
         ExAcquireResourceExclusiveLite(&r->fcb->main, TRUE);
         Status = e4_keep_attributes(r->fcb, r->ccb->dot_name, e4_new_attributes(&a, mkdir, r->ccb->dot_name, attrs));
@@ -1111,6 +1117,8 @@ static NTSTATUS create_new(struct open_req* r) {
         Status = open_stream(r, r->fcb, r->ccb, true, &r->Irp->IoStatus.Information);
     else if (NT_SUCCESS(Status) && r->ea_len)
         Status = e4_apply_eas(r->fcb, r->eas, r->ea_len);
+    if (held)
+        ExReleaseResourceLite(&r->fcb->main);
     if (!NT_SUCCESS(Status)) {
         if (attached)
             detach(r, r->fcb);
