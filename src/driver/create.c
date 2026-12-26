@@ -298,6 +298,16 @@ static bool is_create_disposition(ULONG d) {
     return d == FILE_CREATE || d == FILE_OPEN_IF || d == FILE_OVERWRITE_IF || d == FILE_SUPERSEDE;
 }
 
+/* What FILE_CREATE is told if there is a file of that name: programs try again if the name is about to be free */
+static NTSTATUS refuse_to_create(e4_vcb* vcb, uint32_t ino) {
+    e4_fcb* fcb = e4_fcb_find(vcb, ino);
+    bool going = fcb && fcb->delete_pending;
+
+    if (fcb)
+        e4_fcb_put(fcb);
+    return going ? STATUS_DELETE_PENDING : STATUS_OBJECT_NAME_COLLISION;
+}
+
 static NTSTATUS create_status(int err) {
     switch (err) {
     case E4_ERR_EXIST: return STATUS_OBJECT_NAME_COLLISION;
@@ -665,7 +675,7 @@ opened:
             goto out;
         }
         if (r.disposition == FILE_CREATE) {
-            Status = STATUS_OBJECT_NAME_COLLISION;
+            Status = refuse_to_create(vcb, e4_ino(cur));
             goto out;
         }
         if ((trailing || (r.options & FILE_DIRECTORY_FILE)) && !is_dir) {
