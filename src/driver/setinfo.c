@@ -48,20 +48,7 @@ typedef struct {
     ULONG Flags;
 } E4_CASE_SENSITIVE_INFO;
 
-static NTSTATUS core_status(int err) {
-    switch (err) {
-    case E4_ERR_NOSPC: return STATUS_DISK_FULL;
-    case E4_ERR_DQUOT: return STATUS_QUOTA_EXCEEDED;
-    case E4_ERR_FBIG: return STATUS_FILE_TOO_LARGE;
-    case E4_ERR_EXIST: return STATUS_OBJECT_NAME_COLLISION;
-    case E4_ERR_NOTEMPTY: return STATUS_DIRECTORY_NOT_EMPTY;
-    case E4_ERR_MLINK: return STATUS_TOO_MANY_LINKS;
-    case E4_ERR_PERM: return STATUS_ACCESS_DENIED;
-    case E4_ERR_NAMETOOLONG: return STATUS_OBJECT_NAME_INVALID;
-    }
-    return e4_status(err);
-}
-
+static NTSTATUS core_status(int err) { return err == E4_ERR_FBIG ? STATUS_FILE_TOO_LARGE : e4_status(err); }
 
 /* ------------------------------------------------------------------------
  * Times and attributes
@@ -411,10 +398,9 @@ static e4_fcb* find_open_inside(e4_vcb* vcb, const UNICODE_STRING* path) {
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);   /* (as a reference takes it) */
     for (LIST_ENTRY* le = vcb->ccbs.Flink; le != &vcb->ccbs && !found; le = le->Flink) {
         e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, list);
-        e4_fcb* file = e4_file_of(c->fcb);
 
-        if (!e4_unused(file) && path_under(&c->name, path)) {
-            found = file;
+        if (!c->closed && path_under(&c->name, path)) {
+            found = e4_file_of(c->fcb);
             e4_fcb_ref(found);
         }
     }
@@ -495,31 +481,38 @@ static NTSTATUS rename_stream(PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, bool* renamed)
     return e4_stream_rename(fcb, ccb, &to, replace);
 }
 
-/* busy: an open file that would be replaced, but whose holder may only be keeping its handle for later (an
- * oplock); the caller asks for it, with no lock held, and tries again */
-static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, bool link, e4_fcb** busy) {
-    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+/* a rename or a new hard link */
+struct rename {
+    e4_vcb* vcb;
+    PIRP Irp;
+    e4_fcb* fcb;
+    e4_ccb* ccb;
+    bool link, replace, posix, ignore_readonly;
+
+    UNICODE_STRING name;        /* the new one, in the folder new_dir */
+    e4_ccb* target;             /* the handle of that folder, or NULL: the file's own folder */
+    uint32_t new_dir;
+    UNICODE_STRING new_path;
+    char* text;                 /* the room of the next two */
+    char* name8;                /* the new name in UTF-8 */
+    char* other8;               /* that of the file that it's the name of now: as it's stored */
+    WCHAR* found;
+    int name8_len, other8_len;
+
+    struct e4_inode *from, *to; /* the folders */
+    struct e4_inode* victim;    /* the file that is replaced */
+    e4_fcb* victim_fcb;         /* if it's in use */
+    bool exact;                 /* the victim has just this name, not another spelling */
+    bool nothing_to_do;
+};
+
+/* what is asked for, and whether this handle can be asked */
+static NTSTATUS read_rename(struct rename* r) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(r->Irp);
     FILE_INFORMATION_CLASS cls = sl->Parameters.SetFile.FileInformationClass;
-    PFILE_OBJECT tfo = sl->Parameters.SetFile.FileObject;
-    E4_RENAME_INFO* ri = Irp->AssociatedIrp.SystemBuffer;
-    ULONG len = sl->Parameters.SetFile.Length;
-    ULONG flags;
-    bool replace, posix, ignore_ro;
-    UNICODE_STRING nname, tdir_path, new_path = { 0 };
-    uint32_t tdir_ino;
-    char* buf = NULL;
-    char *n8, *v8;
-    int n8len, v8len = 0;
-    struct e4_inode *odir = NULL, *ndir = NULL, *victim = NULL;
-    struct e4_inode* locks[4];
-    ULONG nlocked;
-    e4_fcb* vfcb = NULL;
-    uint32_t vino = 0;
-    unsigned vtype;
-    WCHAR* found = NULL;
-    bool exact = false, victim_dir;
-    NTSTATUS Status = STATUS_SUCCESS;
-    int err;
+    PFILE_OBJECT target = sl->Parameters.SetFile.FileObject;
+    E4_RENAME_INFO* ri = r->Irp->AssociatedIrp.SystemBuffer;
+    ULONG len = sl->Parameters.SetFile.Length, flags;
 
     if (len < FIELD_OFFSET(E4_RENAME_INFO, FileName) || ri->FileNameLength > len - FIELD_OFFSET(E4_RENAME_INFO, FileName) ||
         (ri->FileNameLength & 1) || ri->FileNameLength > 0xFFF0)
@@ -528,272 +521,292 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
         flags = ri->Flags;
     else
         flags = ri->ReplaceIfExists ? FILE_RENAME_REPLACE_IF_EXISTS : 0;
-    replace = (flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0;
-    posix = (flags & FILE_RENAME_POSIX_SEMANTICS) != 0;
-    ignore_ro = (flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) != 0;
+    r->replace = (flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0;
+    r->posix = (flags & FILE_RENAME_POSIX_SEMANTICS) != 0;
+    r->ignore_readonly = (flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) != 0;
 
-    if (fcb->deleted)
+    if (r->fcb->deleted || r->fcb->ino == E4_ROOT_INO)
         return STATUS_ACCESS_DENIED;
-    if (fcb->ino == E4_ROOT_INO)
-        return STATUS_ACCESS_DENIED;
-    if (!ccb->parent || (ccb->by_id && !link))
+    if (!r->ccb->parent || (r->ccb->by_id && !r->link))
         return STATUS_INVALID_PARAMETER;    /* (as NTFS: which name would it be?) */
-    if (link && fcb->is_dir)
+    if (r->link && r->fcb->is_dir)
         return STATUS_FILE_IS_A_DIRECTORY;
-    if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
+    if (r->fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
         return STATUS_ACCESS_DENIED;
 
     /* the target: an opened directory and the last component, or a name in the same one */
-    if (tfo) {
-        e4_fcb* tf = tfo->FsContext;
-        e4_ccb* tc = tfo->FsContext2;
-        if (!tf || tf->type != E4_NODE_FCB || !tc)
+    if (target) {
+        const e4_fcb* dir = target->FsContext;
+
+        r->target = target->FsContext2;
+        if (!dir || dir->type != E4_NODE_FCB || !r->target)
             return STATUS_INVALID_PARAMETER;
-        if (tf->vcb != vcb)
+        if (dir->vcb != r->vcb)
             return STATUS_NOT_SAME_DEVICE;
-        if (!tf->is_dir || !tf->inode)
+        if (!dir->is_dir || !dir->inode || dir->ino == r->fcb->ino)     /* (a directory into itself) */
             return STATUS_INVALID_PARAMETER;
-        nname = tfo->FileName;
-        tdir_ino = tf->ino;
-        if (tdir_ino == fcb->ino)
-            return STATUS_INVALID_PARAMETER;    /* a directory into itself */
+        r->name = target->FileName;
+        r->new_dir = dir->ino;
     } else {
-        USHORT i;
-        nname.Buffer = ri->FileName;
-        nname.Length = nname.MaximumLength = (USHORT)ri->FileNameLength;
-        for (i = 0; i < nname.Length / sizeof(WCHAR); i++)
-            if (nname.Buffer[i] == L'\\')
+        r->name.Buffer = ri->FileName;
+        r->name.Length = r->name.MaximumLength = (USHORT)ri->FileNameLength;
+        for (USHORT i = 0; i < r->name.Length / sizeof(WCHAR); i++)
+            if (r->name.Buffer[i] == L'\\')
                 return STATUS_INVALID_PARAMETER;
-        tdir_ino = ccb->parent;
+        r->new_dir = r->ccb->parent;
     }
-    if (!nname.Length)
-        return STATUS_OBJECT_NAME_INVALID;
+    return r->name.Length ? STATUS_SUCCESS : STATUS_OBJECT_NAME_INVALID;
+}
 
-    buf = e4_alloc(PagedPool, 512);
-    found = e4_alloc(PagedPool, 256 * sizeof(WCHAR));
-    if (!buf || !found) {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto out;
-    }
-    n8 = buf;
-    v8 = buf + 256;
-    n8len = e4_name_from_utf16((const uint16_t*)nname.Buffer, nname.Length / sizeof(WCHAR), n8, 256);
-    if (n8len < 0 || !e4_name_allowed((const uint16_t*)nname.Buffer, nname.Length / sizeof(WCHAR))) {
-        Status = STATUS_OBJECT_NAME_INVALID;
-        goto out;
-    }
+/* the room for names, and the new one in UTF-8 */
+static NTSTATUS convert_name(struct rename* r) {
+    const uint16_t* chars = (const uint16_t*)r->name.Buffer;
+    unsigned n = r->name.Length / sizeof(WCHAR);
 
-    ExAcquireResourceExclusiveLite(&vcb->ns, TRUE);
-    /* the handles' names change under this lock only */
-    if (tfo) {
-        tdir_path = ((e4_ccb*)tfo->FsContext2)->name;
-        if (!tdir_path.Length)
-            RtlInitUnicodeString(&tdir_path, L"\\");
-    } else
-        parent_path(&ccb->name, &tdir_path);
-    Status = join_path(&tdir_path, nname.Buffer, nname.Length, &new_path);
+    r->text = e4_alloc(PagedPool, 512);
+    r->found = e4_alloc(PagedPool, 256 * sizeof(WCHAR));
+    if (!r->text || !r->found)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    r->name8 = r->text;
+    r->other8 = r->text + 256;
+    r->name8_len = e4_name_from_utf16(chars, n, r->name8, 256);
+    return r->name8_len < 0 || !e4_name_allowed(chars, n) ? STATUS_OBJECT_NAME_INVALID : STATUS_SUCCESS;
+}
+
+/* The two folders and the new path. ns held exclusively, as for all that follows: the handles' names change under it only */
+static NTSTATUS open_folders(struct rename* r) {
+    UNICODE_STRING dir;
+    NTSTATUS Status;
+    int err;
+
+    if (!r->target)
+        parent_path(&r->ccb->name, &dir);
+    else if (r->target->name.Length)
+        dir = r->target->name;
+    else
+        RtlInitUnicodeString(&dir, L"\\");
+    Status = join_path(&dir, r->name.Buffer, r->name.Length, &r->new_path);
     if (!NT_SUCCESS(Status))
-        goto unlock_ns;
-    err = e4_iget(vcb->fs, ccb->parent, &odir);
+        return Status;
+    err = e4_iget(r->vcb->fs, r->ccb->parent, &r->from);
     if (!err)
-        err = e4_iget(vcb->fs, tdir_ino, &ndir);
-    if (err) {
-        Status = core_status(err);
-        goto unlock_ns;
-    }
+        err = e4_iget(r->vcb->fs, r->new_dir, &r->to);
+    return err ? core_status(err) : STATUS_SUCCESS;
+}
 
-    /* a folder stays where it is while something in it is open, unless the holder gives up its handle for this */
-    if (!link && fcb->is_dir) {
-        e4_fcb* inside = find_open_inside(vcb, &ccb->name);
+/* A file that is in the way, because it's open. If its holder may only be keeping the handle for later (an oplock), it's
+ * asked for it, by the caller with no lock held: STATUS_RETRY with the file in busy, unless that is NULL. */
+static NTSTATUS in_the_way(e4_fcb* open, e4_fcb** busy) {
+    if (!busy || !(FsRtlCurrentOplockH(&open->oplock) || FsRtlCurrentBatchOplock(&open->oplock)))
+        return STATUS_ACCESS_DENIED;
+    e4_fcb_ref(open);
+    *busy = open;
+    return STATUS_RETRY;
+}
 
-        if (inside) {
-            Status = STATUS_ACCESS_DENIED;
-            if (busy && (FsRtlCurrentOplockH(&inside->oplock) || FsRtlCurrentBatchOplock(&inside->oplock))) {
-                *busy = inside;
-                inside = NULL;
-                Status = STATUS_RETRY;
-            }
-            if (inside)
-                e4_fcb_put(inside);
-            goto unlock_ns;
-        }
-    }
+/* what the new name is of already: exactly, or (a case-insensitive open) the one match; ino 0: of nothing */
+static NTSTATUS look_for_victim(struct rename* r, uint32_t* ino) {
+    unsigned type;
+    int err;
 
-    /* what the new name already is: exactly, or (a case-insensitive open) the one match */
-    e4_ilock_shared(ndir);
-    err = e4_lookup(ndir, n8, (unsigned)n8len, &vino, &vtype);
-    exact = err == 0;
-    if (err == E4_ERR_NOENT && !ccb->case_sensitive) {
-        err = e4_ci_lookup(vcb, ndir, &nname, &vino, &vtype, found);
+    e4_ilock_shared(r->to);
+    err = e4_lookup(r->to, r->name8, (unsigned)r->name8_len, ino, &type);
+    r->exact = err == 0;
+    if (r->exact) {
+        RtlCopyMemory(r->other8, r->name8, r->name8_len);
+        r->other8_len = r->name8_len;
+    } else if (err == E4_ERR_NOENT && !r->ccb->case_sensitive) {
+        err = e4_ci_lookup(r->vcb, r->to, &r->name, ino, &type, r->found);
         if (!err) {
-            v8len = e4_name_from_utf16((const uint16_t*)found, nname.Length / sizeof(WCHAR), v8, 256);
-            if (v8len < 0)
+            r->other8_len = e4_name_from_utf16((const uint16_t*)r->found, r->name.Length / sizeof(WCHAR), r->other8, 256);
+            if (r->other8_len < 0)
                 err = E4_ERR_CORRUPT;
         }
     }
-    e4_iunlock(ndir);
-    if (err && err != E4_ERR_NOENT) {
-        Status = core_status(err);
-        goto unlock_ns;
+    e4_iunlock(r->to);
+    if (err == E4_ERR_NOENT) {
+        *ino = 0;
+        err = 0;
     }
-    if (err == E4_ERR_NOENT)
-        vino = 0;
-    if (exact) {
-        RtlCopyMemory(v8, n8, n8len);
-        v8len = n8len;
+    return err ? core_status(err) : STATUS_SUCCESS;
+}
+
+/* whether the file that has the new name may be replaced */
+static NTSTATUS check_victim(struct rename* r, uint32_t ino, e4_fcb** busy) {
+    struct e4_attr a;
+    bool is_dir;
+    e4_fcb* fcb;
+    int err;
+
+    if (!r->replace)
+        return STATUS_OBJECT_NAME_COLLISION;
+    err = e4_iget(r->vcb->fs, ino, &r->victim);
+    if (err)
+        return core_status(err);
+    e4_getattr(r->victim, &a);
+    is_dir = (a.mode & E4_S_IFMT) == E4_S_IFDIR;
+    if (r->posix && is_dir != r->fcb->is_dir)
+        return is_dir ? STATUS_FILE_IS_A_DIRECTORY : STATUS_NOT_A_DIRECTORY;
+    /* only POSIX semantics replace a directory, if it's empty (e4_rename says so) */
+    if ((!r->posix && (r->fcb->is_dir || is_dir)) || (a.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)) ||
+        (!is_dir && e4_is_readonly(&a) && !r->ignore_readonly) || !e4_may_replace(r->Irp, r->to, r->victim))
+        return STATUS_ACCESS_DENIED;
+
+    fcb = r->victim_fcb = e4_fcb_find(r->vcb, ino);
+    if (!fcb)
+        return STATUS_SUCCESS;
+    if (!e4_unused(fcb)) {
+        NTSTATUS Status = in_the_way(fcb, busy);
+
+        if (Status == STATUS_RETRY || !r->posix)
+            return Status;
+        if (fcb->share.SharedDelete < fcb->share.OpenCount || e4_fcb_streams_refuse_delete(fcb))
+            return STATUS_SHARING_VIOLATION;
     }
+    return a.links <= 1 && fcb->sop.ImageSectionObject && !MmFlushImageSection(&fcb->sop, MmFlushForDelete)
+               ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+}
 
-    if (vino == fcb->ino) {
-        /* the name is the file already: a case change (rename) or nothing to do */
-        if (exact || link) {
-            Status = (link && !replace) ? STATUS_OBJECT_NAME_COLLISION : STATUS_SUCCESS;
-            goto unlock_ns;
-        }
-        vino = 0;
-        if (tdir_ino != ccb->parent || v8len != ccb->name8_len || !RtlEqualMemory(v8, ccb->name8, v8len)) {
-            /* another link of this file with that spelling: leave both alone */
-            Status = STATUS_SUCCESS;
-            goto unlock_ns;
-        }
-    } else if (vino) {
-        struct e4_attr va;
+/* whether the file can get the name */
+static NTSTATUS check_rename(struct rename* r, e4_fcb** busy) {
+    uint32_t ino;
+    NTSTATUS Status;
 
-        if (!replace) {
-            Status = STATUS_OBJECT_NAME_COLLISION;
-            goto unlock_ns;
-        }
-        err = e4_iget(vcb->fs, vino, &victim);
-        if (err) {
-            Status = core_status(err);
-            goto unlock_ns;
-        }
-        e4_getattr(victim, &va);
-        victim_dir = (va.mode & E4_S_IFMT) == E4_S_IFDIR;
-        if (posix && victim_dir != fcb->is_dir) {
-            Status = victim_dir ? STATUS_FILE_IS_A_DIRECTORY : STATUS_NOT_A_DIRECTORY;
-            goto unlock_ns;
-        }
-        /* only POSIX semantics replace a directory, if it's empty (e4_rename says so) */
-        if ((!posix && (fcb->is_dir || victim_dir)) || (va.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)) ||
-            (!victim_dir && e4_is_readonly(&va) && !ignore_ro)) {
-            Status = STATUS_ACCESS_DENIED;
-            goto unlock_ns;
-        }
-        if (!e4_may_replace(Irp, ndir, victim)) {
-            Status = STATUS_ACCESS_DENIED;
-            goto unlock_ns;
-        }
-        vfcb = e4_fcb_find(vcb, vino);
-        if (vfcb && !e4_unused(vfcb)) {
-            if (busy && (FsRtlCurrentOplockH(&vfcb->oplock) || FsRtlCurrentBatchOplock(&vfcb->oplock))) {
-                *busy = vfcb;
-                vfcb = NULL;
-                Status = STATUS_RETRY;
-                goto unlock_ns;
-            }
-            if (!posix) {
-                Status = STATUS_ACCESS_DENIED;
-                goto unlock_ns;
-            }
-            if (vfcb->share.SharedDelete < vfcb->share.OpenCount || e4_fcb_streams_refuse_delete(vfcb)) {
-                Status = STATUS_SHARING_VIOLATION;
-                goto unlock_ns;
-            }
-        }
-        if (vfcb && va.links <= 1 && vfcb->sop.ImageSectionObject &&
-            !MmFlushImageSection(&vfcb->sop, MmFlushForDelete)) {
-            Status = STATUS_ACCESS_DENIED;
-            goto unlock_ns;
+    /* a folder stays where it is while something in it is open */
+    if (r->fcb->is_dir) {
+        e4_fcb* inside = find_open_inside(r->vcb, &r->ccb->name);
+
+        if (inside) {
+            r->victim_fcb = inside;     /* (its reference is given back with the others) */
+            return in_the_way(inside, busy);
         }
     }
+    Status = look_for_victim(r, &ino);
+    if (!NT_SUCCESS(Status) || !ino)
+        return Status;
+    if (ino != r->fcb->ino)
+        return check_victim(r, ino, busy);
+    /* the name is the file already: a case change (rename) or nothing to do */
+    if (r->link && !r->replace)
+        return STATUS_OBJECT_NAME_COLLISION;
+    /* (another link of this file with that spelling: both are left alone) */
+    r->nothing_to_do = r->exact || r->link || r->new_dir != r->ccb->parent || r->other8_len != r->ccb->name8_len ||
+                       !RtlEqualMemory(r->other8, r->ccb->name8, r->other8_len);
+    return STATUS_SUCCESS;
+}
 
-    {
-        struct e4_inode* want[4] = { odir, ndir, fcb->inode, victim };
-        nlocked = lock_inodes(want, 4, locks);
+/* A victim with another spelling is replaced under its own, and the file takes the new spelling then: a crash in between
+ * leaves the file, not just the victim gone */
+static int change_names(struct rename* r) {
+    e4_vcb* vcb = r->vcb;
+    struct e4_inode *all[4] = { r->from, r->to, r->fcb->inode, r->victim }, *locked[4];
+    bool respell = r->victim && !r->exact;
+    const char* name = respell ? r->other8 : r->name8;
+    unsigned len = (unsigned)(respell ? r->other8_len : r->name8_len);
+    ULONG n = lock_inodes(all, 4, locked);
+    int err;
+
+    if (r->link)
+        err = e4_link(r->to, name, len, r->fcb->inode, r->victim);
+    else
+        err = e4_rename(r->from, r->ccb->name8, r->ccb->name8_len, r->fcb->inode, r->to, name, len, r->victim, 0);
+    if (err)
+        goto out;
+    if (!r->link)
+        e4_ci_cache_del_utf8(vcb, e4_ino(r->from), r->ccb->name8, r->ccb->name8_len);
+    if (!r->victim)
+        e4_ci_cache_add(vcb, e4_ino(r->to), r->name.Buffer, r->name.Length / sizeof(WCHAR));
+    if (!respell)
+        goto out;
+    if (!e4_rename(r->to, r->other8, (unsigned)r->other8_len, r->fcb->inode, r->to, r->name8, (unsigned)r->name8_len, NULL, 0)) {
+        e4_ci_cache_del_utf8(vcb, e4_ino(r->to), r->other8, (unsigned)r->other8_len);
+        e4_ci_cache_add(vcb, e4_ino(r->to), r->name.Buffer, r->name.Length / sizeof(WCHAR));
+    } else {
+        /* (no room for the new one) the old spelling stays */
+        RtlCopyMemory(r->name8, r->other8, r->other8_len);
+        r->name8_len = r->other8_len;
     }
-    {
-        /* a victim with another spelling is replaced under its own, and the file takes the
-         * new spelling then: a crash in between leaves the file, not just the victim gone */
-        bool respell = victim && !exact;
-        const char* name = respell ? v8 : n8;
-        unsigned name_len = (unsigned)(respell ? v8len : n8len);
-
-        if (link)
-            err = e4_link(ndir, name, name_len, fcb->inode, victim);
-        else
-            err = e4_rename(odir, ccb->name8, ccb->name8_len, fcb->inode, ndir, name, name_len, victim, 0);
-        if (!err) {
-            if (!link)
-                e4_ci_cache_del_utf8(vcb, e4_ino(odir), ccb->name8, ccb->name8_len);
-            if (!victim)
-                e4_ci_cache_add(vcb, e4_ino(ndir), nname.Buffer, nname.Length / sizeof(WCHAR));
-        }
-        if (!err && respell) {
-            if (!e4_rename(ndir, v8, (unsigned)v8len, fcb->inode, ndir, n8, (unsigned)n8len, NULL, 0)) {
-                e4_ci_cache_del_utf8(vcb, e4_ino(ndir), v8, (unsigned)v8len);
-                e4_ci_cache_add(vcb, e4_ino(ndir), nname.Buffer, nname.Length / sizeof(WCHAR));
-            } else {
-                /* (no room for the new one) the old spelling stays */
-                RtlCopyMemory(n8, v8, v8len);
-                n8len = v8len;
-            }
-        }
-    }
-    unlock_inodes(locks, nlocked);
-    if (err) {
-        Status = err == E4_ERR_INVAL && !link ? STATUS_ACCESS_DENIED : core_status(err);
-        goto unlock_ns;
-    }
-
-    if (victim && vfcb) {
-        e4_fcb_refresh(vfcb);
-        if (vfcb->attr.links == 0) {
-            vfcb->deleted = true;
-            InterlockedExchange(&vcb->unpurged, 1);
-        }
-    }
-    if (!link) {
-        UNICODE_STRING old = ccb->name;
-        UNICODE_STRING old_copy;
-
-        /* the old name for the notification: the handle's buffer is replaced below */
-        old_copy.Buffer = e4_alloc(PagedPool, old.Length ? old.Length : 2);
-        old_copy.Length = old_copy.MaximumLength = old.Length;
-        if (old_copy.Buffer)
-            RtlCopyMemory(old_copy.Buffer, old.Buffer, old.Length);
-        /* (and its name: the other handles are found by it) */
-        v8len = ccb->name8_len;
-        RtlCopyMemory(v8, ccb->name8, v8len);
-        rename_handles(vcb, fcb, old_copy.Buffer ? &old_copy : &old, &new_path, ccb->parent, v8, (unsigned)v8len,
-                       tdir_ino, n8, (unsigned)n8len);
-        if (old_copy.Buffer) {
-            ULONG filter = fcb->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
-            bool same_dir = odir == ndir;
-            e4_notify(vcb, &old_copy, filter, same_dir ? FILE_ACTION_RENAMED_OLD_NAME : FILE_ACTION_REMOVED);
-            e4_notify(vcb, &new_path, filter, same_dir ? FILE_ACTION_RENAMED_NEW_NAME : FILE_ACTION_ADDED);
-            e4_free(old_copy.Buffer);
-        }
-    } else
-        e4_notify(vcb, &new_path, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
-    e4_note_directory(fcb, tdir_ino);
-    e4_fcb_refresh(fcb);
-    if (!link)
-        e4_keep_archive(fcb, ccb->dot_name);
-
-unlock_ns:
-    ExReleaseResourceLite(&vcb->ns);
-    if (victim)
-        e4_iput(victim);
-    if (odir)
-        e4_iput(odir);
-    if (ndir)
-        e4_iput(ndir);
-    if (vfcb)
-        e4_fcb_put(vfcb);
 out:
-    e4_free(new_path.Buffer);
-    e4_free(buf);
-    e4_free(found);
+    unlock_inodes(locked, n);
+    return err;
+}
+
+/* the handles have the new name, and who watches the folders is told */
+static void announce_rename(struct rename* r) {
+    UNICODE_STRING old = r->ccb->name, copy;
+    ULONG filter = r->fcb->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
+    bool same_dir = r->from == r->to;
+
+    /* the old name for the notification: the handle's buffer is replaced below */
+    copy.Buffer = e4_alloc(PagedPool, old.Length ? old.Length : 2);
+    copy.Length = copy.MaximumLength = old.Length;
+    if (copy.Buffer)
+        RtlCopyMemory(copy.Buffer, old.Buffer, old.Length);
+    /* (and its name: the other handles are found by it) */
+    r->other8_len = r->ccb->name8_len;
+    RtlCopyMemory(r->other8, r->ccb->name8, r->other8_len);
+    rename_handles(r->vcb, r->fcb, copy.Buffer ? &copy : &old, &r->new_path, r->ccb->parent, r->other8,
+                   (unsigned)r->other8_len, r->new_dir, r->name8, (unsigned)r->name8_len);
+    if (!copy.Buffer)
+        return;
+    e4_notify(r->vcb, &copy, filter, same_dir ? FILE_ACTION_RENAMED_OLD_NAME : FILE_ACTION_REMOVED);
+    e4_notify(r->vcb, &r->new_path, filter, same_dir ? FILE_ACTION_RENAMED_NEW_NAME : FILE_ACTION_ADDED);
+    e4_free(copy.Buffer);
+}
+
+static NTSTATUS do_rename(struct rename* r, e4_fcb** busy) {
+    NTSTATUS Status = open_folders(r);
+    int err;
+
+    if (NT_SUCCESS(Status))
+        Status = check_rename(r, busy);
+    if (!NT_SUCCESS(Status) || r->nothing_to_do)
+        return Status;
+    err = change_names(r);
+    if (err)
+        return err == E4_ERR_INVAL && !r->link ? STATUS_ACCESS_DENIED : core_status(err);
+
+    if (r->victim && r->victim_fcb) {
+        e4_fcb_refresh(r->victim_fcb);
+        if (r->victim_fcb->attr.links == 0) {
+            r->victim_fcb->deleted = true;
+            InterlockedExchange(&r->vcb->unpurged, 1);
+        }
+    }
+    if (r->link)
+        e4_notify(r->vcb, &r->new_path, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
+    else
+        announce_rename(r);
+    e4_note_directory(r->fcb, r->new_dir);
+    e4_fcb_refresh(r->fcb);
+    if (!r->link)
+        e4_keep_archive(r->fcb, r->ccb->dot_name);
+    return STATUS_SUCCESS;
+}
+
+/* busy: see in_the_way; the caller tries again then */
+static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, bool link, e4_fcb** busy) {
+    struct rename r = { .vcb = vcb, .Irp = Irp, .fcb = fcb, .ccb = ccb, .link = link };
+    NTSTATUS Status = read_rename(&r);
+
+    if (NT_SUCCESS(Status))
+        Status = convert_name(&r);
+    if (NT_SUCCESS(Status)) {
+        ExAcquireResourceExclusiveLite(&vcb->ns, TRUE);
+        Status = do_rename(&r, busy);
+        ExReleaseResourceLite(&vcb->ns);
+    }
+    if (r.victim)
+        e4_iput(r.victim);
+    if (r.from)
+        e4_iput(r.from);
+    if (r.to)
+        e4_iput(r.to);
+    if (r.victim_fcb)
+        e4_fcb_put(r.victim_fcb);
+    e4_free(r.new_path.Buffer);
+    e4_free(r.text);
+    e4_free(r.found);
     return Status;
 }
 

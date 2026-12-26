@@ -359,6 +359,7 @@ typedef struct e4_ccb {
     UCHAR name8_len;
     char name8[256];                    /* the name in it, as stored */
     bool by_id;                         /* opened by its ID, not by one of its names */
+    bool closed;                        /* its handle is: only the cache or a view still refers to it */
     bool looked_for_name;               /* and links.c has looked for one */
     bool delete_on_close;               /* FILE_DELETE_ON_CLOSE */
     bool posix_delete;                  /* unlink at this handle's cleanup */

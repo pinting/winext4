@@ -351,15 +351,7 @@ static NTSTATUS refuse_to_create(e4_vcb* vcb, uint32_t ino) {
 }
 
 static NTSTATUS create_status(int err) {
-    switch (err) {
-    case E4_ERR_EXIST: return STATUS_OBJECT_NAME_COLLISION;
-    case E4_ERR_NOSPC: return STATUS_DISK_FULL;
-    case E4_ERR_DQUOT: return STATUS_QUOTA_EXCEEDED;
-    case E4_ERR_NAMETOOLONG: return STATUS_OBJECT_NAME_INVALID;
-    case E4_ERR_INVAL: return STATUS_OBJECT_NAME_INVALID;
-    case E4_ERR_MLINK: return STATUS_TOO_MANY_LINKS;
-    }
-    return e4_status(err);
+    return err == E4_ERR_INVAL ? STATUS_OBJECT_NAME_INVALID : e4_status(err);
 }
 
 /* the mode of a new file or directory: the configured one, the read-only attribute and

@@ -7,7 +7,6 @@
 #include "winext4.h"
 #include "ondisk.h"
 
-
 /* (a named stream is only read, written and asked for by IRP) */
 static e4_fcb* fast_fcb(PFILE_OBJECT fo) {
     e4_fcb* fcb = fo ? fo->FsContext : NULL;

@@ -7,8 +7,10 @@
  *
  * All other files have the same descriptor: owner and group Administrators, full access for everyone, which folders
  * hand down. Only in the root folder everyone has no more than they have on a new NTFS volume: its owner and its access
- * rights are the administrators' to change, or any user could lock all others out of the volume. A new file gets one of its own only if its maker gave it one, or if its folder has one: volumes where
- * nobody sets access rights stay as Linux made them.
+ * rights are the administrators' to change, or any user could lock all others out of the volume.
+ *
+ * A new file gets a descriptor of its own only if its maker gave it one, or if its folder has one: volumes where nobody
+ * sets access rights stay as Linux made them.
  *
  * The rules are those of [MS-FSA] 2.1.5.1; the kernel's SeAccessCheck reads the descriptors. */
 

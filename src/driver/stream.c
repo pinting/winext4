@@ -34,10 +34,8 @@ NTSTATUS e4_xattr_status(const e4_fcb* file, int err) {
         /* it's the file's attributes that are full, more often than the disk */
         e4_statfs(file->vcb->fs, &st);
         return st.avail_blocks ? STATUS_FILE_TOO_LARGE : STATUS_DISK_FULL;
-    case E4_ERR_DQUOT: return STATUS_QUOTA_EXCEEDED;
     case E4_ERR_RANGE: return STATUS_FILE_TOO_LARGE;
     case E4_ERR_NODATA: return STATUS_FILE_DELETED;
-    case E4_ERR_PERM: return STATUS_ACCESS_DENIED;
     }
     return e4_status(err);
 }
@@ -138,9 +136,10 @@ static int index_of(const e4_fcb* file) {
     return type == E4_S_IFREG || type == E4_S_IFDIR ? E4_XATTR_INDEX_USER : E4_XATTR_INDEX_TRUSTED;
 }
 
-static bool is_index(int index) { return index == E4_XATTR_INDEX_USER || index == E4_XATTR_INDEX_TRUSTED; }
-
+/* (an attribute that would be a stream's, but in the namespace that is for the other files, isn't one: a damaged volume
+ * can have those, and they could be found, but not opened or removed) */
 struct search {
+    int index;
     const UNICODE_STRING* want;
     e4_stream_name* found;
     WCHAR name[MAX_CHARS];
@@ -150,7 +149,7 @@ static int search_one(void* ctx, int index, const char* name, unsigned len, uint
     struct search* s = ctx;
     UNICODE_STRING have;
 
-    if (!is_index(index))
+    if (index != s->index)
         return 0;
     have.Buffer = s->name;
     have.Length = have.MaximumLength = (USHORT)(stream_name(name, len, s->name) * sizeof(WCHAR));
@@ -169,6 +168,7 @@ NTSTATUS e4_stream_find(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_na
 
     if (!s)
         return STATUS_INSUFFICIENT_RESOURCES;
+    s->index = index_of(file);
     s->want = stream;
     s->found = found;
     found->len = 0;
@@ -207,15 +207,32 @@ NTSTATUS e4_stream_remove(e4_fcb* file, const e4_stream_name* stream) {
     return err && err != E4_ERR_NODATA ? e4_xattr_status(file, err) : STATUS_SUCCESS;
 }
 
-static int first_stream(void* ctx, int index, const char* name, unsigned len, uint32_t value_size) {
-    e4_stream_name* found = ctx;
+struct first {
+    int index;
+    e4_stream_name* found;
+};
+
+static int take_first(void* ctx, int index, const char* name, unsigned len, uint32_t value_size) {
+    const struct first* f = ctx;
 
     UNREFERENCED_PARAMETER(value_size);
-    if (!is_index(index) || len <= PREFIX_LEN || !RtlEqualMemory(name, PREFIX, PREFIX_LEN))
+    if (index != f->index || len <= PREFIX_LEN || !RtlEqualMemory(name, PREFIX, PREFIX_LEN))
         return 0;
-    RtlCopyMemory(found->name, name, len);
-    found->len = (UCHAR)len;
+    RtlCopyMemory(f->found->name, name, len);
+    f->found->len = (UCHAR)len;
     return 1;
+}
+
+/* the first of the file's streams; its length is 0 if there's none */
+static NTSTATUS first_stream(e4_fcb* file, e4_stream_name* found) {
+    struct first f = { index_of(file), found };
+    int err;
+
+    found->len = 0;
+    e4_ilock_shared(file->inode);
+    err = e4_xattr_list(file->inode, take_first, &f);
+    e4_iunlock(file->inode);
+    return found->len || err >= 0 ? STATUS_SUCCESS : e4_status(err);
 }
 
 /* whether the file has named streams; without memory to look: yes */
@@ -227,10 +244,7 @@ bool e4_stream_any(e4_fcb* file) {
         return false;
     stream = e4_alloc(PagedPool, sizeof(*stream));
     if (stream) {
-        stream->len = 0;
-        e4_ilock_shared(file->inode);
-        any = e4_xattr_list(file->inode, first_stream, stream) < 0 || stream->len;
-        e4_iunlock(file->inode);
+        any = !NT_SUCCESS(first_stream(file, stream)) || stream->len;
         e4_free(stream);
     }
     return any;
@@ -277,22 +291,15 @@ NTSTATUS e4_stream_remove_all(e4_fcb* file, const UNICODE_STRING* path) {
     stream = e4_alloc(PagedPool, sizeof(*stream));
     if (!stream)
         return STATUS_INSUFFICIENT_RESOURCES;
-    while (NT_SUCCESS(Status)) {
-        int err;
-
-        stream->len = 0;
-        e4_ilock_shared(file->inode);
-        err = e4_xattr_list(file->inode, first_stream, stream);
-        e4_iunlock(file->inode);
-        if (!stream->len) {
-            Status = err < 0 ? e4_status(err) : STATUS_SUCCESS;
+    for (;;) {
+        Status = first_stream(file, stream);
+        if (!NT_SUCCESS(Status) || !stream->len)
             break;
-        }
         Status = e4_stream_remove(file, stream);
-        if (NT_SUCCESS(Status)) {
-            e4_fcb_forget_stream(file, stream, true);
-            notify_removal(file->vcb, path, stream);
-        }
+        if (!NT_SUCCESS(Status))
+            break;
+        e4_fcb_forget_stream(file, stream, true);
+        notify_removal(file->vcb, path, stream);
     }
     e4_free(stream);
     return Status;
@@ -304,6 +311,7 @@ NTSTATUS e4_stream_remove_all(e4_fcb* file, const UNICODE_STRING* path) {
 
 struct listing {
     e4_vcb* vcb;
+    int index;
     uint8_t* out;
     ULONG room, used, last;
     NTSTATUS Status;
@@ -334,7 +342,7 @@ static void list_stream(struct listing* l, ULONG chars, uint64_t size, uint64_t 
 
 static int list_one(void* ctx, int index, const char* name, unsigned len, uint32_t value_size) {
     struct listing* l = ctx;
-    ULONG chars = is_index(index) ? stream_name(name, len, l->name + 1) : 0;
+    ULONG chars = index == l->index ? stream_name(name, len, l->name + 1) : 0;
     uint64_t size = value_size ? value_size - 1 : 0, bs = l->vcb->block_size;
 
     if (chars && NT_SUCCESS(l->Status))
@@ -355,6 +363,7 @@ NTSTATUS e4_stream_list(e4_fcb* file, void* out, ULONG room, ULONG* used) {
     if (!l)
         return STATUS_INSUFFICIENT_RESOURCES;
     l->vcb = file->vcb;
+    l->index = index_of(file);
     l->out = out;
     l->room = room;
     if (!file->is_dir)

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Reparse points: symlinks and the WSL special files.
+ * Reparse points: symlinks, the WSL special files and all that Windows' programs make.
  *
  * A relative symlink becomes IO_REPARSE_TAG_SYMLINK with SYMLINK_FLAG_RELATIVE ('/' →
  * '\', components through the name policy), which Windows follows. WSL's convention for
@@ -21,15 +21,10 @@
 
 #define MAX_TARGET 4096
 
-/* /mnt/c or /mnt/c/...: the drive letter's offset of the rest, else 0 */
-static size_t drive_target(const char* t, size_t tlen) {
-    if (tlen < 6 || RtlCompareMemory(t, "/mnt/", 5) != 5)
-        return 0;
-    if (!((t[5] >= 'a' && t[5] <= 'z') || (t[5] >= 'A' && t[5] <= 'Z')))
-        return 0;
-    if (tlen > 6 && t[6] != '/')
-        return 0;
-    return 6;
+/* /mnt/c or /mnt/c/... */
+static bool is_on_drive(const char* t, size_t tlen) {
+    return tlen >= 6 && RtlCompareMemory(t, "/mnt/", 5) == 5 && ((t[5] >= 'a' && t[5] <= 'z') || (t[5] >= 'A' && t[5] <= 'Z')) &&
+           (tlen == 6 || t[6] == '/');
 }
 
 static NTSTATUS relative_target(const char* t, size_t tlen, WCHAR** out, USHORT* out_bytes) {
@@ -73,10 +68,10 @@ static bool is_within(ULONG data, ULONG header, USHORT offset, USHORT length) {
     return data >= header && !((offset | length) & 1) && (ULONG)offset + length <= data - header;
 }
 
-/* Whether the I/O manager can be given it: what is on the disk may be from anybody */
 /* one that Windows gives out ([MS-FSCC] 2.1.2.1): not 0, 1 or 2, and nothing in the bits that are reserved */
 static bool is_tag(ULONG tag) { return tag > 2 && !(tag & 0x0FFF0000); }
 
+/* Whether the I/O manager can be given it: what is on the disk may be from anybody */
 static bool is_sound(const REPARSE_DATA_BUFFER* rp, ULONG len) {
     ULONG data;
 
@@ -125,12 +120,100 @@ static NTSTATUS load_kept(e4_fcb* fcb, void** out, ULONG* outlen) {
     return STATUS_SUCCESS;
 }
 
-/* builds the reparse data of a file (pool memory the I/O manager may
- * free: ExAllocatePoolWithTag, not the counted allocator) */
+/* Reparse data with room for so many bytes behind its header, zeroed; the I/O manager may free it, so it isn't from the
+ * counted allocator */
+static REPARSE_DATA_BUFFER* new_data(ULONG tag, ULONG bytes, ULONG* len) {
+    REPARSE_DATA_BUFFER* rp;
+
+    *len = REPARSE_DATA_BUFFER_HEADER_SIZE + bytes;
+    rp = ExAllocatePoolWithTag(PagedPool, *len, E4_TAG);
+    if (!rp)
+        return NULL;
+    RtlZeroMemory(rp, *len);
+    rp->ReparseTag = tag;
+    rp->ReparseDataLength = (USHORT)bytes;
+    return rp;
+}
+
+#define LINK_HEADER (FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) - REPARSE_DATA_BUFFER_HEADER_SIZE)
+
+/* A link of Windows: path is shown to the user as it is; the one that is followed has prefix in front */
+static NTSTATUS windows_link(PCWSTR prefix, const WCHAR* path, USHORT bytes, ULONG flags, void** out, ULONG* len) {
+    USHORT first = (USHORT)(wcslen(prefix) * sizeof(WCHAR));
+    REPARSE_DATA_BUFFER* rp = new_data(IO_REPARSE_TAG_SYMLINK, LINK_HEADER + first + 2 * (ULONG)bytes, len);
+    uint8_t* names;
+
+    if (!rp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    rp->SymbolicLinkReparseBuffer.SubstituteNameLength = first + bytes;
+    rp->SymbolicLinkReparseBuffer.PrintNameOffset = first + bytes;
+    rp->SymbolicLinkReparseBuffer.PrintNameLength = bytes;
+    rp->SymbolicLinkReparseBuffer.Flags = flags;
+    names = (uint8_t*)rp->SymbolicLinkReparseBuffer.PathBuffer;
+    RtlCopyMemory(names, prefix, first);
+    RtlCopyMemory(names + first, path, bytes);
+    RtlCopyMemory(names + first + bytes, path, bytes);
+    *out = rp;
+    return STATUS_SUCCESS;
+}
+
+/* /mnt/c/rest: C:\rest */
+static NTSTATUS drive_link(const char* target, size_t tlen, void** out, ULONG* len) {
+    WCHAR *rest = NULL, *path;
+    USHORT bytes = 0;
+    size_t from = 6;
+    NTSTATUS Status;
+
+    while (from < tlen && target[from] == '/')
+        from++;
+    if (from < tlen) {
+        Status = relative_target(target + from, tlen - from, &rest, &bytes);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    path = e4_alloc(PagedPool, 3 * sizeof(WCHAR) + bytes);
+    if (path) {
+        path[0] = (WCHAR)(target[5] >= 'a' ? target[5] - 32 : target[5]);
+        path[1] = L':';
+        path[2] = L'\\';
+        if (rest)
+            RtlCopyMemory(path + 3, rest, bytes);
+        Status = windows_link(L"\\??\\", path, (USHORT)(3 * sizeof(WCHAR) + bytes), 0, out, len);
+    } else
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+    e4_free(path);
+    e4_free(rest);
+    return Status;
+}
+
+/* a path that has a meaning in Linux only */
+static NTSTATUS wsl_link(const char* target, size_t tlen, void** out, ULONG* len) {
+    REPARSE_DATA_BUFFER* rp = new_data(IO_REPARSE_TAG_LX_SYMLINK_E4, 4 + (ULONG)tlen, len);
+
+    if (!rp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    *(ULONG*)rp->GenericReparseBuffer.DataBuffer = 2;   /* the version */
+    RtlCopyMemory(rp->GenericReparseBuffer.DataBuffer + 4, target, tlen);
+    *out = rp;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS relative_link(const char* target, size_t tlen, void** out, ULONG* len) {
+    WCHAR* path;
+    USHORT bytes;
+    NTSTATUS Status = relative_target(target, tlen, &path, &bytes);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = windows_link(L"", path, bytes, SYMLINK_FLAG_RELATIVE, out, len);
+    e4_free(path);
+    return Status;
+}
+
+/* the reparse data of a file, for ExFreePool */
 NTSTATUS e4_build_reparse(e4_fcb* fcb, void** out, ULONG* outlen) {
-    PREPARSE_DATA_BUFFER rp;
-    ULONG tag = e4_reparse_tag(&fcb->attr), len;
-    char* t = NULL;
+    ULONG tag = e4_reparse_tag(&fcb->attr);
+    char* target;
     size_t tlen = 0;
     NTSTATUS Status;
     int err;
@@ -139,123 +222,27 @@ NTSTATUS e4_build_reparse(e4_fcb* fcb, void** out, ULONG* outlen) {
         return STATUS_NOT_A_REPARSE_POINT;
     if (fcb->attr.reparse)
         return load_kept(fcb, out, outlen);
-
     if (tag != IO_REPARSE_TAG_SYMLINK) {
-        len = REPARSE_DATA_BUFFER_HEADER_SIZE;
-        rp = ExAllocatePoolWithTag(PagedPool, len, E4_TAG);
-        if (!rp)
-            return STATUS_INSUFFICIENT_RESOURCES;
-        RtlZeroMemory(rp, len);
-        rp->ReparseTag = tag;
-        *out = rp;
-        *outlen = len;
-        return STATUS_SUCCESS;
+        *out = new_data(tag, 0, outlen);
+        return *out ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    t = e4_alloc(PagedPool, MAX_TARGET);
-    if (!t)
+    target = e4_alloc(PagedPool, MAX_TARGET);
+    if (!target)
         return STATUS_INSUFFICIENT_RESOURCES;
     e4_ilock_shared(fcb->inode);
-    err = e4_readlink(fcb->inode, t, MAX_TARGET, &tlen);
+    err = e4_readlink(fcb->inode, target, MAX_TARGET, &tlen);
     e4_iunlock(fcb->inode);
-    if (err) {
-        e4_free(t);
-        return e4_status(err);
-    }
-
-    if (drive_target(t, tlen)) {
-        /* \??\C:\rest as the substitute name, C:\rest as the print name */
-        WCHAR* w = NULL;
-        USHORT wb = 0, pb;
-        size_t rest = 6;
-
-        while (rest < tlen && t[rest] == '/')
-            rest++;
-        if (rest < tlen) {
-            Status = relative_target(t + rest, tlen - rest, &w, &wb);
-            if (!NT_SUCCESS(Status)) {
-                e4_free(t);
-                return Status;
-            }
-        }
-        pb = (USHORT)(3 * sizeof(WCHAR) + wb);   /* C:\ */
-        len = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) + 4 * sizeof(WCHAR) + 2 * (ULONG)pb;
-        rp = ExAllocatePoolWithTag(PagedPool, len, E4_TAG);
-        if (!rp) {
-            e4_free(w);
-            e4_free(t);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        RtlZeroMemory(rp, len);
-        rp->ReparseTag = IO_REPARSE_TAG_SYMLINK;
-        rp->ReparseDataLength = (USHORT)(len - REPARSE_DATA_BUFFER_HEADER_SIZE);
-        rp->SymbolicLinkReparseBuffer.SubstituteNameOffset = 0;
-        rp->SymbolicLinkReparseBuffer.SubstituteNameLength = (USHORT)(4 * sizeof(WCHAR) + pb);
-        rp->SymbolicLinkReparseBuffer.PrintNameOffset = (USHORT)(4 * sizeof(WCHAR) + pb);
-        rp->SymbolicLinkReparseBuffer.PrintNameLength = pb;
-        rp->SymbolicLinkReparseBuffer.Flags = 0;
-        {
-            WCHAR* s = rp->SymbolicLinkReparseBuffer.PathBuffer;
-            WCHAR* p = s + 4 + pb / sizeof(WCHAR);
-            WCHAR letter = (WCHAR)(t[5] >= 'a' ? t[5] - 32 : t[5]);
-
-            s[0] = L'\\';
-            s[1] = L'?';
-            s[2] = L'?';
-            s[3] = L'\\';
-            s[4] = p[0] = letter;
-            s[5] = p[1] = L':';
-            s[6] = p[2] = L'\\';
-            if (wb) {
-                RtlCopyMemory(s + 7, w, wb);
-                RtlCopyMemory(p + 3, w, wb);
-            }
-        }
-        e4_free(w);
-    } else if (tlen == 0 || t[0] == '/') {
-        len = REPARSE_DATA_BUFFER_HEADER_SIZE + 4 + (ULONG)tlen;
-        rp = ExAllocatePoolWithTag(PagedPool, len, E4_TAG);
-        if (!rp) {
-            e4_free(t);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        RtlZeroMemory(rp, len);
-        rp->ReparseTag = IO_REPARSE_TAG_LX_SYMLINK_E4;
-        rp->ReparseDataLength = (USHORT)(4 + tlen);
-        *(ULONG*)rp->GenericReparseBuffer.DataBuffer = 2;
-        RtlCopyMemory(rp->GenericReparseBuffer.DataBuffer + 4, t, tlen);
-    } else {
-        WCHAR* w;
-        USHORT wb;
-
-        Status = relative_target(t, tlen, &w, &wb);
-        if (!NT_SUCCESS(Status)) {
-            e4_free(t);
-            return Status;
-        }
-        len = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) + 2 * (ULONG)wb;
-        rp = ExAllocatePoolWithTag(PagedPool, len, E4_TAG);
-        if (!rp) {
-            e4_free(w);
-            e4_free(t);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        RtlZeroMemory(rp, len);
-        rp->ReparseTag = IO_REPARSE_TAG_SYMLINK;
-        rp->ReparseDataLength = (USHORT)(len - REPARSE_DATA_BUFFER_HEADER_SIZE);
-        rp->SymbolicLinkReparseBuffer.SubstituteNameOffset = 0;
-        rp->SymbolicLinkReparseBuffer.SubstituteNameLength = wb;
-        rp->SymbolicLinkReparseBuffer.PrintNameOffset = wb;
-        rp->SymbolicLinkReparseBuffer.PrintNameLength = wb;
-        rp->SymbolicLinkReparseBuffer.Flags = SYMLINK_FLAG_RELATIVE;
-        RtlCopyMemory(rp->SymbolicLinkReparseBuffer.PathBuffer, w, wb);
-        RtlCopyMemory((uint8_t*)rp->SymbolicLinkReparseBuffer.PathBuffer + wb, w, wb);
-        e4_free(w);
-    }
-    e4_free(t);
-    *out = rp;
-    *outlen = len;
-    return STATUS_SUCCESS;
+    if (err)
+        Status = e4_status(err);
+    else if (is_on_drive(target, tlen))
+        Status = drive_link(target, tlen, out, outlen);
+    else if (!tlen || target[0] == '/')
+        Status = wsl_link(target, tlen, out, outlen);
+    else
+        Status = relative_link(target, tlen, out, outlen);
+    e4_free(target);
+    return Status;
 }
 
 /* FSCTL_GET_REPARSE_POINT */
@@ -330,84 +317,48 @@ static NTSTATUS linux_path(const WCHAR* p, USHORT units, const char* prefix, cha
     return STATUS_SUCCESS;
 }
 
-/* A symlink that Linux can follow, too: the empty file or directory becomes one. STATUS_NOT_SUPPORTED: Linux can't */
-static NTSTATUS make_linux_link(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len) {
-    const REPARSE_DATA_BUFFER* rp = data;
+/* where a link of Windows leads, as Linux' path; STATUS_NOT_SUPPORTED: it has none */
+static NTSTATUS linux_target(const REPARSE_DATA_BUFFER* rp, char* target, size_t* tlen) {
+    const WCHAR* path = rp->SymbolicLinkReparseBuffer.PathBuffer + rp->SymbolicLinkReparseBuffer.SubstituteNameOffset / sizeof(WCHAR);
+    USHORT units = rp->SymbolicLinkReparseBuffer.SubstituteNameLength / sizeof(WCHAR);
+    char prefix[8] = "/mnt/x/";
+    NTSTATUS Status;
+
+    if (rp->SymbolicLinkReparseBuffer.Flags & SYMLINK_FLAG_RELATIVE)
+        return path[0] == L'\\' ? STATUS_NOT_SUPPORTED      /* (relative to the drive's root: no meaning here) */
+                                : linux_path(path, units, "", target, MAX_TARGET, tlen);
+    /* \??\C:\... (or C:\...): /mnt/c/... */
+    if (units >= 4 && path[0] == L'\\' && path[1] == L'?' && path[2] == L'?' && path[3] == L'\\') {
+        path += 4;
+        units -= 4;
+    }
+    if (units < 2 || path[1] != L':' || !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')))
+        return STATUS_NOT_SUPPORTED;    /* UNC and volume GUID paths */
+    prefix[5] = (char)(path[0] >= L'a' ? path[0] : path[0] + 32);
+    Status = linux_path(path + 2, units - 2, prefix, target, MAX_TARGET, tlen);
+    if (NT_SUCCESS(Status) && *tlen > 6 && target[*tlen - 1] == '/')
+        --*tlen;
+    return Status;
+}
+
+/* where a link of WSL leads */
+static NTSTATUS wsl_target(const REPARSE_DATA_BUFFER* rp, char* target, size_t* tlen) {
+    if (rp->ReparseDataLength < 5 || *(const ULONG*)rp->GenericReparseBuffer.DataBuffer != 2)
+        return STATUS_IO_REPARSE_DATA_INVALID;
+    *tlen = rp->ReparseDataLength - 4u;
+    if (*tlen >= MAX_TARGET)
+        return STATUS_NAME_TOO_LONG;
+    RtlCopyMemory(target, rp->GenericReparseBuffer.DataBuffer + 4, *tlen);
+    return STATUS_SUCCESS;
+}
+
+/* the file, which has the name that its handle was opened by, becomes a symlink; its attributes stay */
+static int become_symlink(e4_fcb* fcb, e4_ccb* ccb, const char* target, size_t tlen) {
     e4_vcb* vcb = fcb->vcb;
-    char* target;
-    size_t tlen = 0;
-    struct e4_inode* dir;
     ULONG attributes = e4_file_attributes(&fcb->attr, ccb->dot_name);
     bool was_dir = fcb->is_dir;
-    NTSTATUS Status = STATUS_SUCCESS;
+    struct e4_inode* dir;
     int err;
-
-    UNREFERENCED_PARAMETER(len);
-    /* (a link of Linux has no streams that other programs than this driver could read) */
-    if (!ccb->parent || (!was_dir && (fcb->header.FileSize.QuadPart || fcb->attr.size)) || e4_stream_any(fcb))
-        return STATUS_NOT_SUPPORTED;
-    target = e4_alloc(PagedPool, MAX_TARGET);
-    if (!target)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    if (rp->ReparseTag == IO_REPARSE_TAG_SYMLINK) {
-        const struct {
-            USHORT so, sl, po, pl;
-            ULONG flags;
-        }* h = (const void*)&rp->SymbolicLinkReparseBuffer;
-        ULONG room = rp->ReparseDataLength;
-        const WCHAR* base = rp->SymbolicLinkReparseBuffer.PathBuffer;
-        ULONG fixed = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) - REPARSE_DATA_BUFFER_HEADER_SIZE;
-        const WCHAR* sub;
-        USHORT units;
-
-        if (room < fixed || (ULONG)h->so + h->sl > room - fixed || (h->so | h->sl) & 1 || !h->sl) {
-            Status = STATUS_IO_REPARSE_DATA_INVALID;
-            goto out;
-        }
-        sub = (const WCHAR*)((const uint8_t*)base + h->so);
-        units = h->sl / sizeof(WCHAR);
-        if (h->flags & SYMLINK_FLAG_RELATIVE) {
-            if (sub[0] == L'\\') {
-                Status = STATUS_NOT_SUPPORTED;  /* relative to the drive's root: no meaning here */
-                goto out;
-            }
-            Status = linux_path(sub, units, "", target, MAX_TARGET, &tlen);
-        } else {
-            /* \??\C:\... (or C:\...) → /mnt/c/... */
-            char prefix[8] = "/mnt/x/";
-            if (units >= 4 && sub[0] == L'\\' && sub[1] == L'?' && sub[2] == L'?' && sub[3] == L'\\') {
-                sub += 4;
-                units -= 4;
-            }
-            if (units < 2 || sub[1] != L':' || !((sub[0] >= L'A' && sub[0] <= L'Z') || (sub[0] >= L'a' && sub[0] <= L'z'))) {
-                Status = STATUS_NOT_SUPPORTED;  /* UNC and volume GUID paths */
-                goto out;
-            }
-            prefix[5] = (char)(sub[0] >= L'a' ? sub[0] : sub[0] + 32);
-            Status = linux_path(sub + 2, units - 2, prefix, target, MAX_TARGET, &tlen);
-            if (NT_SUCCESS(Status) && tlen > 6 && target[tlen - 1] == '/')
-                tlen--;
-        }
-    } else if (rp->ReparseTag == IO_REPARSE_TAG_LX_SYMLINK_E4) {
-        if (rp->ReparseDataLength < 5 || *(const ULONG*)rp->GenericReparseBuffer.DataBuffer != 2) {
-            Status = STATUS_IO_REPARSE_DATA_INVALID;
-            goto out;
-        }
-        tlen = rp->ReparseDataLength - 4u;
-        if (tlen >= MAX_TARGET) {
-            Status = STATUS_NAME_TOO_LONG;
-            goto out;
-        }
-        RtlCopyMemory(target, rp->GenericReparseBuffer.DataBuffer + 4, tlen);
-    } else
-        Status = STATUS_NOT_SUPPORTED;
-    if (!NT_SUCCESS(Status))
-        goto out;
-    if (!tlen) {
-        Status = STATUS_IO_REPARSE_DATA_INVALID;
-        goto out;
-    }
 
     ExAcquireResourceSharedLite(&vcb->ns, TRUE);
     err = e4_iget(vcb->fs, ccb->parent, &dir);
@@ -431,9 +382,30 @@ static NTSTATUS make_linux_link(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULON
         fcb->leads_to_folder = was_dir;
         e4_keep_attributes(fcb, ccb->dot_name, attributes & ~FILE_ATTRIBUTE_READONLY);
     }
-    if (err)
-        Status = err == E4_ERR_NOSPC ? STATUS_DISK_FULL : err == E4_ERR_NAMETOOLONG ? STATUS_NAME_TOO_LONG : e4_status(err);
-out:
+    return err;
+}
+
+/* A symlink that Linux can follow, too: the empty file or directory becomes one. rp is sound. STATUS_NOT_SUPPORTED: Linux
+ * can't */
+static NTSTATUS make_linux_link(e4_fcb* fcb, e4_ccb* ccb, const REPARSE_DATA_BUFFER* rp) {
+    char* target;
+    size_t tlen = 0;
+    NTSTATUS Status;
+
+    /* (a link of Linux has no streams that other programs than this driver could read) */
+    if (!ccb->parent || (!fcb->is_dir && (fcb->header.FileSize.QuadPart || fcb->attr.size)) || e4_stream_any(fcb))
+        return STATUS_NOT_SUPPORTED;
+    target = e4_alloc(PagedPool, MAX_TARGET);
+    if (!target)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Status = rp->ReparseTag == IO_REPARSE_TAG_SYMLINK ? linux_target(rp, target, &tlen) : wsl_target(rp, target, &tlen);
+    if (NT_SUCCESS(Status) && !tlen)
+        Status = STATUS_IO_REPARSE_DATA_INVALID;
+    if (NT_SUCCESS(Status)) {
+        int err = become_symlink(fcb, ccb, target, tlen);
+
+        Status = err == E4_ERR_NAMETOOLONG ? STATUS_NAME_TOO_LONG : err ? e4_status(err) : STATUS_SUCCESS;
+    }
     e4_free(target);
     return Status;
 }
@@ -445,14 +417,7 @@ static NTSTATUS store_kept(e4_fcb* fcb, const void* data, ULONG len) {
     err = e4_xattr_set(fcb->inode, E4_XATTR_INDEX_USER, E4_XATTR_REPARSE, sizeof(E4_XATTR_REPARSE) - 1, data, len, 0);
     e4_iunlock(fcb->inode);
     e4_fcb_refresh(fcb);
-    if (err == E4_ERR_NOSPC) {
-        struct e4_statfs st;
-
-        /* more often than the disk, the file's attributes are full */
-        e4_statfs(fcb->vcb->fs, &st);
-        return st.avail_blocks ? STATUS_FILE_TOO_LARGE : STATUS_DISK_FULL;
-    }
-    return err ? e4_status(err) : STATUS_SUCCESS;
+    return err ? e4_xattr_status(fcb, err) : STATUS_SUCCESS;
 }
 
 /* whether the reparse point that a file has is of the same owner as this one */
@@ -521,7 +486,7 @@ NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, bool by_stream, const void* da
 
     Status = STATUS_NOT_SUPPORTED;
     if (!fcb->attr.reparse && (rp->ReparseTag == IO_REPARSE_TAG_SYMLINK || rp->ReparseTag == IO_REPARSE_TAG_LX_SYMLINK_E4))
-        Status = make_linux_link(fcb, ccb, data, len);
+        Status = make_linux_link(fcb, ccb, rp);
     if (Status == STATUS_NOT_SUPPORTED)
         Status = store_kept(fcb, data, len);
     if (NT_SUCCESS(Status))

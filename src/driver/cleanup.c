@@ -136,6 +136,8 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
 
     if (!fcb || fcb->type != E4_NODE_FCB)
         return e4_complete(Irp, STATUS_SUCCESS, 0);
+    if (ccb)
+        ccb->closed = true;
     if (fcb->base)
         return cleanup_stream(vcb, Irp, fcb, ccb);
 

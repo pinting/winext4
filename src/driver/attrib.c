@@ -149,7 +149,7 @@ NTSTATUS e4_keep_attributes(e4_fcb* fcb, bool dot, ULONG want) {
     err = e4_dos_set(fcb->inode, keep);
     e4_iunlock(fcb->inode);
     e4_fcb_refresh(fcb);
-    return err == E4_ERR_NOSPC ? STATUS_DISK_FULL : err ? e4_status(err) : STATUS_SUCCESS;
+    return err ? e4_xattr_status(fcb, err) : STATUS_SUCCESS;
 }
 
 /* a file that was written to or renamed is to be archived again; main held exclusively */
