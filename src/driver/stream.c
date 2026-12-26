@@ -236,9 +236,39 @@ bool e4_stream_any(e4_fcb* file) {
     return any;
 }
 
-/* A file that is emptied loses its streams, whoever has them open: their handles have nothing to read any more. The
- * file's main held exclusively */
-NTSTATUS e4_stream_remove_all(e4_fcb* file) {
+/* "path:stream", to be freed with e4_free */
+static NTSTATUS make_path(const UNICODE_STRING* path, const e4_stream_name* stream, UNICODE_STRING* name) {
+    WCHAR* buf = e4_alloc(PagedPool, path->Length + (MAX_CHARS + 1) * sizeof(WCHAR));
+    ULONG chars, len;
+
+    if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlCopyMemory(buf, path->Buffer, path->Length);
+    buf[path->Length / sizeof(WCHAR)] = L':';
+    chars = stream_name(stream->name, stream->len, buf + path->Length / sizeof(WCHAR) + 1);
+    len = path->Length + (chars + 1) * sizeof(WCHAR);
+    if (len > 0xFFF0) {
+        e4_free(buf);
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+    name->Buffer = buf;
+    name->Length = name->MaximumLength = (USHORT)len;
+    return STATUS_SUCCESS;
+}
+
+/* who watches the folder is told; without memory for the name, nobody is */
+static void notify_removal(e4_vcb* vcb, const UNICODE_STRING* path, const e4_stream_name* stream) {
+    UNICODE_STRING name;
+
+    if (!NT_SUCCESS(make_path(path, stream, &name)))
+        return;
+    e4_notify(vcb, &name, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM);
+    e4_free(name.Buffer);
+}
+
+/* A file that is emptied loses its streams, whoever has them open: their handles have nothing to read any more. path: the
+ * file's; its main held exclusively */
+NTSTATUS e4_stream_remove_all(e4_fcb* file, const UNICODE_STRING* path) {
     e4_stream_name* stream;
     NTSTATUS Status = STATUS_SUCCESS;
 
@@ -259,8 +289,10 @@ NTSTATUS e4_stream_remove_all(e4_fcb* file) {
             break;
         }
         Status = e4_stream_remove(file, stream);
-        if (NT_SUCCESS(Status))
+        if (NT_SUCCESS(Status)) {
             e4_fcb_forget_stream(file, stream, true);
+            notify_removal(file->vcb, path, stream);
+        }
     }
     e4_free(stream);
     return Status;
@@ -742,23 +774,13 @@ UNICODE_STRING e4_file_path(const e4_ccb* ccb) {
 
 /* ":stream" behind the path of a handle that others can't see yet, or whose names are locked */
 NTSTATUS e4_stream_append(e4_ccb* ccb, const e4_stream_name* stream) {
-    UNICODE_STRING path = e4_file_path(ccb);
-    WCHAR* buf = e4_alloc(PagedPool, path.Length + (MAX_CHARS + 1) * sizeof(WCHAR));
-    ULONG chars, len;
+    UNICODE_STRING path = e4_file_path(ccb), name;
+    NTSTATUS Status = make_path(&path, stream, &name);
 
-    if (!buf)
-        return STATUS_INSUFFICIENT_RESOURCES;
-    RtlCopyMemory(buf, path.Buffer, path.Length);
-    buf[path.Length / sizeof(WCHAR)] = L':';
-    chars = stream_name(stream->name, stream->len, buf + path.Length / sizeof(WCHAR) + 1);
-    len = path.Length + (chars + 1) * sizeof(WCHAR);
-    if (len > 0xFFF0) {
-        e4_free(buf);
-        return STATUS_OBJECT_NAME_INVALID;
-    }
+    if (!NT_SUCCESS(Status))
+        return Status;
     e4_free(ccb->name.Buffer);
-    ccb->name.Buffer = buf;
-    ccb->name.Length = ccb->name.MaximumLength = (USHORT)len;
+    ccb->name = name;
     return STATUS_SUCCESS;
 }
 

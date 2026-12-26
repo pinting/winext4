@@ -500,7 +500,7 @@ bool e4_is_stream_attribute(const char* name, unsigned len);
 NTSTATUS e4_stream_find(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_name* found);
 NTSTATUS e4_stream_make(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_name* made);
 NTSTATUS e4_stream_remove(e4_fcb* file, const e4_stream_name* stream);
-NTSTATUS e4_stream_remove_all(e4_fcb* file);
+NTSTATUS e4_stream_remove_all(e4_fcb* file, const UNICODE_STRING* path);
 bool e4_stream_any(e4_fcb* file);
 NTSTATUS e4_stream_list(e4_fcb* file, void* out, ULONG room, ULONG* used);
 NTSTATUS e4_stream_resize(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
