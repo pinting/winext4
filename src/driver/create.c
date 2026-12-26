@@ -90,6 +90,10 @@ again:
     else if ((r->options & FILE_DELETE_ON_CLOSE) && !fcb->is_dir && !fcb->is_volume && fcb->sop.ImageSectionObject &&
              !MmFlushImageSection(&fcb->sop, MmFlushForWrite))
         Status = STATUS_CANNOT_DELETE;  /* a running program */
+    else if (!(r->share & FILE_SHARE_WRITE) && !fcb->is_dir && !fcb->is_volume &&
+             (granted & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE | DELETE)) &&
+             MmDoesFileHaveUserWritableReferences(&fcb->sop))
+        Status = STATUS_SHARING_VIOLATION;  /* mapped by a program that has closed its handles, but can write to it */
     else if (fcb->handles > 0) {
         if (overwrite)
             Status = IoCheckShareAccess(granted | FILE_WRITE_DATA, r->share, r->fo, &fcb->share, FALSE);
