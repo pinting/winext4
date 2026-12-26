@@ -131,6 +131,15 @@ static ULONG stream_name(const char* name, unsigned len, WCHAR* out) {
     return n > 0 ? (ULONG)n : 0;
 }
 
+/* Links and devices can't have attributes of the user for Linux, only those of the system */
+static int index_of(const e4_fcb* file) {
+    uint16_t type = file->attr.mode & E4_S_IFMT;
+
+    return type == E4_S_IFREG || type == E4_S_IFDIR ? E4_XATTR_INDEX_USER : E4_XATTR_INDEX_TRUSTED;
+}
+
+static bool is_index(int index) { return index == E4_XATTR_INDEX_USER || index == E4_XATTR_INDEX_TRUSTED; }
+
 struct search {
     const UNICODE_STRING* want;
     e4_stream_name* found;
@@ -141,7 +150,7 @@ static int search_one(void* ctx, int index, const char* name, unsigned len, uint
     struct search* s = ctx;
     UNICODE_STRING have;
 
-    if (index != E4_XATTR_INDEX_USER)
+    if (!is_index(index))
         return 0;
     have.Buffer = s->name;
     have.Length = have.MaximumLength = (USHORT)(stream_name(name, len, s->name) * sizeof(WCHAR));
@@ -179,12 +188,10 @@ NTSTATUS e4_stream_make(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_na
 
     if (!len)
         return STATUS_OBJECT_NAME_INVALID;
-    if (!file->is_dir && (file->attr.mode & E4_S_IFMT) != E4_S_IFREG)
-        return STATUS_ACCESS_DENIED;    /* Linux gives links and devices no such attributes */
     made->len = (UCHAR)len;
     made->size = 0;
     e4_ilock_excl(file->inode);
-    err = e4_xattr_set(file->inode, E4_XATTR_INDEX_USER, made->name, len, "", 1, E4_XATTR_CREATE);
+    err = e4_xattr_set(file->inode, index_of(file), made->name, len, "", 1, E4_XATTR_CREATE);
     e4_iunlock(file->inode);
     e4_fcb_refresh(file);
     return err ? e4_xattr_status(file, err) : STATUS_SUCCESS;
@@ -194,7 +201,7 @@ NTSTATUS e4_stream_remove(e4_fcb* file, const e4_stream_name* stream) {
     int err;
 
     e4_ilock_excl(file->inode);
-    err = e4_xattr_set(file->inode, E4_XATTR_INDEX_USER, stream->name, stream->len, NULL, 0, 0);
+    err = e4_xattr_set(file->inode, index_of(file), stream->name, stream->len, NULL, 0, 0);
     e4_iunlock(file->inode);
     e4_fcb_refresh(file);
     return err && err != E4_ERR_NODATA ? e4_xattr_status(file, err) : STATUS_SUCCESS;
@@ -204,11 +211,29 @@ static int first_stream(void* ctx, int index, const char* name, unsigned len, ui
     e4_stream_name* found = ctx;
 
     UNREFERENCED_PARAMETER(value_size);
-    if (index != E4_XATTR_INDEX_USER || len <= PREFIX_LEN || !RtlEqualMemory(name, PREFIX, PREFIX_LEN))
+    if (!is_index(index) || len <= PREFIX_LEN || !RtlEqualMemory(name, PREFIX, PREFIX_LEN))
         return 0;
     RtlCopyMemory(found->name, name, len);
     found->len = (UCHAR)len;
     return 1;
+}
+
+/* whether the file has named streams; without memory to look: yes */
+bool e4_stream_any(e4_fcb* file) {
+    e4_stream_name* stream;
+    bool any = true;
+
+    if (e4_xattr_none(file->inode))
+        return false;
+    stream = e4_alloc(PagedPool, sizeof(*stream));
+    if (stream) {
+        stream->len = 0;
+        e4_ilock_shared(file->inode);
+        any = e4_xattr_list(file->inode, first_stream, stream) < 0 || stream->len;
+        e4_iunlock(file->inode);
+        e4_free(stream);
+    }
+    return any;
 }
 
 /* A file that is emptied loses its streams, whoever has them open: their handles have nothing to read any more. The
@@ -277,7 +302,7 @@ static void list_stream(struct listing* l, ULONG chars, uint64_t size, uint64_t 
 
 static int list_one(void* ctx, int index, const char* name, unsigned len, uint32_t value_size) {
     struct listing* l = ctx;
-    ULONG chars = index == E4_XATTR_INDEX_USER ? stream_name(name, len, l->name + 1) : 0;
+    ULONG chars = is_index(index) ? stream_name(name, len, l->name + 1) : 0;
     uint64_t size = value_size ? value_size - 1 : 0, bs = l->vcb->block_size;
 
     if (chars && NT_SUCCESS(l->Status))
@@ -324,13 +349,13 @@ static int load(e4_fcb* fcb, size_t room, uint8_t** value, size_t* size) {
     int err;
 
     *value = NULL;
-    err = e4_xattr_get(in, E4_XATTR_INDEX_USER, fcb->stream.name, fcb->stream.len, NULL, 0, &len);
+    err = e4_xattr_get(in, index_of(fcb->base), fcb->stream.name, fcb->stream.len, NULL, 0, &len);
     if (err && err != E4_ERR_RANGE)
         return err;
     *value = e4_zalloc(PagedPool, max(len, room) + 1);
     if (!*value)
         return E4_ERR_NOMEM;
-    err = e4_xattr_get(in, E4_XATTR_INDEX_USER, fcb->stream.name, fcb->stream.len, *value, len, &len);
+    err = e4_xattr_get(in, index_of(fcb->base), fcb->stream.name, fcb->stream.len, *value, len, &len);
     *size = len ? len - 1 : 0;
     if (err) {
         e4_free(*value);
@@ -341,7 +366,7 @@ static int load(e4_fcb* fcb, size_t room, uint8_t** value, size_t* size) {
 
 static int store(e4_fcb* fcb, uint8_t* value, size_t size) {
     value[size] = 0;
-    return e4_xattr_set(fcb->base->inode, E4_XATTR_INDEX_USER, fcb->stream.name, fcb->stream.len, value, size + 1,
+    return e4_xattr_set(fcb->base->inode, index_of(fcb->base), fcb->stream.name, fcb->stream.len, value, size + 1,
                         E4_XATTR_REPLACE);
 }
 
@@ -802,7 +827,7 @@ NTSTATUS e4_stream_rename(e4_fcb* fcb, e4_ccb* ccb, const UNICODE_STRING* to, bo
     } else if (Status != STATUS_OBJECT_NAME_NOT_FOUND)
         return Status;
     e4_ilock_excl(file->inode);
-    err = e4_xattr_rename(file->inode, E4_XATTR_INDEX_USER, fcb->stream.name, fcb->stream.len, names[1].name, names[1].len);
+    err = e4_xattr_rename(file->inode, index_of(file), fcb->stream.name, fcb->stream.len, names[1].name, names[1].len);
     e4_iunlock(file->inode);
     if (err)
         return e4_xattr_status(fcb->base, err);

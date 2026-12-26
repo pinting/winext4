@@ -272,6 +272,38 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
     return Status;
 }
 
+/* each entry's size: a multiple of 64, as the interface wants it */
+#define STATISTICS_SIZE ((sizeof(FILESYSTEM_STATISTICS) + sizeof(FAT_STATISTICS) + 63) & ~63u)
+
+/* FSCTL_FILESYSTEM_GET_STATISTICS: an entry for each processor, as much of them as fits. There's no type for other file
+ * systems than Microsoft's: FAT's has the shortest part of its own, which stays zero. */
+static NTSTATUS get_statistics(e4_vcb* vcb, void* out, ULONG room, ULONG_PTR* written) {
+    ULONG entries = min(KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS), E4_STATISTICS), all = entries * STATISTICS_SIZE;
+    uint8_t* list;
+
+    if (!out || room < sizeof(FILESYSTEM_STATISTICS))
+        return STATUS_BUFFER_TOO_SMALL;
+    list = e4_zalloc(PagedPool, all);
+    if (!list)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    for (ULONG i = 0; i < entries; i++) {
+        FILESYSTEM_STATISTICS* s = (FILESYSTEM_STATISTICS*)(list + i * STATISTICS_SIZE);
+        const e4_statistics* from = &vcb->statistics[i];
+
+        s->FileSystemType = FILESYSTEM_STATISTICS_TYPE_FAT;
+        s->Version = 1;
+        s->SizeOfCompleteStructure = STATISTICS_SIZE;
+        s->UserFileReads = s->UserDiskReads = (ULONG)from->reads;
+        s->UserFileReadBytes = (ULONG)from->read_bytes;
+        s->UserFileWrites = s->UserDiskWrites = (ULONG)from->writes;
+        s->UserFileWriteBytes = (ULONG)from->write_bytes;
+    }
+    *written = min(room, all);
+    RtlCopyMemory(out, list, *written);
+    e4_free(list);
+    return room < all ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
 NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     ULONG code = sl->Parameters.FileSystemControl.FsControlCode;
@@ -290,6 +322,10 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
 
     switch (code) {
     case FSCTL_GET_REPARSE_POINT:
+        if (sl->Parameters.FileSystemControl.InputBufferLength)
+            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+        if (!outlen || !Irp->AssociatedIrp.SystemBuffer)
+            return e4_complete(Irp, STATUS_INVALID_USER_BUFFER, 0);
         if (!e4_file_of(fcb)->inode)
             return e4_complete(Irp, STATUS_NOT_A_REPARSE_POINT, 0);
         Status = e4_get_reparse(e4_file_of(fcb), Irp, Irp->AssociatedIrp.SystemBuffer, outlen, &info);
@@ -313,31 +349,47 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
         info = sizeof(ULONG);
         Status = STATUS_SUCCESS;
         break;
+    case FSCTL_CREATE_OR_GET_OBJECT_ID:
+    case FSCTL_GET_OBJECT_ID:
+    case FSCTL_SET_OBJECT_ID:
+    case FSCTL_SET_OBJECT_ID_EXTENDED:
+    case FSCTL_DELETE_OBJECT_ID:
+        Status = e4_object_id_fsctl(Irp, &info);
+        break;
+    case FSCTL_FILESYSTEM_GET_STATISTICS:
+        Status = get_statistics(vcb, Irp->AssociatedIrp.SystemBuffer, outlen, &info);
+        break;
     case FSCTL_ALLOW_EXTENDED_DASD_IO:
         Status = STATUS_SUCCESS;
         break;
     case FSCTL_SET_REPARSE_POINT:
         if (vcb->flags & VCB_READONLY)
             Status = STATUS_MEDIA_WRITE_PROTECTED;
-        else if (!fcb->inode || !sl->FileObject->FsContext2)
+        else if (!e4_file_of(fcb)->inode || !ccb || outlen)
             Status = STATUS_INVALID_PARAMETER;
         else {
-            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-            Status = e4_set_reparse(fcb, ccb, Irp->AssociatedIrp.SystemBuffer,
+            e4_fcb* file = e4_file_of(fcb);     /* (a stream's handle does as well as the file's) */
+
+            ExAcquireResourceExclusiveLite(&file->main, TRUE);
+            Status = e4_set_reparse(file, ccb, file != fcb, Irp->AssociatedIrp.SystemBuffer,
                                     sl->Parameters.FileSystemControl.InputBufferLength);
-            ExReleaseResourceLite(&fcb->main);
+            ExReleaseResourceLite(&file->main);
         }
         break;
     case FSCTL_DELETE_REPARSE_POINT:
         if (vcb->flags & VCB_READONLY)
             Status = STATUS_MEDIA_WRITE_PROTECTED;
-        else if (!fcb->inode || !ccb)
+        else if (outlen)
+            Status = STATUS_INVALID_PARAMETER;
+        else if (!e4_file_of(fcb)->inode || !ccb)
             Status = STATUS_NOT_A_REPARSE_POINT;
         else {
-            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-            Status = e4_delete_reparse(fcb, ccb, Irp->AssociatedIrp.SystemBuffer,
+            e4_fcb* file = e4_file_of(fcb);
+
+            ExAcquireResourceExclusiveLite(&file->main, TRUE);
+            Status = e4_delete_reparse(file, ccb, Irp->AssociatedIrp.SystemBuffer,
                                        sl->Parameters.FileSystemControl.InputBufferLength);
-            ExReleaseResourceLite(&fcb->main);
+            ExReleaseResourceLite(&file->main);
         }
         break;
     case FSCTL_SET_SPARSE:

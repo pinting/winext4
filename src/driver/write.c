@@ -57,6 +57,9 @@ void e4_undo_prealloc(e4_fcb* fcb, uint64_t off, uint64_t end) {
     e4_ilock_excl(fcb->inode);
     e4_fallocate(fcb->inode, from, end - from, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
     e4_iunlock(fcb->inode);
+    /* (those that were there before go as well: a write mustn't count on them) */
+    if (fcb->alloc_valid_end > from)
+        fcb->alloc_valid_end = from;
 }
 
 /* allocates the holes of a range for a cached write; the inode locked exclusively */
@@ -494,6 +497,12 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     e4_fcb* fcb = e4_named_stream(Irp);
 
+    if (Irp->Flags & (IRP_PAGING_IO | IRP_NOCACHE)) {
+        e4_statistics* s = e4_statistics_here(vcb);
+
+        InterlockedIncrement(&s->writes);
+        InterlockedAdd(&s->write_bytes, (LONG)sl->Parameters.Write.Length);
+    }
     if (fcb)
         return e4_stream_write(fcb, Irp);
     if (!(sl->MinorFunction & IRP_MN_COMPLETE) && e4_post_direct(vcb, Irp, write_posted))

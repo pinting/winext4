@@ -225,6 +225,13 @@ enum { VD_ACTIVE = 0, VD_CLOSING = 1, VD_DEAD = 2 };
 
 struct e4_fcb;
 
+/* what FSCTL_FILESYSTEM_GET_STATISTICS tells of one processor: requests that went past the cache */
+typedef struct {
+    volatile LONG reads, read_bytes, writes, write_bytes;
+    ULONG apart[12];                    /* (a cache line for each) */
+} e4_statistics;
+#define E4_STATISTICS 64
+
 typedef struct e4_vcb {
     ULONG type;                         /* E4_NODE_VCB */
     PDEVICE_OBJECT vdo;
@@ -259,6 +266,7 @@ typedef struct e4_vcb {
     volatile LONG open_handles;
     volatile LONG flags;                /* VCB_*: e4_vcb_set, e4_vcb_clear */
     LONG64 seq;                         /* the mount's number */
+    e4_statistics statistics[E4_STATISTICS];
     PVPB spare_vpb;                     /* for the device when this is dismounted with files open */
     bool own_vpb;                       /* dismounted: vpb isn't the device's any more */
     PFILE_OBJECT locker;
@@ -365,6 +373,10 @@ typedef struct e4_ccb {
     bool manages;                       /* and by somebody who may lock and dismount it */
     ULONG ea_index;                     /* EA enumeration */
 } e4_ccb;
+
+static inline e4_statistics* e4_statistics_here(e4_vcb* vcb) {
+    return &vcb->statistics[KeGetCurrentProcessorNumberEx(NULL) % E4_STATISTICS];
+}
 
 /* the FCB of the file: what isn't about one stream's data is asked of it */
 static inline e4_fcb* e4_file_of(e4_fcb* fcb) { return fcb->base ? fcb->base : fcb; }
@@ -489,6 +501,7 @@ NTSTATUS e4_stream_find(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_na
 NTSTATUS e4_stream_make(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_name* made);
 NTSTATUS e4_stream_remove(e4_fcb* file, const e4_stream_name* stream);
 NTSTATUS e4_stream_remove_all(e4_fcb* file);
+bool e4_stream_any(e4_fcb* file);
 NTSTATUS e4_stream_list(e4_fcb* file, void* out, ULONG room, ULONG* used);
 NTSTATUS e4_stream_resize(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
 NTSTATUS e4_stream_read(e4_fcb* fcb, PIRP Irp);
@@ -537,6 +550,8 @@ NTSTATUS e4_set_volume(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_dir_control(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_set_ea(e4_vcb* vcb, PIRP Irp);
+/* objectid.c */
+NTSTATUS e4_object_id_fsctl(PIRP Irp, ULONG_PTR* written);
 /* security.c */
 typedef struct {
     PACCESS_STATE access;               /* of the create, or NULL */
@@ -571,7 +586,7 @@ NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_fsd_pnp(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_get_reparse(e4_fcb* fcb, PIRP Irp, void* out, ULONG outlen, ULONG_PTR* written);
 NTSTATUS e4_build_reparse(e4_fcb* fcb, void** out, ULONG* outlen);
-NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len);
+NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, bool by_stream, const void* data, ULONG len);
 NTSTATUS e4_delete_reparse(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len);
 bool e4_link_is_folder(e4_vcb* vcb, uint32_t dir, struct e4_inode* link);
 void e4_fastio_init(void);

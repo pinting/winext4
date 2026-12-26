@@ -41,7 +41,8 @@ static bool valid_ea_name(const char* name, unsigned len) {
 
     /* (e4_dos_set's, and named streams) */
     if (len == 0 || len > 254 || name_eq(name, len, "DOSATTRIB", 9) ||
-        name_eq(name, len, E4_XATTR_REPARSE, sizeof(E4_XATTR_REPARSE) - 1) || e4_is_stream_attribute(name, len))
+        name_eq(name, len, E4_XATTR_REPARSE, sizeof(E4_XATTR_REPARSE) - 1) ||
+        name_eq(name, len, E4_XATTR_OBJECT_ID, sizeof(E4_XATTR_OBJECT_ID) - 1) || e4_is_stream_attribute(name, len))
         return false;
     for (unsigned i = 0; i < len; i++) {
         unsigned char c = (unsigned char)name[i];

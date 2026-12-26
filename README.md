@@ -51,6 +51,9 @@ WinExt4 draws on.
   partitions. Each volume keeps its letter.
 * Safe removal and recovery from disks that are pulled out.
 * Journaled metadata (jbd2). The journal is replayed at mount.
+* Windows' file attributes (hidden, system, archive), named streams, junctions and other reparse
+  points, access rights with inheritance and object IDs. They are kept in extended attributes, most of
+  them where Samba keeps them. Names that start with a dot are hidden.
 * Sparse files, hard links, symlinks, POSIX deletes and renames, case-sensitive and case-insensitive
   lookups, oplocks, `user.*` extended attributes and WSL's `$LX*` attributes.
 * TRIM once the journal can't bring freed space back.
@@ -74,12 +77,19 @@ WinExt4 draws on.
 * Fast commits (`fast_commit`) aren't replayed. If Linux went down with pending ones, the volume is
   mounted read-only so nothing is lost. Mount it in Linux once or run `e2fsck` on it (WSL works) and
   it mounts read-write again.
-* POSIX ACLs aren't mapped to Windows ACLs. Only the read-only attribute follows the write
-  permission.
+* Windows and Linux don't see each other's access rights. Linux goes by owner, mode and POSIX ACLs,
+  Windows by the rights that were set in Windows. Files without such rights are open to every user of
+  the PC. Only the read-only attribute follows the write permission.
+* The access rights that Samba writes by default (versions 2 to 4 of its format) aren't read.
+* Streams, reparse points, access rights and extended attributes of a file share about 4 KB. A stream
+  that doesn't fit fails with "file too large". On volumes with `ea_inode` (`mkfs.ext4 -O ea_inode`)
+  each of them can have 64 KB.
+* A symlink made in Linux can be deleted in Windows but not turned into something else.
+* Reading a file doesn't change its last access time. That spares the disk.
+* Files can't be opened by their object ID or by a short name (8.3). There are no quotas, no change
+  journal and no EFS.
 * Encrypted files and folders (`encrypt`) are listed but can't be opened. Files with fs-verity
   (`verity`) are read-only.
-* The names of a file with several hard links can't be listed (`fsutil hardlink list`,
-  `FindFirstFileNameW`).
 * Volumes with `compression` or `dirdata` aren't mounted. External journals (`journal_dev`) have to be
   clean. Online resize isn't supported.
 * Replacing or uninstalling `winext4.sys` takes a restart because Windows doesn't unload file system

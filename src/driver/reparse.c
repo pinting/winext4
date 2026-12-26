@@ -74,13 +74,16 @@ static bool is_within(ULONG data, ULONG header, USHORT offset, USHORT length) {
 }
 
 /* Whether the I/O manager can be given it: what is on the disk may be from anybody */
+/* one that Windows gives out ([MS-FSCC] 2.1.2.1): not 0, 1 or 2, and nothing in the bits that are reserved */
+static bool is_tag(ULONG tag) { return tag > 2 && !(tag & 0x0FFF0000); }
+
 static bool is_sound(const REPARSE_DATA_BUFFER* rp, ULONG len) {
     ULONG data;
 
     if (len < REPARSE_DATA_BUFFER_HEADER_SIZE || len > E4_REPARSE_MAX)
         return false;
     data = rp->ReparseDataLength;
-    if (rp->ReparseTag <= IO_REPARSE_TAG_RESERVED_ONE)
+    if (!is_tag(rp->ReparseTag))
         return false;
     if (!IsReparseTagMicrosoft(rp->ReparseTag))
         return len == data + REPARSE_GUID_DATA_BUFFER_HEADER_SIZE;
@@ -340,7 +343,8 @@ static NTSTATUS make_linux_link(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULON
     int err;
 
     UNREFERENCED_PARAMETER(len);
-    if (!ccb->parent || (!was_dir && (fcb->header.FileSize.QuadPart || fcb->attr.size)))
+    /* (a link of Linux has no streams that other programs than this driver could read) */
+    if (!ccb->parent || (!was_dir && (fcb->header.FileSize.QuadPart || fcb->attr.size)) || e4_stream_any(fcb))
         return STATUS_NOT_SUPPORTED;
     target = e4_alloc(PagedPool, MAX_TARGET);
     if (!target)
@@ -479,22 +483,25 @@ static void changed(e4_fcb* fcb, e4_ccb* ccb) {
     e4_notify(fcb->vcb, &ccb->name, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_ACTION_MODIFIED);
 }
 
-/* FSCTL_SET_REPARSE_POINT ([MS-FSA] 2.1.5.10.37); main held exclusively */
-NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len) {
+/* FSCTL_SET_REPARSE_POINT ([MS-FSA] 2.1.5.10.37) for the file fcb; by_stream: the handle is that of one of its named
+ * streams. main held exclusively */
+NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, bool by_stream, const void* data, ULONG len) {
     const REPARSE_DATA_BUFFER* rp = data;
     uint16_t type = fcb->attr.mode & E4_S_IFMT;
     NTSTATUS Status;
 
     if (!may_change(ccb))
         return STATUS_ACCESS_DENIED;
+    if (!data || !len)
+        return STATUS_INVALID_BUFFER_SIZE;
     if (len < REPARSE_DATA_BUFFER_HEADER_SIZE || len > E4_REPARSE_MAX)
         return STATUS_IO_REPARSE_DATA_INVALID;
-    if (rp->ReparseTag <= IO_REPARSE_TAG_RESERVED_ONE)
+    if (!is_tag(rp->ReparseTag))
         return STATUS_IO_REPARSE_TAG_INVALID;
+    if (rp->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT && (!fcb->is_dir || by_stream))
+        return STATUS_NOT_A_DIRECTORY;
     if (!is_sound(rp, len))
         return STATUS_IO_REPARSE_DATA_INVALID;
-    if (rp->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT && !fcb->is_dir)
-        return STATUS_NOT_A_DIRECTORY;
     if (fcb->ino == E4_ROOT_INO)
         return STATUS_ACCESS_DENIED;
     if (e4_reparse_tag(&fcb->attr)) {
@@ -529,9 +536,11 @@ NTSTATUS e4_delete_reparse(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len
 
     if (!may_change(ccb))
         return STATUS_ACCESS_DENIED;
+    if (!data || !len)
+        return STATUS_INVALID_BUFFER_SIZE;
     if ((len != REPARSE_DATA_BUFFER_HEADER_SIZE && len != REPARSE_GUID_DATA_BUFFER_HEADER_SIZE) || rp->ReparseDataLength)
         return STATUS_IO_REPARSE_DATA_INVALID;
-    if (rp->ReparseTag <= IO_REPARSE_TAG_RESERVED_ONE)
+    if (!is_tag(rp->ReparseTag))
         return STATUS_IO_REPARSE_TAG_INVALID;
     if (!IsReparseTagMicrosoft(rp->ReparseTag) && len != REPARSE_GUID_DATA_BUFFER_HEADER_SIZE)
         return STATUS_IO_REPARSE_DATA_INVALID;

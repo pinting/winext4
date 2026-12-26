@@ -301,6 +301,12 @@ static NTSTATUS read_irp(e4_vcb* vcb, PIRP Irp);
 NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
     e4_fcb* fcb = e4_named_stream(Irp);
 
+    if (Irp->Flags & (IRP_PAGING_IO | IRP_NOCACHE)) {
+        e4_statistics* s = e4_statistics_here(vcb);
+
+        InterlockedIncrement(&s->reads);
+        InterlockedAdd(&s->read_bytes, (LONG)IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length);
+    }
     if (fcb)
         return e4_stream_read(fcb, Irp);
     if (e4_post_direct(vcb, Irp, read_irp))

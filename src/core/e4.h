@@ -355,6 +355,9 @@ int e4_dos_set(struct e4_inode *inode, uint32_t dos);
 #define E4_XATTR_REPARSE "SmbReparse"
 #define E4_REPARSE_MAX 16384
 
+/* A file's object ID for Windows, 64 bytes as FSCTL_GET_OBJECT_ID gives them. Nobody else has a name for this. */
+#define E4_XATTR_OBJECT_ID "WindowsObjectId"
+
 /* Windows' security descriptor, in this attribute of E4_XATTR_INDEX_SECURITY, as Samba keeps it. In front of the
  * descriptor is what NDR has there for version 1 of Samba's format: the version, the union's tag (the version again)
  * and a pointer that isn't NULL. */

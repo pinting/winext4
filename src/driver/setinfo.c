@@ -257,10 +257,44 @@ static NTSTATUS set_eof(e4_fcb* fcb, PFILE_OBJECT fo, PIO_STACK_LOCATION sl, uin
     return Status;
 }
 
-static NTSTATUS set_allocation(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t alloc) {
-    uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
+/* blocks past the end up to reserved (whole blocks), which an open file keeps; block maps can't, which only costs the
+ * guarantee */
+static NTSTATUS reserve_space(e4_fcb* fcb, uint64_t size, uint64_t reserved) {
     NTSTATUS Status = STATUS_SUCCESS;
     int err;
+
+    e4_ilock_excl(fcb->inode);
+    err = e4_fallocate(fcb->inode, size, reserved - size, E4_FALLOC_KEEP_SIZE);
+    e4_iunlock(fcb->inode);
+    if (!err)
+        fcb->prealloc_end = reserved;
+    else if (err != E4_ERR_UNSUPP) {
+        Status = core_status(err);
+        e4_undo_prealloc(fcb, size, reserved);
+    }
+    e4_fcb_refresh(fcb);
+    return Status;
+}
+
+/* the blocks from one offset to another, past the end, go */
+static NTSTATUS free_space(e4_fcb* fcb, uint64_t from, uint64_t to) {
+    int err;
+
+    e4_ilock_excl(fcb->inode);
+    err = e4_fallocate(fcb->inode, from, to - from, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
+    e4_iunlock(fcb->inode);
+    if (fcb->alloc_valid_end > from)
+        fcb->alloc_valid_end = from;
+    if (!err && fcb->prealloc_end > from)
+        fcb->prealloc_end = from;
+    e4_fcb_refresh(fcb);
+    return err && err != E4_ERR_UNSUPP ? core_status(err) : STATUS_SUCCESS;
+}
+
+static NTSTATUS set_allocation(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t alloc) {
+    uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart, mask = fcb->vcb->block_size - 1ull;
+    uint64_t used = (size + mask) & ~mask, wanted, had;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     if (fcb->base)
         return alloc < size ? set_stream_size(fcb, fo, alloc) : STATUS_SUCCESS;
@@ -276,40 +310,15 @@ static NTSTATUS set_allocation(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t alloc) {
         }
         return Status;
     }
-    /* more room than the data: reserve it past the end (block maps can't, which only
-     * costs the guarantee); less room than currently allocated (but >= size): free excess
-     * preallocated blocks past alloc. */
-    {
-        uint64_t cur_alloc = e4_fcb_alloc_size(fcb);
-        uint64_t bs = fcb->vcb->block_size;
-        uint64_t aligned = (alloc + bs - 1) & ~(bs - 1);
-
-        if (alloc > cur_alloc && alloc > size) {
-            e4_ilock_excl(fcb->inode);
-            err = e4_fallocate(fcb->inode, size, alloc - size, E4_FALLOC_KEEP_SIZE);
-            e4_iunlock(fcb->inode);
-            if (err && err != E4_ERR_UNSUPP) {
-                Status = core_status(err);
-                e4_undo_prealloc(fcb, size, alloc);
-            } else if (!err && aligned > fcb->prealloc_end)
-                fcb->prealloc_end = aligned;
-            e4_fcb_refresh(fcb);
-        } else if (aligned < cur_alloc) {
-            uint64_t from = max(aligned, (size + bs - 1) & ~(bs - 1));
-            if (from < cur_alloc) {
-                e4_ilock_excl(fcb->inode);
-                err = e4_fallocate(fcb->inode, from, cur_alloc - from, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
-                e4_iunlock(fcb->inode);
-                if (fcb->alloc_valid_end > from)
-                    fcb->alloc_valid_end = from;
-                if (err && err != E4_ERR_UNSUPP)
-                    Status = core_status(err);
-                else if (!err && fcb->prealloc_end > from)
-                    fcb->prealloc_end = from;
-                e4_fcb_refresh(fcb);
-            }
-        }
-    }
+    if (alloc > INT64_MAX - mask)
+        return STATUS_DISK_FULL;
+    wanted = (alloc + mask) & ~mask;
+    had = e4_fcb_alloc_size(fcb);
+    /* (also if there are as many blocks already, which a write has got in advance: it's this that is told then) */
+    if (wanted > used && wanted > fcb->prealloc_end)
+        Status = reserve_space(fcb, size, wanted);
+    if (NT_SUCCESS(Status) && wanted < had)
+        Status = free_space(fcb, wanted, had);
     return Status;
 }
 
@@ -392,6 +401,25 @@ static bool path_under(const UNICODE_STRING* p, const UNICODE_STRING* dir) {
     head.Buffer = p->Buffer;
     head.Length = head.MaximumLength = dir->Length;
     return RtlEqualUnicodeString(&head, dir, TRUE);
+}
+
+/* A file or folder that somebody has open under the folder path, with a reference, or NULL ([MS-FSA] 2.1.4.2). ns held
+ * exclusively: no name changes. */
+static e4_fcb* find_open_inside(e4_vcb* vcb, const UNICODE_STRING* path) {
+    e4_fcb* found = NULL;
+
+    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);   /* (as a reference takes it) */
+    for (LIST_ENTRY* le = vcb->ccbs.Flink; le != &vcb->ccbs && !found; le = le->Flink) {
+        e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, list);
+        e4_fcb* file = e4_file_of(c->fcb);
+
+        if (!e4_unused(file) && path_under(&c->name, path)) {
+            found = file;
+            e4_fcb_ref(found);
+        }
+    }
+    ExReleaseResourceLite(&vcb->resource);
+    return found;
 }
 
 /* after a rename: the names of the handles to the file, and of everything under it */
@@ -572,6 +600,23 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
     if (err) {
         Status = core_status(err);
         goto unlock_ns;
+    }
+
+    /* a folder stays where it is while something in it is open, unless the holder gives up its handle for this */
+    if (!link && fcb->is_dir) {
+        e4_fcb* inside = find_open_inside(vcb, &ccb->name);
+
+        if (inside) {
+            Status = STATUS_ACCESS_DENIED;
+            if (busy && (FsRtlCurrentOplockH(&inside->oplock) || FsRtlCurrentBatchOplock(&inside->oplock))) {
+                *busy = inside;
+                inside = NULL;
+                Status = STATUS_RETRY;
+            }
+            if (inside)
+                e4_fcb_put(inside);
+            goto unlock_ns;
+        }
     }
 
     /* what the new name already is: exactly, or (a case-insensitive open) the one match */

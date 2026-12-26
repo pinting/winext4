@@ -822,6 +822,12 @@ opened:
         ULONG tag = e4_reparse_tag(&a);
         ULONG_PTR result = FILE_OPENED;
 
+        /* the name of a junction or of a link to a folder is taken: a new file isn't made where it leads */
+        if (tag && r.disposition == FILE_CREATE && !r.stream.Length && !(r.options & FILE_OPEN_REPARSE_POINT) &&
+            (is_dir || e4_is_folder_link(&a) || ((a.mode & E4_S_IFMT) == E4_S_IFLNK && parent && e4_link_is_folder(vcb, parent, cur)))) {
+            Status = r.options & FILE_NON_DIRECTORY_FILE ? STATUS_FILE_IS_A_DIRECTORY : refuse_to_create(vcb, e4_ino(cur));
+            goto out;
+        }
         if (tag && !(r.options & FILE_OPEN_REPARSE_POINT)) {
             void* rp;
             ULONG rplen;
@@ -885,7 +891,9 @@ opened:
                 Status = STATUS_OBJECT_NAME_COLLISION;
                 goto out;
             }
-            if ((a.mode & E4_S_IFMT) != E4_S_IFREG || !(a.mode & 0222) || (a.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))) {
+            /* (superseding a file takes the right to delete it, not to write to it) */
+            if ((a.mode & E4_S_IFMT) != E4_S_IFREG || (a.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)) ||
+                (e4_is_readonly(&a) && r.disposition != FILE_SUPERSEDE)) {
                 Status = STATUS_ACCESS_DENIED;
                 goto out;
             }
