@@ -71,6 +71,11 @@ static bool is_within(ULONG data, ULONG header, USHORT offset, USHORT length) {
 /* one that Windows gives out ([MS-FSCC] 2.1.2.1): not 0, 1 or 2, and nothing in the bits that are reserved */
 static bool is_tag(ULONG tag) { return tag > 2 && !(tag & 0x0FFF0000); }
 
+/* Whether it has the longer header, the one with a GUID. Tags of Microsoft's can have either */
+static bool has_guid(const REPARSE_DATA_BUFFER* rp, ULONG len) {
+    return len == (ULONG)rp->ReparseDataLength + REPARSE_GUID_DATA_BUFFER_HEADER_SIZE;
+}
+
 /* Whether the I/O manager can be given it: what is on the disk may be from anybody */
 static bool is_sound(const REPARSE_DATA_BUFFER* rp, ULONG len) {
     ULONG data;
@@ -80,9 +85,9 @@ static bool is_sound(const REPARSE_DATA_BUFFER* rp, ULONG len) {
     data = rp->ReparseDataLength;
     if (!is_tag(rp->ReparseTag))
         return false;
-    if (!IsReparseTagMicrosoft(rp->ReparseTag))
-        return len == data + REPARSE_GUID_DATA_BUFFER_HEADER_SIZE;
-    if (len != data + REPARSE_DATA_BUFFER_HEADER_SIZE)
+    if (has_guid(rp, len))
+        return rp->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT && rp->ReparseTag != IO_REPARSE_TAG_SYMLINK;
+    if (!IsReparseTagMicrosoft(rp->ReparseTag) || len != data + REPARSE_DATA_BUFFER_HEADER_SIZE)
         return false;
     if (rp->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
         return is_within(data, 8, rp->MountPointReparseBuffer.SubstituteNameOffset,
@@ -258,8 +263,8 @@ NTSTATUS e4_get_reparse(e4_fcb* fcb, PIRP Irp, void* out, ULONG outlen, ULONG_PT
     Status = e4_build_reparse(fcb, &rp, &len);
     if (!NT_SUCCESS(Status))
         return Status;
-    if (outlen < (ULONG)(IsReparseTagMicrosoft(((PREPARSE_DATA_BUFFER)rp)->ReparseTag)
-                             ? REPARSE_DATA_BUFFER_HEADER_SIZE : REPARSE_GUID_DATA_BUFFER_HEADER_SIZE)) {
+    /* (as NTFS: less than all of it only if there's room for the longer header) */
+    if (outlen < min(len, sizeof(REPARSE_GUID_DATA_BUFFER))) {
         ExFreePoolWithTag(rp, E4_TAG);
         return STATUS_BUFFER_TOO_SMALL;
     }
@@ -463,10 +468,10 @@ NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, bool by_stream, const void* da
         return STATUS_IO_REPARSE_DATA_INVALID;
     if (!is_tag(rp->ReparseTag))
         return STATUS_IO_REPARSE_TAG_INVALID;
-    if (rp->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT && (!fcb->is_dir || by_stream))
-        return STATUS_NOT_A_DIRECTORY;
     if (!is_sound(rp, len))
         return STATUS_IO_REPARSE_DATA_INVALID;
+    if (rp->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT && (!fcb->is_dir || by_stream))
+        return STATUS_NOT_A_DIRECTORY;
     if (fcb->ino == E4_ROOT_INO)
         return STATUS_ACCESS_DENIED;
     if (e4_reparse_tag(&fcb->attr)) {
@@ -485,7 +490,7 @@ NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, bool by_stream, const void* da
         return STATUS_NOT_SUPPORTED;
 
     Status = STATUS_NOT_SUPPORTED;
-    if (!fcb->attr.reparse && (rp->ReparseTag == IO_REPARSE_TAG_SYMLINK || rp->ReparseTag == IO_REPARSE_TAG_LX_SYMLINK_E4))
+    if (!fcb->attr.reparse && !has_guid(rp, len) && (rp->ReparseTag == IO_REPARSE_TAG_SYMLINK || rp->ReparseTag == IO_REPARSE_TAG_LX_SYMLINK_E4))
         Status = make_linux_link(fcb, ccb, rp);
     if (Status == STATUS_NOT_SUPPORTED)
         Status = store_kept(fcb, data, len);
