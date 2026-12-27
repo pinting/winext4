@@ -815,8 +815,8 @@ static void rename_handles(e4_fcb* fcb) {
 
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     ExAcquireResourceExclusiveLite(&vcb->name_lock, TRUE);
-    for (le = vcb->ccbs.Flink; le != &vcb->ccbs; le = le->Flink) {
-        e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, list);
+    for (le = fcb->base->ccbs.Flink; le != &fcb->base->ccbs; le = le->Flink) {
+        e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, of_file);
 
         if (c->fcb == fcb)
             (void)e4_stream_append(c, &fcb->stream);    /* (without memory it's the old one that is shown) */

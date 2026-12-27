@@ -335,7 +335,8 @@ typedef struct e4_fcb {
     bool delete_pending;                /* a stream's: it goes with its last handle. (A file's names: names.c) */
     bool deleted;                       /* the last name is gone */
     bool walk_mark;                     /* e4_fcb_each has been here (walk_lock) */
-    ULONG names_going;                  /* a file's: how many of its names are to go */
+    LIST_ENTRY ccbs;                    /* a file's: those of its handles and of its streams' (vcb resource) */
+    ULONG names_going;                  /* and how many of its names are to go */
     uint32_t seen_in[4];                /* directories with a name of the file, as far as known (links.c) */
     struct e4_fcb* base;                /* a named stream's: its file's, referenced (inode is NULL then) */
     e4_stream_name stream;              /* and what it is there (vcb resource; size: when it was opened) */
@@ -348,6 +349,7 @@ typedef struct e4_fcb {
 typedef struct e4_ccb {
     ULONG type;                         /* E4_NODE_CCB */
     LIST_ENTRY list;                    /* vcb->ccbs */
+    LIST_ENTRY of_file;                 /* the file's ccbs, also if it's for one of its streams */
     e4_vcb* vcb;
     e4_fcb* fcb;
     UNICODE_STRING name;                /* path from the root, \-separated, leading \ (name_lock) */

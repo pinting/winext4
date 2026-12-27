@@ -122,6 +122,7 @@ static e4_fcb* fcb_alloc(e4_vcb* vcb) {
     FsRtlInitializeOplock(&fcb->oplock);
     InitializeListHead(&fcb->list);
     InitializeListHead(&fcb->streams);
+    InitializeListHead(&fcb->ccbs);
     InitializeListHead(&fcb->hash_list);
     return fcb;
 }
@@ -516,6 +517,7 @@ void e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb) {
     e4_note_directory(e4_file_of(fcb), ccb->parent);
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     InsertTailList(&vcb->ccbs, &ccb->list);
+    InsertTailList(&e4_file_of(fcb)->ccbs, &ccb->of_file);
     ExReleaseResourceLite(&vcb->resource);
 }
 
@@ -525,6 +527,7 @@ void e4_ccb_free(e4_ccb* ccb) {
     if (ccb->vcb) {
         ExAcquireResourceExclusiveLite(&ccb->vcb->resource, TRUE);
         RemoveEntryList(&ccb->list);
+        RemoveEntryList(&ccb->of_file);
         ExReleaseResourceLite(&ccb->vcb->resource);
     }
     e4_free(ccb->name.Buffer);

@@ -10,8 +10,8 @@
 #include "winext4.h"
 
 /* (what a handle by ID is called, if it is, is just one of the file's names: links.c) */
-static bool has_name(const e4_ccb* c, const e4_fcb* file, uint32_t parent, const char* name, unsigned len) {
-    return e4_file_of(c->fcb) == file && (!c->by_id || c->name_going) && c->parent == parent && c->name8_len == len &&
+static bool has_name(const e4_ccb* c, uint32_t parent, const char* name, unsigned len) {
+    return (!c->by_id || c->name_going) && c->parent == parent && c->name8_len == len &&
            RtlEqualMemory(c->name8, name, len);
 }
 
@@ -24,10 +24,10 @@ static void note(e4_fcb* file, const e4_ccb* ccb, bool going, bool gone) {
     bool was = false;
 
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    for (LIST_ENTRY* le = vcb->ccbs.Flink; le != &vcb->ccbs; le = le->Flink) {
-        e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, list);
+    for (LIST_ENTRY* le = file->ccbs.Flink; le != &file->ccbs; le = le->Flink) {
+        e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, of_file);
 
-        if (has_name(c, file, ccb->parent, ccb->name8, ccb->name8_len)) {
+        if (has_name(c, ccb->parent, ccb->name8, ccb->name8_len)) {
             was = was || c->name_going;
             /* (one whose cleanup is over isn't asked any more) */
             c->name_going = going && (!c->closed || c == ccb);
@@ -65,10 +65,10 @@ bool e4_name_is_going(e4_fcb* file, uint32_t parent, const char* name, unsigned 
     if (!parent)
         return is_last_name(file);
     ExAcquireResourceSharedLite(&vcb->resource, TRUE);
-    for (LIST_ENTRY* le = vcb->ccbs.Flink; le != &vcb->ccbs && !going; le = le->Flink) {
-        const e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, list);
+    for (LIST_ENTRY* le = file->ccbs.Flink; le != &file->ccbs && !going; le = le->Flink) {
+        const e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, of_file);
 
-        going = c->name_going && has_name(c, file, parent, name, len);
+        going = c->name_going && has_name(c, parent, name, len);
     }
     ExReleaseResourceLite(&vcb->resource);
     return going;
@@ -92,12 +92,12 @@ bool e4_name_let_go(e4_fcb* file, e4_ccb* ccb) {
     if (!ccb->name_going || ccb->posix_delete)
         return ccb->name_going;
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    for (LIST_ENTRY* le = vcb->ccbs.Flink; le != &vcb->ccbs && !kept; le = le->Flink) {
-        e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, list);
+    for (LIST_ENTRY* le = file->ccbs.Flink; le != &file->ccbs && !kept; le = le->Flink) {
+        e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, of_file);
 
-        if (c == ccb || c->closed || e4_file_of(c->fcb) != file)
+        if (c == ccb || c->closed)
             continue;
-        kept = has_name(c, file, ccb->parent, ccb->name8, ccb->name8_len);
+        kept = has_name(c, ccb->parent, ccb->name8, ccb->name8_len);
         if (c->by_id)
             nameless = c;
     }
