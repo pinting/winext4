@@ -116,7 +116,7 @@ static int load(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode **o
     }
     in->fs = fs;
     in->ino = ino;
-    in->open_size = -1;
+    in->open.size = -1;
     in->refs = 1;
     in->orph_slot = -1;
     err = e4_bread(fs, blk, &b);
@@ -440,11 +440,16 @@ void e4_getattr(struct e4_inode *in, struct e4_attr *a) {
     a->acl = in->acl;
 }
 
-void e4_set_open_size(struct e4_inode *in, int64_t size) { *(volatile int64_t *)&in->open_size = size; }
+void e4_set_open_size(struct e4_inode *in, int64_t size) { __atomic_store_n(&in->open.size, size, __ATOMIC_RELAXED); }
 
-int64_t e4_open_size(struct e4_inode *in) { return *(volatile int64_t *)&in->open_size; }
+void e4_set_open_space(struct e4_inode *in, uint64_t end) { __atomic_store_n(&in->open.space, end, __ATOMIC_RELAXED); }
 
-bool e4_cached_attr(struct e4_fs *fs, uint32_t ino, struct e4_attr *a, int64_t *open_size, bool *xattrs) {
+struct e4_open_sizes e4_open_sizes(struct e4_inode *in) {
+    return (struct e4_open_sizes){__atomic_load_n(&in->open.size, __ATOMIC_RELAXED),
+                                  __atomic_load_n(&in->open.space, __ATOMIC_RELAXED)};
+}
+
+bool e4_cached_attr(struct e4_fs *fs, uint32_t ino, struct e4_attr *a, struct e4_open_sizes *open, bool *xattrs) {
     struct e4_inode *in;
     bool ok = false;
 
@@ -454,7 +459,7 @@ bool e4_cached_attr(struct e4_fs *fs, uint32_t ino, struct e4_attr *a, int64_t *
             break;
     if (in && !in->dying && !in->bad) {
         e4_getattr(in, a);
-        *open_size = in->open_size;
+        *open = e4_open_sizes(in);
         *xattrs = !e4_xattr_none(in);
         ok = true;
     }

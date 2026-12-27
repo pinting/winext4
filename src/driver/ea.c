@@ -132,52 +132,129 @@ static bool lx_ea(e4_fcb* fcb, const char* name, unsigned len, uint8_t* val, ULO
     return true;
 }
 
-/* appends one FILE_FULL_EA_INFORMATION; false if it doesn't fit */
-static bool put_ea(uint8_t* out, ULONG len, ULONG* used, ULONG* last, ULONG count, const char* name, UCHAR nlen,
-                   const void* val, ULONG vlen) {
-    ULONG start = count ? (*used + 3) & ~3UL : 0;
-    ULONG size = entry_size(nlen, vlen);
+/* the answer to IRP_MJ_QUERY_EA */
+struct ea_answer {
+    uint8_t* out;       /* the caller's buffer */
+    ULONG len;
+    ULONG used;
+    ULONG last;         /* where the last entry is */
+    ULONG count;
+    bool single;        /* one entry is wanted */
+    uint8_t* val;       /* room for a value: 64 KiB */
+    ULONG vlen;
+};
+
+/* appends a FILE_FULL_EA_INFORMATION with the value in a->val */
+static NTSTATUS put_ea(struct ea_answer* a, const char* name, UCHAR nlen) {
+    ULONG start = a->count ? (a->used + 3) & ~3UL : 0;
+    ULONG size = entry_size(nlen, a->vlen);
     FILE_FULL_EA_INFORMATION* e;
 
-    if (start > len || len - start < size)
-        return false;
-    e = (FILE_FULL_EA_INFORMATION*)(out + start);
+    if (start > a->len || a->len - start < size)
+        return a->count ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;
+    e = (FILE_FULL_EA_INFORMATION*)(a->out + start);
     e->NextEntryOffset = 0;
     e->Flags = 0;
     e->EaNameLength = nlen;
-    e->EaValueLength = (USHORT)vlen;
+    e->EaValueLength = (USHORT)a->vlen;
     RtlCopyMemory(e->EaName, name, nlen);
     e->EaName[nlen] = 0;
-    if (vlen)
-        RtlCopyMemory(e->EaName + nlen + 1, val, vlen);
-    if (count)
-        ((FILE_FULL_EA_INFORMATION*)(out + *last))->NextEntryOffset = start - *last;
-    *last = start;
-    *used = start + size;
-    return true;
+    if (a->vlen)
+        RtlCopyMemory(e->EaName + nlen + 1, a->val, a->vlen);
+    if (a->count)
+        ((FILE_FULL_EA_INFORMATION*)(a->out + a->last))->NextEntryOffset = start - a->last;
+    a->last = start;
+    a->used = start + size;
+    a->count++;
+    return STATUS_SUCCESS;
 }
 
-static int get_value(e4_fcb* fcb, const struct ea_ent* e, uint8_t* val, ULONG* vlen) {
+static NTSTATUS read_value(e4_fcb* fcb, const struct ea_ent* e, struct ea_answer* a) {
     size_t got = 0;
-    int err = e4_xattr_get(fcb->inode, E4_XATTR_INDEX_USER, e->name, e->nlen, val, 65536, &got);
+    int err = e4_xattr_get(fcb->inode, E4_XATTR_INDEX_USER, e->name, e->nlen, a->val, 65536, &got);
 
-    *vlen = (ULONG)got;
-    return err;
+    a->vlen = (ULONG)got;
+    return err ? e4_status(err) : STATUS_SUCCESS;
+}
+
+/* those with the names in the list: empty if there's none */
+static NTSTATUS answer_by_name(e4_fcb* fcb, const struct collect* c, const uint8_t* list, ULONG len, struct ea_answer* a) {
+    const ULONG fixed = FIELD_OFFSET(FILE_GET_EA_INFORMATION, EaName);
+
+    for (ULONG off = 0;;) {
+        const FILE_GET_EA_INFORMATION* g = (const FILE_GET_EA_INFORMATION*)(list + off);
+        NTSTATUS Status = STATUS_SUCCESS;
+
+        if (off > len || len - off < fixed || len - off - fixed < g->EaNameLength)
+            return STATUS_EA_LIST_INCONSISTENT;
+        a->vlen = 0;
+        if (!lx_ea(fcb, g->EaName, g->EaNameLength, a->val, &a->vlen))
+            for (ULONG i = 0; i < c->n; i++)
+                if (name_eq(c->e[i].name, c->e[i].nlen, g->EaName, g->EaNameLength)) {
+                    Status = read_value(fcb, &c->e[i], a);
+                    break;
+                }
+        if (NT_SUCCESS(Status))
+            Status = put_ea(a, g->EaName, g->EaNameLength);
+        if (!NT_SUCCESS(Status) || a->single || !g->NextEntryOffset)
+            return Status;
+        off += g->NextEntryOffset;
+    }
+}
+
+/* those from *index on, which moves on */
+static NTSTATUS answer_in_order(e4_fcb* fcb, const struct collect* c, ULONG* index, struct ea_answer* a) {
+    if (c->n == 0)
+        return STATUS_NO_EAS_ON_FILE;
+    if (*index >= c->n)
+        return STATUS_NO_MORE_EAS;
+    for (; *index < c->n && !(a->single && a->count); ++*index) {
+        const struct ea_ent* e = &c->e[*index];
+        NTSTATUS Status = read_value(fcb, e, a);
+
+        if (NT_SUCCESS(Status))
+            Status = put_ea(a, e->name, e->nlen);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* main and the inode's lock are held shared */
+static NTSTATUS answer_eas(e4_fcb* fcb, PIRP Irp, struct collect* c, struct ea_answer* a) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    e4_ccb* ccb = sl->FileObject->FsContext2;
+    ULONG index = ccb->ea_index;
+    NTSTATUS Status;
+    int err = e4_xattr_list(fcb->inode, collect_one, c);
+
+    if (err)
+        return e4_status(err);
+    __try {
+        if (a->len && !Irp->MdlAddress && Irp->RequestorMode != KernelMode)
+            ProbeForWrite(a->out, a->len, 1);
+        /* (the I/O manager has copied the caller's list into a kernel buffer) */
+        if (sl->Parameters.QueryEa.EaList && sl->Parameters.QueryEa.EaListLength)
+            return answer_by_name(fcb, c, sl->Parameters.QueryEa.EaList, sl->Parameters.QueryEa.EaListLength, a);
+        /* (the index is 1-based in the request, 0-based in the CCB) */
+        if (sl->Flags & SL_INDEX_SPECIFIED)
+            index = sl->Parameters.QueryEa.EaIndex ? sl->Parameters.QueryEa.EaIndex - 1 : 0;
+        else if (sl->Flags & SL_RESTART_SCAN)
+            index = 0;
+        Status = answer_in_order(fcb, c, &index, a);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
+    }
+    ccb->ea_index = index;
+    return Status;
 }
 
 NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    PFILE_OBJECT fo = sl->FileObject;
-    e4_fcb* fcb = fo ? fo->FsContext : NULL;
-    e4_ccb* ccb = fo ? fo->FsContext2 : NULL;
-    ULONG len = sl->Parameters.QueryEa.Length, list_len = sl->Parameters.QueryEa.EaListLength;
-    bool single = (sl->Flags & SL_RETURN_SINGLE_ENTRY) != 0;
+    e4_fcb* fcb = sl->FileObject ? sl->FileObject->FsContext : NULL;
+    struct ea_answer a = { .len = sl->Parameters.QueryEa.Length, .single = (sl->Flags & SL_RETURN_SINGLE_ENTRY) != 0 };
     struct collect c = { 0 };
-    uint8_t* out;
-    uint8_t* val = NULL;
-    uint8_t* list = NULL;
-    ULONG used = 0, last = 0, count = 0, vlen;
-    NTSTATUS Status = STATUS_SUCCESS;
+    NTSTATUS Status = STATUS_INSUFFICIENT_RESOURCES;
 
     UNREFERENCED_PARAMETER(vcb);
     if (!fcb || fcb->type != E4_NODE_FCB || !e4_file_of(fcb)->inode)
@@ -185,108 +262,22 @@ NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp) {
     fcb = e4_file_of(fcb);
     if (fcb->attr.encrypted)
         return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
-    out = e4_user_buffer(Irp);
-    if (!out && len)
+    a.out = e4_user_buffer(Irp);
+    if (!a.out && a.len)
         return e4_complete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
 
     c.e = e4_alloc(PagedPool, MAX_EAS * sizeof(struct ea_ent));
-    val = e4_alloc(PagedPool, 65536);
-    if (!c.e || !val) {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto out;
+    a.val = e4_alloc(PagedPool, 65536);
+    if (c.e && a.val) {
+        ExAcquireResourceSharedLite(&fcb->main, TRUE);
+        e4_ilock_shared(fcb->inode);
+        Status = answer_eas(fcb, Irp, &c, &a);
+        e4_iunlock(fcb->inode);
+        ExReleaseResourceLite(&fcb->main);
     }
-    if (sl->Parameters.QueryEa.EaList && list_len)
-        /* the I/O manager already copied the caller's EaList into a kernel buffer */
-        list = sl->Parameters.QueryEa.EaList;
-
-    ExAcquireResourceSharedLite(&fcb->main, TRUE);
-    e4_ilock_shared(fcb->inode);
-    {
-        int err = e4_xattr_list(fcb->inode, collect_one, &c);
-        if (err)
-            Status = e4_status(err);
-    }
-
-    __try {
-        if (len && !Irp->MdlAddress && Irp->RequestorMode != KernelMode)
-            ProbeForWrite(out, len, 1);
-        if (!NT_SUCCESS(Status)) {
-        } else if (list) {
-            /* by name: each one asked for, empty if missing */
-            ULONG off = 0;
-
-            for (;;) {
-                FILE_GET_EA_INFORMATION* g = (FILE_GET_EA_INFORMATION*)(list + off);
-                ULONG i;
-
-                if (off > list_len || list_len - off < FIELD_OFFSET(FILE_GET_EA_INFORMATION, EaName) ||
-                    list_len - off - FIELD_OFFSET(FILE_GET_EA_INFORMATION, EaName) < g->EaNameLength) {
-                    Status = STATUS_EA_LIST_INCONSISTENT;
-                    break;
-                }
-                vlen = 0;
-                if (!lx_ea(fcb, g->EaName, g->EaNameLength, val, &vlen)) {
-                    for (i = 0; i < c.n; i++)
-                        if (name_eq(c.e[i].name, c.e[i].nlen, g->EaName, g->EaNameLength))
-                            break;
-                    if (i < c.n) {
-                        int err = get_value(fcb, &c.e[i], val, &vlen);
-                        if (err) {
-                            Status = e4_status(err);
-                            break;
-                        }
-                    }
-                }
-                if (!put_ea(out, len, &used, &last, count, g->EaName, g->EaNameLength, val, vlen)) {
-                    Status = count ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;
-                    break;
-                }
-                count++;
-                if (single || !g->NextEntryOffset)
-                    break;
-                off += g->NextEntryOffset;
-            }
-        } else {
-            /* a listing from the index (1-based in the request, 0-based in the CCB) */
-            ULONG i;
-
-            if (sl->Flags & SL_INDEX_SPECIFIED)
-                ccb->ea_index = sl->Parameters.QueryEa.EaIndex ? sl->Parameters.QueryEa.EaIndex - 1 : 0;
-            else if (sl->Flags & SL_RESTART_SCAN)
-                ccb->ea_index = 0;
-            i = ccb->ea_index;
-            if (c.n == 0)
-                Status = STATUS_NO_EAS_ON_FILE;
-            else if (i >= c.n)
-                Status = STATUS_NO_MORE_EAS;
-            for (; NT_SUCCESS(Status) && i < c.n; i++) {
-                int err = get_value(fcb, &c.e[i], val, &vlen);
-                if (err) {
-                    Status = e4_status(err);
-                    break;
-                }
-                if (!put_ea(out, len, &used, &last, count, c.e[i].name, c.e[i].nlen, val, vlen)) {
-                    Status = count ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;
-                    break;
-                }
-                count++;
-                if (single) {
-                    i++;
-                    break;
-                }
-            }
-            ccb->ea_index = i;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Status = GetExceptionCode();
-    }
-    e4_iunlock(fcb->inode);
-    ExReleaseResourceLite(&fcb->main);
-
-out:
     e4_free(c.e);
-    e4_free(val);
-    return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? used : 0);
+    e4_free(a.val);
+    return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? a.used : 0);
 }
 
 /* applies a FILE_FULL_EA_INFORMATION list (already validated): an empty value removes

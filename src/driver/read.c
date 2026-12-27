@@ -314,18 +314,62 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
     return read_irp(vcb, Irp);
 }
 
+/* through the cache; main is held shared */
+static NTSTATUS read_cached(e4_fcb* fcb, PIRP Irp, LARGE_INTEGER off, ULONG len, ULONG_PTR* info) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fo = sl->FileObject;
+    uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
+    NTSTATUS Status;
+
+    if ((uint64_t)off.QuadPart >= size)
+        return STATUS_END_OF_FILE;
+    if (len > size - (uint64_t)off.QuadPart)
+        len = (ULONG)(size - (uint64_t)off.QuadPart);
+    Status = e4_init_cache(fcb, fo);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    /* the cache manager raises (a bad buffer, an in-page error): the lock must go */
+    __try {
+        if (sl->MinorFunction & IRP_MN_MDL)
+            CcMdlRead(fo, &off, len, &Irp->MdlAddress, &Irp->IoStatus);
+        else {
+            void* buf = e4_user_buffer(Irp);
+
+            if (!buf)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            /* always waiting: an asynchronous request blocks its caller a little */
+            if (!CcCopyRead(fo, &off, len, TRUE, buf, &Irp->IoStatus))
+                return STATUS_UNSUCCESSFUL;
+        }
+        *info = Irp->IoStatus.Information;
+        return Irp->IoStatus.Status;
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return GetExceptionCode();
+    }
+}
+
+/* whether a request for so much of a file is one: else what it's told */
+static NTSTATUS check_read(e4_fcb* fcb, LARGE_INTEGER off) {
+    if (!fcb->inode)
+        return STATUS_FILE_DELETED;
+    if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
+        return STATUS_INVALID_DEVICE_REQUEST;       /* directories, links, devices */
+    if (fcb->attr.encrypted)
+        return STATUS_ACCESS_DENIED;
+    return off.QuadPart < 0 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+}
+
 static NTSTATUS read_irp(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
     e4_fcb* fcb = fo ? fo->FsContext : NULL;
     LARGE_INTEGER off = sl->Parameters.Read.ByteOffset;
-    ULONG len = sl->Parameters.Read.Length;
+    ULONG len = sl->Parameters.Read.Length, tries = 0;
     bool paging = (Irp->Flags & IRP_PAGING_IO) != 0;
     bool nocache = (Irp->Flags & IRP_NOCACHE) != 0;
-    ULONG_PTR info = 0;
+    ULONG_PTR info;
     NTSTATUS Status;
-    bool locked = false;
-    ULONG tries = 0;
+    bool locked;
 
     if (sl->MinorFunction & IRP_MN_COMPLETE) {
         CcMdlReadComplete(fo, Irp->MdlAddress);
@@ -336,88 +380,40 @@ static NTSTATUS read_irp(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (fcb->is_volume)
         return e4_volume_io(vcb, Irp, false);
-    if (!fcb->inode)
-        return e4_complete(Irp, STATUS_FILE_DELETED, 0);
-    if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
-        return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);    /* directories, links, devices */
-    if (fcb->attr.encrypted)
-        return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
-    if (len == 0)
-        return e4_complete(Irp, STATUS_SUCCESS, 0);
     if (off.LowPart == FILE_USE_FILE_POINTER_POSITION && off.HighPart == -1)
         off = fo->CurrentByteOffset;
-    if (off.QuadPart < 0)
-        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    Status = check_read(fcb, len ? off : (LARGE_INTEGER){ 0 });
+    if (!NT_SUCCESS(Status) || len == 0)
+        return e4_complete(Irp, Status, 0);
 
     if (!paging) {
         Status = e4_oplock_wait(fcb, Irp);
+        if (NT_SUCCESS(Status) && !FsRtlCheckLockForReadAccess(&fcb->lock, Irp))
+            Status = STATUS_FILE_LOCK_CONFLICT;
         if (!NT_SUCCESS(Status))
             return e4_complete(Irp, Status, 0);
     }
-    if (!paging && !FsRtlCheckLockForReadAccess(&fcb->lock, Irp))
-        return e4_complete(Irp, STATUS_FILE_LOCK_CONFLICT, 0);
 
-again:
-    if (!paging) {
-        ExAcquireResourceSharedLite(&fcb->main, TRUE);
-        locked = true;
-    }
-
-    if (!nocache && !paging) {
-        uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
-
-        if ((uint64_t)off.QuadPart >= size) {
-            Status = STATUS_END_OF_FILE;
-            goto out;
-        }
-        if (len > size - (uint64_t)off.QuadPart)
-            len = (ULONG)(size - (uint64_t)off.QuadPart);
-        Status = e4_init_cache(fcb, fo);
-        if (!NT_SUCCESS(Status))
-            goto out;
-        /* the cache manager raises (a bad buffer, an in-page error): the lock must go */
-        __try {
-            if (sl->MinorFunction & IRP_MN_MDL) {
-                CcMdlRead(fo, &off, len, &Irp->MdlAddress, &Irp->IoStatus);
-                Status = Irp->IoStatus.Status;
-                info = Irp->IoStatus.Information;
-            } else {
-                void* buf = e4_user_buffer(Irp);
-
-                if (!buf)
-                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                /* always waiting: an asynchronous request blocks its caller a little */
-                else if (!CcCopyRead(fo, &off, len, TRUE, buf, &Irp->IoStatus))
-                    Status = STATUS_UNSUCCESSFUL;
-                else
-                    Status = Irp->IoStatus.Status;
-                info = Irp->IoStatus.Information;
-            }
-        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-            Status = GetExceptionCode();
-            info = 0;
-        }
-    } else {
-        Status = read_direct(vcb, fcb, Irp, fo, (uint64_t)off.QuadPart, len, paging, &info, &locked);
-        if (Status == STATUS_PENDING)
-            return STATUS_PENDING;
-    }
-
-    if (NT_SUCCESS(Status) && !paging) {
-        if (fo->Flags & FO_SYNCHRONOUS_IO)
-            fo->CurrentByteOffset.QuadPart = off.QuadPart + (LONGLONG)info;
-        if (!nocache)
-            fo->Flags |= FO_FILE_FAST_IO_READ;
-    }
-
-out:
-    if (locked)
-        ExReleaseResourceLite(&fcb->main);
-    if (!paging && e4_cant_wait_retry(Status, &tries, fcb->ino, "reading")) {
-        locked = false;
+    do {
         info = 0;
-        goto again;
-    }
+        locked = !paging;
+        if (locked)
+            ExAcquireResourceSharedLite(&fcb->main, TRUE);
+        if (nocache || paging) {
+            Status = read_direct(vcb, fcb, Irp, fo, (uint64_t)off.QuadPart, len, paging, &info, &locked);
+            if (Status == STATUS_PENDING)
+                return STATUS_PENDING;
+        } else
+            Status = read_cached(fcb, Irp, off, len, &info);
+        if (NT_SUCCESS(Status) && !paging) {
+            if (fo->Flags & FO_SYNCHRONOUS_IO)
+                fo->CurrentByteOffset.QuadPart = off.QuadPart + (LONGLONG)info;
+            if (!nocache)
+                fo->Flags |= FO_FILE_FAST_IO_READ;
+        }
+        if (locked)
+            ExReleaseResourceLite(&fcb->main);
+    } while (!paging && e4_cant_wait_retry(Status, &tries, fcb->ino, "reading"));
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? info : 0);
 }
 

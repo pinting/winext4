@@ -151,7 +151,8 @@ static WCHAR letter_of(const MOUNTMGR_MOUNT_POINTS* mps, ULONG len) {
         const MOUNTMGR_MOUNT_POINT* mp = &mps->MountPoints[i];
         const WCHAR* n;
 
-        if ((ULONG_PTR)(&mps->MountPoints[i + 1]) > (ULONG_PTR)mps + len || mp->SymbolicLinkNameOffset + mp->SymbolicLinkNameLength > len)
+        if ((ULONG_PTR)(&mps->MountPoints[i + 1]) > (ULONG_PTR)mps + len ||
+            mp->SymbolicLinkNameOffset + mp->SymbolicLinkNameLength > len)
             break;
         n = (const WCHAR*)((const uint8_t*)mps + mp->SymbolicLinkNameOffset);
         if (mp->SymbolicLinkNameLength == sizeof(dos) + sizeof(WCHAR) && !memcmp(n, dos, sizeof(dos) - sizeof(WCHAR)) && n[13] == L':')
@@ -718,120 +719,124 @@ static void format_devname(ULONG number, WCHAR* buf, PUNICODE_STRING us) {
     us->MaximumLength = E4_MAX_DEVNAME * sizeof(WCHAR);
 }
 
-static void probe_device(PUNICODE_STRING path, bool is_disk) {
-    PFILE_OBJECT fo = NULL;
-    PDEVICE_OBJECT dev = NULL, devobj = NULL;
-    GET_LENGTH_INFORMATION gli;
-    DISK_GEOMETRY geom;
+/* a device that may hold a volume of ours */
+typedef struct {
+    PUNICODE_STRING path;
+    PFILE_OBJECT fo;
+    PDEVICE_OBJECT dev;
+    ULONG64 length;
+    ULONG sector;
     struct e4_probe probe;
-    e4_voldev* vd = NULL;
-    e4_kdev kd;
-    int err;
-    ULONG_PTR ret;
-    ULONG sector = 512, number;
-    UNICODE_STRING devname;
-    WCHAR devname_buf[E4_MAX_DEVNAME];
-    NTSTATUS Status;
-    bool inserted = false;
-    LIST_ENTRY* le;
+} candidate;
 
-    if (g_e4.shutting_down)
-        return;
-    /* a direct device open: nothing gets mounted for it */
+/* disks that have just arrived */
+static bool is_getting_ready(NTSTATUS Status) {
+    return Status == STATUS_DEVICE_NOT_READY || Status == STATUS_VERIFY_REQUIRED || Status == STATUS_NO_MEDIA_IN_DEVICE;
+}
+
+/* directly: nothing gets mounted for it */
+static bool open_candidate(candidate* c) {
+    NTSTATUS Status;
+
     for (int tries = 0;; tries++) {
-        Status = IoGetDeviceObjectPointer(path, FILE_READ_ATTRIBUTES, &fo, &dev);
-        if (NT_SUCCESS(Status) || tries == 9 ||
-            (Status != STATUS_DEVICE_NOT_READY && Status != STATUS_VERIFY_REQUIRED &&
-             Status != STATUS_SHARING_VIOLATION && Status != STATUS_NO_MEDIA_IN_DEVICE))
+        Status = IoGetDeviceObjectPointer(c->path, FILE_READ_ATTRIBUTES, &c->fo, &c->dev);
+        if (NT_SUCCESS(Status))
+            return true;
+        if (tries == 9 || (!is_getting_ready(Status) && Status != STATUS_SHARING_VIOLATION))
             break;
         e4_sleep_ms(100);
     }
-    if (!NT_SUCCESS(Status)) {
-        LOG("%wZ: can't be opened (%08lx)\n", path, Status);
-        return;
+    LOG("%wZ: can't be opened (%08lx)\n", c->path, Status);
+    c->fo = NULL;
+    return false;
+}
+
+/* Of whole disks, only fixed ones without a partition table are looked at (removable media without one get a volume
+ * from Windows) */
+static bool is_unpartitioned(candidate* c) {
+    DRIVE_LAYOUT_INFORMATION_EX* dl;
+    ULONG dllen = 4096;
+    ULONG_PTR ret;
+    bool parts = false;
+
+    if (c->fo->DeviceObject->Characteristics & FILE_REMOVABLE_MEDIA)
+        return false;
+    dl = e4_alloc(PagedPool, dllen);
+    if (!dl)
+        return false;
+    if (NT_SUCCESS(e4_dev_ioctl(c->dev, c->fo, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, dl, dllen, &ret))) {
+        parts = dl->PartitionStyle == PARTITION_STYLE_GPT;
+        /* an MBR without partitions is as good as none */
+        for (ULONG i = 0; dl->PartitionStyle == PARTITION_STYLE_MBR && i < dl->PartitionCount; i++)
+            if (dl->PartitionEntry[i].Mbr.PartitionType != PARTITION_ENTRY_UNUSED)
+                parts = true;
     }
-    if (fo->DeviceObject->DriverObject == g_e4.drvobj || e4_is_lower_of_voldev(fo->DeviceObject))
-        goto out;
+    e4_free(dl);
+    return !parts;
+}
 
-    if (is_disk) {
-        /* only fixed disks without a partition table (removable media without one get a
-         * volume from Windows) */
-        DRIVE_LAYOUT_INFORMATION_EX* dl;
-        ULONG dllen = 4096;
+static bool read_dimensions(candidate* c) {
+    GET_LENGTH_INFORMATION gli;
+    DISK_GEOMETRY geom;
+    ULONG_PTR ret;
+    NTSTATUS Status;
 
-        if (fo->DeviceObject->Characteristics & FILE_REMOVABLE_MEDIA)
-            goto out;
-        dl = e4_alloc(PagedPool, dllen);
-        if (!dl)
-            goto out;
-        Status = e4_dev_ioctl(dev, fo, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, dl, dllen, &ret);
-        if (NT_SUCCESS(Status) && dl->PartitionStyle != PARTITION_STYLE_RAW) {
-            bool any = false;
-
-            /* an MBR without partitions is as good as none */
-            if (dl->PartitionStyle == PARTITION_STYLE_MBR)
-                for (ULONG i = 0; i < dl->PartitionCount; i++)
-                    if (dl->PartitionEntry[i].Mbr.PartitionType != PARTITION_ENTRY_UNUSED)
-                        any = true;
-            if (dl->PartitionStyle != PARTITION_STYLE_MBR || any) {
-                e4_free(dl);
-                goto out;
-            }
-        }
-        e4_free(dl);
-    }
-
-    Status = e4_dev_ioctl(dev, fo, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &geom, sizeof(geom), &ret);
+    c->sector = 512;
+    Status = e4_dev_ioctl(c->dev, c->fo, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &geom, sizeof(geom), &ret);
     if (NT_SUCCESS(Status) && ret >= sizeof(geom) && geom.BytesPerSector >= 512 && geom.BytesPerSector <= 65536 &&
         !(geom.BytesPerSector & (geom.BytesPerSector - 1)))
-        sector = geom.BytesPerSector;
+        c->sector = geom.BytesPerSector;
     for (int tries = 0;; tries++) {
-        Status = e4_dev_ioctl(dev, fo, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli), &ret);
-        if (NT_SUCCESS(Status) || tries == 9 ||
-            (Status != STATUS_DEVICE_NOT_READY && Status != STATUS_VERIFY_REQUIRED &&
-             Status != STATUS_NO_MEDIA_IN_DEVICE))
+        Status = e4_dev_ioctl(c->dev, c->fo, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli), &ret);
+        if (NT_SUCCESS(Status) || tries == 9 || !is_getting_ready(Status))
             break;
         e4_sleep_ms(100);
     }
     if (!NT_SUCCESS(Status) || ret < sizeof(gli)) {
-        WARN("%wZ: its length isn't known (%08lx)\n", path, Status);
-        goto out;
+        WARN("%wZ: its length isn't known (%08lx)\n", c->path, Status);
+        return false;
     }
-    if (gli.Length.QuadPart < 65536)
-        goto out;
+    c->length = (ULONG64)gli.Length.QuadPart;
+    return gli.Length.QuadPart >= 65536;
+}
 
-    RtlZeroMemory(&kd, sizeof(kd));
-    kd.target = dev;
-    kd.fo = fo;
-    kd.sector = sector;
-    kd.override_verify = TRUE;
+/* whether there's an ext4 on it that we may mount */
+static bool has_our_volume(candidate* c) {
+    e4_kdev kd = { .target = c->dev, .fo = c->fo, .sector = c->sector, .override_verify = TRUE };
+    int err;
+
     for (int tries = 0;; tries++) {
-        err = e4_probe_dev(&kd, (uint64_t)gli.Length.QuadPart, sector, &probe);
+        err = e4_probe_dev(&kd, c->length, c->sector, &c->probe);
         if (!err || tries == 9)
             break;
         e4_sleep_ms(100);
     }
-    if (err) {
-        WARN("%wZ: can't be read: %s\n", path, e4_strerror(err));
-        goto out;
+    if (err)
+        WARN("%wZ: can't be read: %s\n", c->path, e4_strerror(err));
+    else if (c->probe.verdict == E4_REFUSE)
+        WARN("%wZ: ext4 that can't be mounted: %s\n", c->path, c->probe.why);
+    else if (c->probe.verdict != E4_NOT_EXT4) {
+        if (!e4_removable_refused(c->dev, c->fo))
+            return true;
+        WARN("%wZ: ext4 on a removable disk, left alone (AllowRemovable is 0)\n", c->path);
     }
-    if (probe.verdict == E4_NOT_EXT4)
-        goto out;
-    if (probe.verdict == E4_REFUSE) {
-        WARN("%wZ: ext4 that can't be mounted: %s\n", path, probe.why);
-        goto out;
-    }
-    if (e4_removable_refused(dev, fo)) {
-        WARN("%wZ: ext4 on a removable disk, left alone (AllowRemovable is 0)\n", path);
-        goto out;
-    }
+    return false;
+}
 
-    number = (ULONG)InterlockedIncrement(&g_e4.next_voldev);
+/* the volume device for it, which nobody knows of yet; the candidate's file object is its own then */
+static e4_voldev* create_voldev(candidate* c, bool is_disk) {
+    ULONG number = (ULONG)InterlockedIncrement(&g_e4.next_voldev);
+    WCHAR devname_buf[E4_MAX_DEVNAME];
+    UNICODE_STRING devname;
+    PDEVICE_OBJECT devobj;
+    e4_voldev* vd;
+    NTSTATUS Status;
+
     format_devname(number, devname_buf, &devname);
     Status = IoCreateDevice(g_e4.drvobj, sizeof(e4_voldev), &devname, FILE_DEVICE_DISK, 0, FALSE, &devobj);
     if (!NT_SUCCESS(Status)) {
         ERR("IoCreateDevice(%wZ) returned %08lx\n", &devname, Status);
-        goto out;
+        return NULL;
     }
     vd = devobj->DeviceExtension;
     RtlZeroMemory(vd, sizeof(*vd));
@@ -841,70 +846,87 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
     format_devname(number, vd->devname_buf, &vd->devname);
     ExInitializeRundownProtection(&vd->rundown);
     InitializeListHead(&vd->list);
-    vd->lower_path.Buffer = e4_alloc(PagedPool, path->Length);
-    if (!vd->lower_path.Buffer)
-        goto fail;
-    RtlCopyMemory(vd->lower_path.Buffer, path->Buffer, path->Length);
-    vd->lower_path.Length = vd->lower_path.MaximumLength = path->Length;
     vd->is_disk = is_disk;
-    vd->lower_fo = fo;
-    fo = NULL;
-    vd->lower_dev = dev;
+    vd->lower_fo = c->fo;
+    c->fo = NULL;
+    vd->lower_dev = c->dev;
     vd->lower_base = vd->lower_fo->DeviceObject;
-    vd->length = (uint64_t)gli.Length.QuadPart;
-    vd->sector_size = sector;
+    vd->length = c->length;
+    vd->sector_size = c->sector;
     vd->removable = (vd->lower_base->Characteristics & FILE_REMOVABLE_MEDIA) != 0;
-    vd->readonly = e4_dev_ioctl(dev, vd->lower_fo, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0, NULL) == STATUS_MEDIA_WRITE_PROTECTED;
-    RtlCopyMemory(vd->uuid, probe.uuid, 16);
+    vd->readonly = e4_dev_ioctl(c->dev, vd->lower_fo, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0, NULL) ==
+                   STATUS_MEDIA_WRITE_PROTECTED;
+    RtlCopyMemory(vd->uuid, c->probe.uuid, 16);
     RtlCopyMemory(vd->unique_id, "WINEXT4:", 8);
-    RtlCopyMemory(vd->unique_id + 8, probe.uuid, 16);
+    RtlCopyMemory(vd->unique_id + 8, c->probe.uuid, 16);
     vd->unique_id_len = 24;
     vd->work = (PIO_WORKITEM)alloc_work();
-    if (!vd->work)
-        goto fail;
+    vd->lower_path.Buffer = e4_alloc(PagedPool, c->path->Length);
+    if (vd->work && vd->lower_path.Buffer) {
+        RtlCopyMemory(vd->lower_path.Buffer, c->path->Buffer, c->path->Length);
+        vd->lower_path.Length = vd->lower_path.MaximumLength = c->path->Length;
+        return vd;
+    }
+    free_resources(vd);
+    IoDeleteDevice(devobj);
+    return NULL;
+}
 
-    /* on the list before the exclusive open: that open mounts, and the file system must
-     * see this device as taken. If a dying volume with the same UUID is still tearing
-     * down (quick replug), wait for it to finish before declaring a collision. */
+/* vd gets on the list, unless there's a volume for the same device or with the same UUID. *dying: but that one is going */
+static NTSTATUS try_enlist(e4_voldev* vd, bool* dying) {
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    *dying = false;
+    e4_lock_global_excl();
+    for (LIST_ENTRY* le = g_e4.voldevs.Flink; le != &g_e4.voldevs; le = le->Flink) {
+        e4_voldev* v = CONTAINING_RECORD(le, e4_voldev, list);
+        bool same_device = v->lower_base == vd->lower_base;
+
+        if (!same_device && RtlCompareMemory(v->uuid, vd->uuid, 16) != 16)
+            continue;
+        Status = same_device ? STATUS_DEVICE_BUSY : STATUS_OBJECT_NAME_COLLISION;
+        if (v->state != VD_ACTIVE)
+            *dying = true;
+    }
+    if (NT_SUCCESS(Status))
+        InsertTailList(&g_e4.voldevs, &vd->list);
+    e4_unlock_global();
+    return Status;
+}
+
+/* The device underneath becomes vd's alone. vd is on the list before the exclusive open: that open mounts, and the file
+ * system must see the device as taken. */
+static bool claim_device(e4_voldev* vd) {
+    NTSTATUS Status;
+    bool dying;
+
+    /* (a volume that is being torn down is waited for: the disk was unplugged and plugged in again quickly) */
     for (int tries = 0;; tries++) {
-        bool dying = false;
-        e4_lock_global_excl();
-        Status = STATUS_SUCCESS;
-        for (le = g_e4.voldevs.Flink; le != &g_e4.voldevs; le = le->Flink) {
-            e4_voldev* v = CONTAINING_RECORD(le, e4_voldev, list);
-            if (v->lower_base == vd->lower_base) {
-                Status = STATUS_DEVICE_BUSY;
-                if (v->state != VD_ACTIVE)
-                    dying = true;
-            } else if (RtlCompareMemory(v->uuid, vd->uuid, 16) == 16) {
-                Status = STATUS_OBJECT_NAME_COLLISION;
-                if (v->state != VD_ACTIVE)
-                    dying = true;
-            }
-        }
-        if (NT_SUCCESS(Status)) {
-            InsertTailList(&g_e4.voldevs, &vd->list);
-            inserted = true;
-        }
-        e4_unlock_global();
+        Status = try_enlist(vd, &dying);
         if (NT_SUCCESS(Status) || !dying || tries == 60)
             break;
         e4_sleep_ms(50);
     }
     if (!NT_SUCCESS(Status)) {
         if (Status == STATUS_OBJECT_NAME_COLLISION)
-            WARN("%wZ: another ext4 volume with the same UUID is already open\n", path);
-        goto fail;
+            WARN("%wZ: another ext4 volume with the same UUID is already open\n", &vd->lower_path);
+        return false;
     }
+    if (NT_SUCCESS(lock_lower(vd)))
+        return true;
+    e4_lock_global_excl();
+    RemoveEntryList(&vd->list);
+    e4_unlock_global();
+    return false;
+}
 
-    Status = lock_lower(vd);
-    if (!NT_SUCCESS(Status))
-        goto fail;
+static void start_voldev(e4_voldev* vd) {
+    PDEVICE_OBJECT devobj = vd->devobj;
 
     devobj->Flags |= DO_DIRECT_IO;
     devobj->AlignmentRequirement = vd->lower_dev->AlignmentRequirement;
     devobj->StackSize = (CCHAR)(vd->lower_dev->StackSize + 1);
-    devobj->SectorSize = (USHORT)sector;
+    devobj->SectorSize = (USHORT)vd->sector_size;
     if (vd->readonly)
         devobj->Characteristics |= FILE_READ_ONLY_DEVICE;
     if (vd->removable)
@@ -912,54 +934,69 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
     e4_set_device_dacl(devobj, true);
     devobj->Flags &= ~DO_DEVICE_INITIALIZING;
     InterlockedIncrement(&g_e4.volume_devices);
+}
+
+/* the mount manager hears of the volume, and we of what happens to the device underneath */
+static NTSTATUS announce_voldev(e4_voldev* vd) {
+    NTSTATUS Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, vd->lower_fo, g_e4.drvobj,
+                                                     target_callback, vd, &vd->pnp_notify);
+
+    if (!NT_SUCCESS(Status)) {
+        ERR("volume %lu: IoRegisterPlugPlayNotification returned %08lx\n", vd->number, Status);
+        vd->pnp_notify = NULL;
+        return Status;
+    }
+    if (vd->state == VD_DEAD) {
+        /* gone before vd->pnp_notify was set: its teardown may not have seen it */
+        PVOID notify = InterlockedExchangePointer(&vd->pnp_notify, NULL);
+        if (notify)
+            IoUnregisterPlugPlayNotificationEx(notify);
+    }
+    for (int tries = 0;; tries++) {
+        Status = mountmgr_arrival(vd);
+        if (NT_SUCCESS(Status) || Status != STATUS_INSUFFICIENT_RESOURCES || tries == 9)
+            break;
+        e4_sleep_ms(50);
+    }
+    if (!NT_SUCCESS(Status))
+        ERR("volume %lu: IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION returned %08lx\n", vd->number, Status);
+    return Status;
+}
+
+static void add_volume(candidate* c, bool is_disk) {
+    e4_voldev* vd = create_voldev(c, is_disk);
+    PDEVICE_OBJECT devobj;
+
+    if (!vd)
+        return;
+    devobj = vd->devobj;
+    if (!claim_device(vd)) {
+        free_resources(vd);
+        IoDeleteDevice(devobj);
+        return;
+    }
+    start_voldev(vd);
     /* from here on the device underneath may go, and its teardown with it: vd stays */
     ObReferenceObject(devobj);
-
-    Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, vd->lower_fo, g_e4.drvobj, target_callback, vd,
-                                            &vd->pnp_notify);
-    if (!NT_SUCCESS(Status)) {
-        ERR("volume %lu: IoRegisterPlugPlayNotification returned %08lx\n", number, Status);
-        vd->pnp_notify = NULL;
-    } else {
-        if (vd->state == VD_DEAD) {
-            /* gone before vd->pnp_notify was set: its teardown may not have seen it */
-            PVOID notify = InterlockedExchangePointer(&vd->pnp_notify, NULL);
-            if (notify)
-                IoUnregisterPlugPlayNotificationEx(notify);
-        }
-        for (int tries = 0;; tries++) {
-            Status = mountmgr_arrival(vd);
-            if (NT_SUCCESS(Status) || Status != STATUS_INSUFFICIENT_RESOURCES || tries == 9)
-                break;
-            e4_sleep_ms(50);
-        }
-        if (!NT_SUCCESS(Status))
-            ERR("volume %lu: IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION returned %08lx\n", number, Status);
-    }
-    if (!NT_SUCCESS(Status)) {
+    if (NT_SUCCESS(announce_voldev(vd))) {
+        LOG("volume %lu: ext4 \"%s\" on %wZ (%llu bytes, %lu-byte sectors%s)\n", vd->number, c->probe.label, c->path,
+            (unsigned long long)vd->length, vd->sector_size, vd->readonly ? ", read-only" : "");
+        mountmgr_letter(vd);
+    } else
         teardown(vd, true, false, false);
-        ObDereferenceObject(devobj);
-        goto out;
-    }
-
-    LOG("volume %lu: ext4 \"%s\" on %wZ (%llu bytes, %lu-byte sectors%s)\n", number, probe.label, path,
-        (unsigned long long)vd->length, sector, vd->readonly ? ", read-only" : "");
-    mountmgr_letter(vd);
     ObDereferenceObject(devobj);
-    goto out;
+}
 
-fail:
-    if (inserted) {
-        e4_lock_global_excl();
-        RemoveEntryList(&vd->list);
-        e4_unlock_global();
-    }
-    free_resources(vd);
-    IoDeleteDevice(devobj);
+static void probe_device(PUNICODE_STRING path, bool is_disk) {
+    candidate c = { .path = path };
 
-out:
-    if (fo)
-        ObDereferenceObject(fo);
+    if (g_e4.shutting_down || !open_candidate(&c))
+        return;
+    if (c.fo->DeviceObject->DriverObject != g_e4.drvobj && !e4_is_lower_of_voldev(c.fo->DeviceObject) &&
+        (!is_disk || is_unpartitioned(&c)) && read_dimensions(&c) && has_our_volume(&c))
+        add_volume(&c, is_disk);
+    if (c.fo)
+        ObDereferenceObject(c.fo);
 }
 
 /* ------------------------------------------------------------------------
@@ -1048,97 +1085,100 @@ static NTSTATUS rw(e4_voldev* vd, PIRP Irp, bool write) {
     return forward(vd, Irp);
 }
 
-static NTSTATUS out_check(PIO_STACK_LOCATION sl, ULONG need) {
-    return sl->Parameters.DeviceIoControl.OutputBufferLength < need ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+/* len bytes for the mount manager: a structure of size fixed whose variable part begins at offset, after its length
+ * (a USHORT, the first field of all of them) */
+static NTSTATUS answer_mountdev(PIRP Irp, const void* data, USHORT len, ULONG fixed, ULONG offset) {
+    ULONG room = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength;
+    uint8_t* out = Irp->AssociatedIrp.SystemBuffer;
+
+    if (room < fixed)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    *(USHORT*)out = len;
+    if (room < offset + len)
+        return e4_complete(Irp, STATUS_BUFFER_OVERFLOW, fixed);
+    RtlCopyMemory(out + offset, data, len);
+    return e4_complete(Irp, STATUS_SUCCESS, offset + len);
 }
 
-static NTSTATUS vd_ioctl(e4_voldev* vd, PIRP Irp) {
-    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    ULONG code = sl->Parameters.DeviceIoControl.IoControlCode;
-    ULONG outlen = sl->Parameters.DeviceIoControl.OutputBufferLength;
-    void* buf = Irp->AssociatedIrp.SystemBuffer;
-    NTSTATUS Status;
+/* (a structure with gaps between its fields is to be zeroed first: the caller sees those, too) */
+static NTSTATUS answer_ioctl(PIRP Irp, const void* data, ULONG len) {
+    if (IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength < len)
+        return e4_complete(Irp, STATUS_BUFFER_TOO_SMALL, 0);
+    RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, data, len);
+    return e4_complete(Irp, STATUS_SUCCESS, len);
+}
 
+/* what the mount manager asks; false: it's none of that */
+static bool mountdev_ioctl(e4_voldev* vd, PIRP Irp, ULONG code, NTSTATUS* Status) {
     switch (code) {
-    case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME: {
-        MOUNTDEV_NAME* name = buf;
-        ULONG need = FIELD_OFFSET(MOUNTDEV_NAME, Name) + vd->devname.Length;
-
-        if (outlen < sizeof(MOUNTDEV_NAME))
-            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-        name->NameLength = vd->devname.Length;
-        if (outlen < need)
-            return e4_complete(Irp, STATUS_BUFFER_OVERFLOW, sizeof(MOUNTDEV_NAME));
-        RtlCopyMemory(name->Name, vd->devname.Buffer, vd->devname.Length);
-        return e4_complete(Irp, STATUS_SUCCESS, need);
-    }
-    case IOCTL_MOUNTDEV_QUERY_UNIQUE_ID: {
-        MOUNTDEV_UNIQUE_ID* id = buf;
-        ULONG need = FIELD_OFFSET(MOUNTDEV_UNIQUE_ID, UniqueId) + vd->unique_id_len;
-
-        if (outlen < sizeof(MOUNTDEV_UNIQUE_ID))
-            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-        id->UniqueIdLength = (USHORT)vd->unique_id_len;
-        if (outlen < need)
-            return e4_complete(Irp, STATUS_BUFFER_OVERFLOW, sizeof(MOUNTDEV_UNIQUE_ID));
-        RtlCopyMemory(id->UniqueId, vd->unique_id, vd->unique_id_len);
-        return e4_complete(Irp, STATUS_SUCCESS, need);
-    }
+    case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME:
+        *Status = answer_mountdev(Irp, vd->devname.Buffer, vd->devname.Length, sizeof(MOUNTDEV_NAME),
+                                  FIELD_OFFSET(MOUNTDEV_NAME, Name));
+        return true;
+    case IOCTL_MOUNTDEV_QUERY_UNIQUE_ID:
+        *Status = answer_mountdev(Irp, vd->unique_id, (USHORT)vd->unique_id_len, sizeof(MOUNTDEV_UNIQUE_ID),
+                                  FIELD_OFFSET(MOUNTDEV_UNIQUE_ID, UniqueId));
+        return true;
     case IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME:
     case IOCTL_MOUNTDEV_QUERY_STABLE_GUID:
-        return e4_complete(Irp, STATUS_NOT_FOUND, 0);
+        *Status = e4_complete(Irp, STATUS_NOT_FOUND, 0);
+        return true;
     case IOCTL_MOUNTDEV_LINK_CREATED:
     case IOCTL_MOUNTDEV_LINK_DELETED:
     case CTL_CODE(MOUNTDEVCONTROLTYPE, 4, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS):
     case CTL_CODE(MOUNTDEVCONTROLTYPE, 5, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS):
-        return e4_complete(Irp, STATUS_SUCCESS, 0);
+        *Status = e4_complete(Irp, STATUS_SUCCESS, 0);
+        return true;
     }
+    return false;
+}
 
+static NTSTATUS vd_ioctl(e4_voldev* vd, PIRP Irp) {
+    ULONG code = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.IoControlCode;
+    GET_LENGTH_INFORMATION length = { .Length.QuadPart = (LONGLONG)vd->length };
+    PARTITION_INFORMATION part;
+    PARTITION_INFORMATION_EX part_ex;
+    VOLUME_GET_GPT_ATTRIBUTES_INFORMATION gpt = { 0 };
+    ULONG changes = 0;
+    BOOLEAN dynamic = FALSE;
+    NTSTATUS Status;
+
+    if (mountdev_ioctl(vd, Irp, code, &Status))
+        return Status;
     if (vd->state == VD_DEAD)
         return e4_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
 
     switch (code) {
     case IOCTL_DISK_GET_LENGTH_INFO:
-        if (!NT_SUCCESS(Status = out_check(sl, sizeof(GET_LENGTH_INFORMATION))))
-            return e4_complete(Irp, Status, 0);
-        ((GET_LENGTH_INFORMATION*)buf)->Length.QuadPart = (LONGLONG)vd->length;
-        return e4_complete(Irp, STATUS_SUCCESS, sizeof(GET_LENGTH_INFORMATION));
-    case IOCTL_DISK_GET_PARTITION_INFO: {
-        PARTITION_INFORMATION* p = buf;
-
-        if (!NT_SUCCESS(Status = out_check(sl, sizeof(*p))))
-            return e4_complete(Irp, Status, 0);
-        RtlZeroMemory(p, sizeof(*p));
-        p->PartitionLength.QuadPart = (LONGLONG)vd->length;
-        p->PartitionType = PARTITION_IFS;
-        p->RecognizedPartition = TRUE;
-        return e4_complete(Irp, STATUS_SUCCESS, sizeof(*p));
-    }
-    case IOCTL_DISK_GET_PARTITION_INFO_EX: {
-        PARTITION_INFORMATION_EX* p = buf;
-
-        if (!NT_SUCCESS(Status = out_check(sl, sizeof(*p))))
-            return e4_complete(Irp, Status, 0);
-        RtlZeroMemory(p, sizeof(*p));
-        p->PartitionStyle = PARTITION_STYLE_MBR;
-        p->PartitionLength.QuadPart = (LONGLONG)vd->length;
-        p->Mbr.PartitionType = PARTITION_IFS;
-        p->Mbr.RecognizedPartition = TRUE;
-        return e4_complete(Irp, STATUS_SUCCESS, sizeof(*p));
-    }
-    case IOCTL_DISK_SET_PARTITION_INFO:
-    case IOCTL_DISK_SET_PARTITION_INFO_EX:
-        return e4_complete(Irp, vd->readonly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS, 0);
-    case IOCTL_DISK_IS_WRITABLE:
-        return e4_complete(Irp, vd->readonly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS, 0);
+        return answer_ioctl(Irp, &length, sizeof(length));
+    case IOCTL_DISK_GET_PARTITION_INFO:
+        RtlZeroMemory(&part, sizeof(part));
+        part.PartitionLength = length.Length;
+        part.PartitionType = PARTITION_IFS;
+        part.RecognizedPartition = TRUE;
+        return answer_ioctl(Irp, &part, sizeof(part));
+    case IOCTL_DISK_GET_PARTITION_INFO_EX:
+        RtlZeroMemory(&part_ex, sizeof(part_ex));
+        part_ex.PartitionStyle = PARTITION_STYLE_MBR;
+        part_ex.PartitionLength = length.Length;
+        part_ex.Mbr.PartitionType = PARTITION_IFS;
+        part_ex.Mbr.RecognizedPartition = TRUE;
+        return answer_ioctl(Irp, &part_ex, sizeof(part_ex));
+    case IOCTL_VOLUME_GET_GPT_ATTRIBUTES:
+        return answer_ioctl(Irp, &gpt, sizeof(gpt));
+    case IOCTL_VOLUME_IS_DYNAMIC:
+        return answer_ioctl(Irp, &dynamic, sizeof(dynamic));
     case IOCTL_DISK_CHECK_VERIFY:
     case IOCTL_STORAGE_CHECK_VERIFY:
     case IOCTL_STORAGE_CHECK_VERIFY2:
-        if (outlen >= sizeof(ULONG)) {
-            *(ULONG*)buf = 0;
-            return e4_complete(Irp, STATUS_SUCCESS, sizeof(ULONG));
-        }
+        /* (who has no room for the number of media changes doesn't ask for it) */
+        if (IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(changes))
+            return answer_ioctl(Irp, &changes, sizeof(changes));
         return e4_complete(Irp, STATUS_SUCCESS, 0);
+    case IOCTL_DISK_SET_PARTITION_INFO:
+    case IOCTL_DISK_SET_PARTITION_INFO_EX:
+    case IOCTL_DISK_IS_WRITABLE:
+        return e4_complete(Irp, vd->readonly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS, 0);
     case IOCTL_DISK_MEDIA_REMOVAL:
     case IOCTL_STORAGE_MEDIA_REMOVAL:
     case IOCTL_DISK_UPDATE_PROPERTIES:
@@ -1149,16 +1189,6 @@ static NTSTATUS vd_ioctl(e4_voldev* vd, PIRP Irp) {
         return e4_complete(Irp, STATUS_SUCCESS, 0);
     case IOCTL_VOLUME_IS_OFFLINE:
         return e4_complete(Irp, STATUS_UNSUCCESSFUL, 0);
-    case IOCTL_VOLUME_GET_GPT_ATTRIBUTES:
-        if (!NT_SUCCESS(Status = out_check(sl, sizeof(VOLUME_GET_GPT_ATTRIBUTES_INFORMATION))))
-            return e4_complete(Irp, Status, 0);
-        ((VOLUME_GET_GPT_ATTRIBUTES_INFORMATION*)buf)->GptAttributes = 0;
-        return e4_complete(Irp, STATUS_SUCCESS, sizeof(VOLUME_GET_GPT_ATTRIBUTES_INFORMATION));
-    case IOCTL_VOLUME_IS_DYNAMIC:
-        if (!NT_SUCCESS(Status = out_check(sl, sizeof(BOOLEAN))))
-            return e4_complete(Irp, Status, 0);
-        *(BOOLEAN*)buf = FALSE;
-        return e4_complete(Irp, STATUS_SUCCESS, sizeof(BOOLEAN));
     case IOCTL_DISK_GET_DRIVE_LAYOUT:
     case IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
     case IOCTL_DISK_SET_DRIVE_LAYOUT:

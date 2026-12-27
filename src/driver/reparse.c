@@ -490,7 +490,8 @@ NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, bool by_stream, const void* da
         return STATUS_NOT_SUPPORTED;
 
     Status = STATUS_NOT_SUPPORTED;
-    if (!fcb->attr.reparse && !has_guid(rp, len) && (rp->ReparseTag == IO_REPARSE_TAG_SYMLINK || rp->ReparseTag == IO_REPARSE_TAG_LX_SYMLINK_E4))
+    if (!fcb->attr.reparse && !has_guid(rp, len) &&
+        (rp->ReparseTag == IO_REPARSE_TAG_SYMLINK || rp->ReparseTag == IO_REPARSE_TAG_LX_SYMLINK_E4))
         Status = make_linux_link(fcb, ccb, rp);
     if (Status == STATUS_NOT_SUPPORTED)
         Status = store_kept(fcb, data, len);

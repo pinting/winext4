@@ -101,7 +101,7 @@ NTSTATUS e4_oplock_fsctl(e4_fcb* fcb, PIRP Irp) {
         /* a shared one is refused if there are byte-range locks, an exclusive one if there are other handles */
         count = FsRtlOplockIsSharedRequest(Irp) ? FsRtlAreThereCurrentOrInProgressFileLocks(&fcb->lock)
                                                 : (ULONG)fcb->handles;
-        Status = handle && (fcb->delete_pending || fcb->deleted) ? STATUS_DELETE_PENDING
+        Status = handle && e4_is_going(fcb, IoGetCurrentIrpStackLocation(Irp)->FileObject->FsContext2) ? STATUS_DELETE_PENDING
                  /* a mapped view writes without asking anybody */
                  : MmDoesFileHaveUserWritableReferences(&fcb->sop)
                      ? code == FSCTL_REQUEST_OPLOCK ? STATUS_CANNOT_GRANT_REQUESTED_OPLOCK : STATUS_OPLOCK_NOT_GRANTED

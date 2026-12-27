@@ -51,205 +51,182 @@ static ULONG fixed_size(FILE_INFORMATION_CLASS cls) {
     }
 }
 
-/* the common part of FILE_DIRECTORY_INFORMATION and the classes that extend it */
-static void fill_common(FILE_DIRECTORY_INFORMATION* d, const struct e4_attr* a, uint64_t space, ULONG attrs) {
-    d->FileIndex = 0;
-    d->CreationTime.QuadPart = e4_nt_time(a->has_crtime ? &a->crtime : &a->mtime);
-    d->LastAccessTime.QuadPart = e4_nt_time(&a->atime);
-    d->LastWriteTime.QuadPart = e4_nt_time(&a->mtime);
-    d->ChangeTime.QuadPart = e4_nt_time(&a->ctime);
-    d->EndOfFile.QuadPart = (a->mode & E4_S_IFMT) == E4_S_IFREG ? (LONGLONG)a->size : 0;
-    d->AllocationSize.QuadPart = (LONGLONG)space;
-    d->FileAttributes = attrs;
+/* what is told of an entry; of the name alone if only names are asked for */
+struct entry {
+    uint32_t ino;
+    UNICODE_STRING name;
+    struct e4_attr a;
+    uint64_t space, reserved;
+    ULONG attrs;
+    ULONG tag;
+    ULONG ea_size;
+};
+
+static bool wants_ea_size(FILE_INFORMATION_CLASS cls) { return cls != FileNamesInformation && cls != FileDirectoryInformation; }
+
+/* the attributes of the folder's own inode, or of another one. SKIP: the entry is damaged */
+#define SKIP 1
+
+static int read_attributes(struct fill_ctx* c, struct entry* e, bool is_parent) {
+    bool want_ea = wants_ea_size(c->cls), xattrs;
+    struct e4_inode* in;
+    struct e4_open_sizes open;
+    int err;
+
+    if (e->ino == c->dir->ino) {
+        e->a = c->dir->attr;
+        if (want_ea)
+            e->ea_size = e4_ea_size_inode(c->dir->inode, e->a.encrypted, true);
+        return 0;
+    }
+    /* a cached inode without xattrs (the usual case) needs no reference */
+    if (!e4_cached_attr(c->vcb->fs, e->ino, &e->a, &open, &xattrs) ||
+        (xattrs && want_ea && !e->a.encrypted && !e4_reparse_tag(&e->a))) {
+        err = e4_iget(c->vcb->fs, e->ino, &in);
+        if (err == E4_ERR_NOMEM)
+            return err; /* (the next call starts with this entry) */
+        if (err) {
+            /* leave it out rather than fail the listing */
+            WARN("directory %u: entry %u: %s\n", c->dir->ino, e->ino, e4_strerror(err));
+            return SKIP;
+        }
+        e4_getattr(in, &e->a);
+        open = e4_open_sizes(in);
+        if (want_ea && !e4_reparse_tag(&e->a)) {
+            /* waiting for a child's lock is fine (whoever has it doesn't wait for its
+             * directory's), for the parent's it isn't: a removal of this directory
+             * has it and waits for ours */
+            if (e->ino > c->dir->ino && !is_parent)
+                e->ea_size = e4_ea_size_inode(in, e->a.encrypted, false);
+            else if (e4_ilock_tryshared(in)) {
+                e->ea_size = e4_ea_size_inode(in, e->a.encrypted, true);
+                e4_iunlock(in);
+            }
+        }
+        e4_iput(in);
+    }
+    if ((e->a.mode & E4_S_IFMT) == E4_S_IFREG && open.size >= 0) {
+        e->a.size = (uint64_t)open.size;
+        e->reserved = open.space;
+    }
+    return 0;
 }
 
-static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, unsigned type, uint64_t next) {
-    struct fill_ctx* c = ctx;
-    UNICODE_STRING us;
-    struct e4_attr a;
-    ULONG fixed = fixed_size(c->cls), start, size, attrs = 0, tag = 0, ea_size = 0;
-    bool want_ea = c->cls == FileFullDirectoryInformation || c->cls == FileIdFullDirectoryInformation ||
-                   c->cls == FileBothDirectoryInformation || c->cls == FileIdBothDirectoryInformation ||
-                   c->cls == FileIdExtdDirectoryInformation || c->cls == FileIdExtdBothDirectoryInformation;
-    bool dotdot = len == 2 && name[0] == '.' && name[1] == '.';
-    bool leads_somewhere = false;
-    uint64_t space = 0;
-    uint8_t* e;
-    int n;
+/* All classes but the names' begin like FILE_DIRECTORY_INFORMATION, and all end with the name, of which there's room for
+ * name_bytes. */
+static void write_entry(FILE_INFORMATION_CLASS cls, uint8_t* out, const struct entry* e, ULONG name_bytes) {
+    ULONG ea_or_tag = e->tag ? e->tag : e->ea_size, fixed = fixed_size(cls);
+    FILE_DIRECTORY_INFORMATION* d = (void*)out;
 
-    UNREFERENCED_PARAMETER(type);
-    if (c->single && c->count)
-        return 1;
-    if ((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.')) {
-        if (c->skip_dots) {
-            c->ccb->cookie = next;
-            return 0;
-        }
+    RtlZeroMemory(out, fixed);
+    if (cls == FileNamesInformation)
+        ((FILE_NAMES_INFORMATION*)out)->FileNameLength = e->name.Length;
+    else {
+        d->CreationTime.QuadPart = e4_nt_time(e->a.has_crtime ? &e->a.crtime : &e->a.mtime);
+        d->LastAccessTime.QuadPart = e4_nt_time(&e->a.atime);
+        d->LastWriteTime.QuadPart = e4_nt_time(&e->a.mtime);
+        d->ChangeTime.QuadPart = e4_nt_time(&e->a.ctime);
+        d->EndOfFile.QuadPart = (e->a.mode & E4_S_IFMT) == E4_S_IFREG ? (LONGLONG)e->a.size : 0;
+        d->AllocationSize.QuadPart = (LONGLONG)e->space;
+        d->FileAttributes = e->attrs;
+        d->FileNameLength = e->name.Length;
     }
-
-    n = e4_name_to_utf16(name, len, (uint16_t*)c->name, MAX_NAME_UNITS);
-    if (n <= 0) {
-        c->ccb->cookie = next;
-        return 0;
-    }
-    us.Buffer = c->name;
-    us.Length = us.MaximumLength = (USHORT)(n * sizeof(WCHAR));
-    if (!c->ccb->match_all && !FsRtlIsNameInExpression(&c->upat, &us, TRUE, NULL)) {
-        c->ccb->cookie = next;
-        return 0;
-    }
-
-    RtlZeroMemory(&a, sizeof(a));
-    if (c->cls != FileNamesInformation) {
-        struct e4_inode* in;
-        int err;
-
-        if (ino == c->dir->ino) {
-            a = c->dir->attr;
-            if (want_ea)
-                ea_size = e4_ea_size_inode(c->dir->inode, a.encrypted, true);
-        } else {
-            int64_t open_size;
-            bool xattrs;
-
-            /* a cached inode without xattrs (the usual case) needs no reference */
-            if (!e4_cached_attr(c->vcb->fs, ino, &a, &open_size, &xattrs) ||
-                (xattrs && want_ea && !a.encrypted && !e4_reparse_tag(&a))) {
-                err = e4_iget(c->vcb->fs, ino, &in);
-                if (err == E4_ERR_NOMEM)
-                    return err; /* (the next call starts with this entry) */
-                if (err) {
-                    /* a damaged entry: leave it out rather than fail the listing */
-                    WARN("directory %u: entry %u: %s\n", c->dir->ino, ino, e4_strerror(err));
-                    c->ccb->cookie = next;
-                    return 0;
-                }
-                e4_getattr(in, &a);
-                open_size = e4_open_size(in);
-                if (want_ea && !e4_reparse_tag(&a)) {
-                    /* waiting for a child's lock is fine (whoever has it doesn't wait for its
-                     * directory's), for the parent's it isn't: a removal of this directory
-                     * has it and waits for ours */
-                    if (ino > c->dir->ino && !dotdot)
-                        ea_size = e4_ea_size_inode(in, a.encrypted, false);
-                    else if (e4_ilock_tryshared(in)) {
-                        ea_size = e4_ea_size_inode(in, a.encrypted, true);
-                        e4_iunlock(in);
-                    }
-                }
-                e4_iput(in);
-            }
-            if ((a.mode & E4_S_IFMT) == E4_S_IFREG && open_size >= 0)
-                a.size = (uint64_t)open_size;
-        }
-        attrs = e4_file_attributes(&a, e4_is_dot_name(us.Buffer, us.Length / sizeof(WCHAR)));
-        space = e4_shown_space(c->vcb, &a, a.size);
-        tag = e4_reparse_tag(&a);
-    }
-
-    if (tag == IO_REPARSE_TAG_SYMLINK && !a.reparse && !e4_is_folder_link(&a)) {
-        if (c->link_count == MAX_LINKS)
-            return 1;       /* next time */
-        leads_somewhere = true;
-    }
-    start = c->count ? (c->used + 7) & ~7UL : 0;
-    size = fixed + us.Length;
-    if (start > c->len || c->len - start < size) {
-        if (c->count)
-            return 1;   /* next time */
-        if (c->len < fixed) {
-            c->status = STATUS_BUFFER_OVERFLOW;
-            return 1;
-        }
-        /* the first entry doesn't fit whole: as much of the name as fits */
-        us.Length = (USHORT)((c->len - fixed) & ~1UL);
-        size = fixed + us.Length;
-        c->status = STATUS_BUFFER_OVERFLOW;
-    }
-
-    e = c->buf + start;
-    RtlZeroMemory(e, fixed);
-    switch (c->cls) {
-    case FileDirectoryInformation: {
-        FILE_DIRECTORY_INFORMATION* d = (void*)e;
-        fill_common(d, &a, space, attrs);
-        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+    switch (cls) {
+    case FileFullDirectoryInformation:
+        ((FILE_FULL_DIR_INFORMATION*)out)->EaSize = ea_or_tag;
         break;
-    }
-    case FileFullDirectoryInformation: {
-        FILE_FULL_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
-        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        d->EaSize = tag ? tag : ea_size;
-        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+    case FileIdFullDirectoryInformation:
+        ((FILE_ID_FULL_DIR_INFORMATION*)out)->EaSize = ea_or_tag;
+        ((FILE_ID_FULL_DIR_INFORMATION*)out)->FileId.QuadPart = e->ino;
         break;
-    }
-    case FileIdFullDirectoryInformation: {
-        FILE_ID_FULL_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
-        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        d->EaSize = tag ? tag : ea_size;
-        d->FileId.QuadPart = ino;
-        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+    case FileBothDirectoryInformation:
+        ((FILE_BOTH_DIR_INFORMATION*)out)->EaSize = ea_or_tag;
         break;
-    }
-    case FileBothDirectoryInformation: {
-        FILE_BOTH_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
-        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        d->EaSize = tag ? tag : ea_size;
-        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+    case FileIdBothDirectoryInformation:
+        ((FILE_ID_BOTH_DIR_INFORMATION*)out)->EaSize = ea_or_tag;
+        ((FILE_ID_BOTH_DIR_INFORMATION*)out)->FileId.QuadPart = e->ino;
         break;
-    }
-    case FileIdBothDirectoryInformation: {
-        FILE_ID_BOTH_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
-        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        d->EaSize = tag ? tag : ea_size;
-        d->FileId.QuadPart = ino;
-        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
-        break;
-    }
-    case FileNamesInformation: {
-        FILE_NAMES_INFORMATION* d = (void*)e;
-        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
-        break;
-    }
     case FileIdExtdDirectoryInformation: {
-        E4_FILE_ID_EXTD_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
-        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        d->EaSize = ea_size;
-        d->ReparsePointTag = tag;
-        RtlCopyMemory(d->FileId.Identifier, &ino, sizeof(ino));
-        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+        E4_FILE_ID_EXTD_DIR_INFORMATION* x = (void*)out;
+
+        x->EaSize = e->ea_size;
+        x->ReparsePointTag = e->tag;
+        RtlCopyMemory(x->FileId.Identifier, &e->ino, sizeof(e->ino));
         break;
     }
     case FileIdExtdBothDirectoryInformation: {
-        E4_FILE_ID_EXTD_BOTH_DIR_INFORMATION* d = (void*)e;
-        fill_common((FILE_DIRECTORY_INFORMATION*)d, &a, space, attrs);
-        d->FileNameLength = (ULONG)n * sizeof(WCHAR);
-        d->EaSize = ea_size;
-        d->ReparsePointTag = tag;
-        RtlCopyMemory(d->FileId.Identifier, &ino, sizeof(ino));
-        RtlCopyMemory(d->FileName, us.Buffer, us.Length);
+        E4_FILE_ID_EXTD_BOTH_DIR_INFORMATION* x = (void*)out;
+
+        x->EaSize = e->ea_size;
+        x->ReparsePointTag = e->tag;
+        RtlCopyMemory(x->FileId.Identifier, &e->ino, sizeof(e->ino));
         break;
     }
     default:
         break;
     }
+    RtlCopyMemory(out + fixed, e->name.Buffer, name_bytes);
+}
 
+/* the entry goes behind those that are there already; 1: the answer ends before it, or with it */
+static int append_entry(struct fill_ctx* c, const struct entry* e) {
+    ULONG fixed = fixed_size(c->cls), start = c->count ? (c->used + 7) & ~7UL : 0, name_bytes = e->name.Length;
+    bool leads_somewhere = e->tag == IO_REPARSE_TAG_SYMLINK && !e->a.reparse && !e4_is_folder_link(&e->a);
+
+    if (leads_somewhere && c->link_count == MAX_LINKS)
+        return 1;       /* next time */
+    if (start > c->len || c->len - start < fixed + name_bytes) {
+        if (c->count)
+            return 1;   /* next time */
+        c->status = STATUS_BUFFER_OVERFLOW;
+        if (c->len < fixed)
+            return 1;
+        /* the first entry doesn't fit whole: as much of the name as fits */
+        name_bytes = (c->len - fixed) & ~1UL;
+    }
+    write_entry(c->cls, c->buf + start, e, name_bytes);
     if (c->count)
         *(ULONG*)(c->buf + c->last) = start - c->last;     /* NextEntryOffset */
     if (leads_somewhere) {
-        c->links[c->link_count].ino = ino;
+        c->links[c->link_count].ino = e->ino;
         c->links[c->link_count++].at = start;
     }
     c->last = start;
-    c->used = start + size;
+    c->used = start + fixed + name_bytes;
     c->count++;
+    return 0;
+}
+
+static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, unsigned type, uint64_t next) {
+    struct fill_ctx* c = ctx;
+    bool is_parent = len == 2 && name[0] == '.' && name[1] == '.', is_self = len == 1 && name[0] == '.';
+    struct entry e = { .ino = ino };
+    int n, r;
+
+    UNREFERENCED_PARAMETER(type);
+    if (c->single && c->count)
+        return 1;
+    n = (is_self || is_parent) && c->skip_dots ? 0 : e4_name_to_utf16(name, len, (uint16_t*)c->name, MAX_NAME_UNITS);
+    e.name.Buffer = c->name;
+    e.name.Length = e.name.MaximumLength = (USHORT)(max(n, 0) * sizeof(WCHAR));
+    if (n <= 0 || (!c->ccb->match_all && !FsRtlIsNameInExpression(&c->upat, &e.name, TRUE, NULL))) {
+        c->ccb->cookie = next;
+        return 0;
+    }
+    if (c->cls != FileNamesInformation) {
+        r = read_attributes(c, &e, is_parent);
+        if (r == SKIP) {
+            c->ccb->cookie = next;
+            return 0;
+        }
+        if (r)
+            return r;
+        e.attrs = e4_file_attributes(&e.a, e4_is_dot_name(e.name.Buffer, (ULONG)n));
+        e.space = e4_shown_space(c->vcb, &e.a, e.a.size, e.reserved);
+        e.tag = e4_reparse_tag(&e.a);
+    }
+    if (append_entry(c, &e))
+        return 1;
     c->ccb->cookie = next;
     return c->status == STATUS_BUFFER_OVERFLOW ? 1 : 0;
 }
@@ -413,7 +390,7 @@ static NTSTATUS notify_change(e4_vcb* vcb, PIRP Irp) {
 
     if (!fcb->is_dir || (fo->Flags & FO_CLEANUP_COMPLETE))
         return e4_complete(Irp, fcb->is_dir ? STATUS_NOTIFY_CLEANUP : STATUS_INVALID_PARAMETER, 0);
-    if (fcb->delete_pending || fcb->deleted)
+    if (e4_is_going(fcb, ccb))
         return e4_complete(Irp, STATUS_DELETE_PENDING, 0);
     /* FsRtl keeps the name's address and reads it under its own lock, when changes are
      * reported (e4_notify): renames replace it when none are */

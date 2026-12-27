@@ -27,7 +27,8 @@ static BOOLEAN __stdcall fast_io_check_if_possible(PFILE_OBJECT fo, PLARGE_INTEG
         return FALSE;
     if (read)
         return FsRtlFastCheckLockForRead(&fcb->lock, off, &(LARGE_INTEGER){ .QuadPart = len }, key, fo, PsGetCurrentProcess());
-    if (FsRtlCurrentOplock(&fcb->oplock) || (fcb->vcb->flags & VCB_READONLY) || (fo->Flags & FO_WRITE_THROUGH) || fcb->sparse || fcb->attr.encrypted ||
+    if (FsRtlCurrentOplock(&fcb->oplock) || (fcb->vcb->flags & VCB_READONLY) || (fo->Flags & FO_WRITE_THROUGH) ||
+        fcb->sparse || fcb->attr.encrypted ||
         (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL | E4_APPEND_FL | E4_INLINE_DATA_FL)))
         return FALSE;
     if (off->QuadPart < 0 || (uint64_t)off->QuadPart + len > (uint64_t)fcb->header.FileSize.QuadPart ||
@@ -72,7 +73,7 @@ static BOOLEAN __stdcall fast_query_standard(PFILE_OBJECT fo, BOOLEAN wait, PFIL
         s->AllocationSize.QuadPart = (LONGLONG)e4_fcb_shown_space(fcb);
     }
     s->NumberOfLinks = e4_fcb_links(fcb);
-    s->DeletePending = fcb->delete_pending;
+    s->DeletePending = e4_is_going(fcb, fo->FsContext2);
     s->Directory = fcb->is_dir || fcb->leads_to_folder;
     ExReleaseResourceLite(&fcb->main);
     FsRtlExitFileSystem();

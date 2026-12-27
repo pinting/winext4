@@ -286,7 +286,7 @@ struct e4_inode {
     uint16_t extra_isize;
     uint64_t file_acl;
     bool bad;                   /* failed validation after load */
-    int64_t open_size;          /* the size the OS layer shows while it has the file open, -1: none */
+    struct e4_open_sizes open;  /* what the OS layer shows while it has the file open */
     uint32_t names_added;       /* to a directory, since it's in memory */
     volatile uint32_t dos;      /* user.DOSATTRIB, as e4_attr.dos */
     volatile uint32_t reparse;  /* user.SmbReparse's tag, as e4_attr.reparse */

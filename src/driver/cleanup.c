@@ -56,46 +56,44 @@ void e4_purge_unlinked(e4_vcb* vcb) {
         e4_fcb_each(vcb, want_unlinked, purge_unlinked, NULL);
 }
 
-/* the name goes: if no other handle holds the file, its cache goes first */
-static void delete_now(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, uint32_t parent,
-                       const char* name, unsigned len, bool last_handle) {
+/* The name of the handle goes. (What's cached stays until that has worked: if a rename has put another file in its place,
+ * this one may live on by its other names.) */
+static void delete_name(e4_vcb* vcb, e4_fcb* file, e4_ccb* ccb) {
+    UNICODE_STRING path = e4_file_path(ccb);
     NTSTATUS Status;
-    bool last_link = fcb->attr.links <= 1 || fcb->is_dir;
 
-    if (last_link && last_handle)
-        purge_deleted(fcb, fo);
-    Status = e4_unlink_name(vcb, fcb, parent, name, len);
+    Status = e4_unlink_name(vcb, file, ccb->parent, ccb->name8, ccb->name8_len);
     if (!NT_SUCCESS(Status)) {
-        if (Status != STATUS_MEDIA_WRITE_PROTECTED)
-            WARN("deleting inode %u at close failed: %08lx\n", fcb->ino, Status);
+        e4_name_stays(file, ccb);
+        /* (a rename has replaced it) */
+        if (Status != STATUS_MEDIA_WRITE_PROTECTED && Status != STATUS_OBJECT_NAME_NOT_FOUND)
+            WARN("deleting inode %u at close failed: %08lx\n", file->ino, Status);
         return;
     }
-    if (fcb->is_dir || fcb->attr.links == 0)
-        fcb->deleted = true;
-    if (fcb->deleted && last_handle)
-        free_deleted(fcb, fo);
-    if (ccb) {
-        UNICODE_STRING path = e4_file_path(ccb);
-
-        e4_notify(vcb, &path, fcb->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
-                  FILE_ACTION_REMOVED);
-    }
+    e4_name_gone(file, ccb);
+    if (file->is_dir || file->attr.links == 0)
+        file->deleted = true;
+    e4_notify(vcb, &path, file->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
 }
 
-/* A handle of the file (fo) or of one of its streams (fo NULL) has gone: with the last one goes a file that is to be
- * deleted. Whether it did; main held exclusively */
-static bool delete_if_last(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb) {
-    if (!e4_unused(fcb))
-        return false;
-    if (fcb->delete_pending) {
-        fcb->delete_pending = false;
-        if (!(vcb->flags & VCB_READONLY) && !fcb->deleted) {
-            delete_now(vcb, fcb, fo, ccb, fcb->del_parent, fcb->del_name, fcb->del_len, true);
-            return true;
-        }
-    } else if (fcb->deleted)
-        free_deleted(fcb, fo);
-    return false;
+/* A handle of the file (fo) or of one of its streams (fo NULL) has gone, and doesn't count any more: with the last one
+ * by a name that is to be deleted goes that name, and with the last one of all what a deleted file has. Whether a name
+ * went; main held exclusively */
+bool e4_let_go(e4_vcb* vcb, e4_fcb* file, PFILE_OBJECT fo, e4_ccb* ccb) {
+    bool goes;
+
+    if (ccb && ccb->fcb == file && ccb->delete_on_close && ccb->parent)
+        e4_name_goes(file, ccb);
+    goes = ccb && e4_name_let_go(file, ccb);
+    if (goes && ((vcb->flags & VCB_READONLY) || file->deleted)) {
+        e4_name_stays(file, ccb);
+        goes = false;
+    }
+    if (goes)
+        delete_name(vcb, file, ccb);
+    if (file->deleted && e4_unused(file))
+        free_deleted(file, fo);
+    return goes;
 }
 
 /* what the handle's user has done is committed, as far as somebody counts on that */
@@ -123,7 +121,7 @@ static NTSTATUS cleanup_stream(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb) 
 
     ExAcquireResourceExclusiveLite(&file->main, TRUE);
     e4_stream_cleanup(fcb, Irp, ccb);
-    unlinked = delete_if_last(vcb, file, NULL, ccb) || fcb->deleted;
+    unlinked = e4_let_go(vcb, file, NULL, ccb) || fcb->deleted;
     ExReleaseResourceLite(&file->main);
     return finish_cleanup(vcb, Irp, unlinked);
 }
@@ -133,7 +131,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     PFILE_OBJECT fo = sl->FileObject;
     e4_fcb* fcb = fo ? fo->FsContext : NULL;
     e4_ccb* ccb = fo ? fo->FsContext2 : NULL;
-    bool writable = !(vcb->flags & VCB_READONLY), unlinked = false;
+    bool writable = !(vcb->flags & VCB_READONLY), unlinked;
 
     if (!fcb || fcb->type != E4_NODE_FCB)
         return e4_complete(Irp, STATUS_SUCCESS, 0);
@@ -168,26 +166,11 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
                 e4_notify(vcb, &ccb->name, filter, FILE_ACTION_MODIFIED);
             }
         }
-        /* delete-on-close becomes the file's delete-pending with this handle's name */
-        if (ccb && ccb->delete_on_close && !fcb->delete_pending && ccb->parent) {
-            fcb->delete_pending = true;
-            fcb->del_parent = ccb->parent;
-            fcb->del_len = ccb->name8_len;
-            RtlCopyMemory(fcb->del_name, ccb->name8, ccb->name8_len);
-        }
-        if (ccb && ccb->posix_delete) {
-            ccb->posix_delete = false;
-            fcb->delete_pending = false;
-            delete_now(vcb, fcb, fo, ccb, ccb->parent, ccb->name8, ccb->name8_len,
-                       fcb->handles <= 1 && !fcb->stream_handles);
-            unlinked = true;
-        }
     }
     IoRemoveShareAccess(fo, &fcb->share);
     fcb->handles--;
-    if (delete_if_last(vcb, fcb, fo, ccb))
-        unlinked = true;
-    else if (fcb->handles == 0 && !fcb->deleted && writable && !fcb->is_dir && !fcb->is_volume && fcb->inode && fcb->prealloc_end) {
+    unlinked = e4_let_go(vcb, fcb, fo, ccb);
+    if (fcb->handles == 0 && fcb->prealloc_end && !fcb->deleted && writable) {
         uint64_t bs = vcb->block_size;
         uint64_t rounded = ((uint64_t)fcb->header.FileSize.QuadPart + bs - 1) & ~(bs - 1);
         if (fcb->prealloc_end > rounded) {
@@ -199,7 +182,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
                 fcb->alloc_valid_end = rounded;
             e4_fcb_refresh(fcb);
         }
-        fcb->prealloc_end = 0;
+        e4_fcb_reserve(fcb, 0);
     }
     if (!fcb->is_dir && !fcb->is_volume) {
         LARGE_INTEGER zero = { 0 };

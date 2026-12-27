@@ -27,117 +27,129 @@ static NTSTATUS var_copy(void* dst, ULONG room, const void* src, ULONG bytes, UL
     return n < bytes ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
 
-NTSTATUS e4_query_volume(e4_vcb* vcb, PIRP Irp) {
-    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    ULONG len = sl->Parameters.QueryVolume.Length;
-    void* buf = Irp->AssociatedIrp.SystemBuffer;
+static NTSTATUS about_volume(e4_vcb* vcb, FILE_FS_VOLUME_INFORMATION* v, ULONG len, ULONG* used) {
+    const ULONG fixed = FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel);
+    NTSTATUS Status;
+    ULONG n;
+
+    v->VolumeCreationTime.QuadPart = 0;
+    v->VolumeSerialNumber = vcb->vpb->SerialNumber;
+    v->VolumeLabelLength = vcb->label_len;
+    v->SupportsObjects = FALSE;
+    Status = var_copy(v->VolumeLabel, len - fixed, vcb->label, vcb->label_len, &n);
+    *used = fixed + n;
+    return Status;
+}
+
+/* allocation unit = block; a 1 KiB-block volume on a 4 KiB-sector disk is reported
+ * with block-sized "sectors" */
+static ULONG shown_sector(e4_vcb* vcb, const struct e4_statfs* st) { return min(vcb->kdev.sector, st->block_size); }
+
+static void about_size(e4_vcb* vcb, FILE_FS_SIZE_INFORMATION* s) {
     struct e4_statfs st;
-    ULONG used = 0, n, sector = vcb->kdev.sector, bps, spu;
-    NTSTATUS Status = STATUS_SUCCESS;
 
     e4_statfs(vcb->fs, &st);
-    /* allocation unit = block; a 1 KiB-block volume on a 4 KiB-sector disk is reported
-     * with block-sized "sectors" */
-    bps = sector <= st.block_size ? sector : st.block_size;
-    spu = st.block_size / bps;
+    s->TotalAllocationUnits.QuadPart = (LONGLONG)st.blocks;
+    s->AvailableAllocationUnits.QuadPart = (LONGLONG)st.avail_blocks;
+    s->BytesPerSector = shown_sector(vcb, &st);
+    s->SectorsPerAllocationUnit = st.block_size / s->BytesPerSector;
+}
 
-    switch (sl->Parameters.QueryVolume.FsInformationClass) {
-    case FileFsVolumeInformation: {
-        FILE_FS_VOLUME_INFORMATION* v = buf;
+static void about_full_size(e4_vcb* vcb, FILE_FS_FULL_SIZE_INFORMATION* s) {
+    struct e4_statfs st;
 
-        if (len < FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel))
-            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
-        v->VolumeCreationTime.QuadPart = 0;
-        v->VolumeSerialNumber = vcb->vpb->SerialNumber;
-        v->VolumeLabelLength = vcb->label_len;
-        v->SupportsObjects = FALSE;
-        Status = var_copy(v->VolumeLabel, len - FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel), vcb->label,
-                          vcb->label_len, &n);
-        used = FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel) + n;
-        break;
+    e4_statfs(vcb->fs, &st);
+    s->TotalAllocationUnits.QuadPart = (LONGLONG)st.blocks;
+    s->CallerAvailableAllocationUnits.QuadPart = (LONGLONG)st.avail_blocks;
+    s->ActualAvailableAllocationUnits.QuadPart = (LONGLONG)st.free_blocks;
+    s->BytesPerSector = shown_sector(vcb, &st);
+    s->SectorsPerAllocationUnit = st.block_size / s->BytesPerSector;
+}
+
+static void about_device(e4_vcb* vcb, FILE_FS_DEVICE_INFORMATION* d) {
+    d->DeviceType = FILE_DEVICE_DISK;
+    d->Characteristics = vcb->real->Characteristics | FILE_DEVICE_IS_MOUNTED;
+    if (vcb->flags & VCB_READONLY)
+        d->Characteristics |= FILE_READ_ONLY_DEVICE;
+}
+
+static NTSTATUS about_file_system(e4_vcb* vcb, PIRP Irp, FILE_FS_ATTRIBUTE_INFORMATION* a, ULONG len, ULONG* used) {
+    const ULONG fixed = FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName);
+    NTSTATUS Status;
+    ULONG n;
+
+    a->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK |
+                              FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_SPARSE_FILES | FILE_SUPPORTS_HARD_LINKS |
+                              FILE_SUPPORTS_EXTENDED_ATTRIBUTES | FILE_SUPPORTS_OPEN_BY_FILE_ID |
+                              FILE_SUPPORTS_POSIX_UNLINK_RENAME | FILE_NAMED_STREAMS |
+                              FILE_PERSISTENT_ACLS;
+    if (vcb->flags & VCB_READONLY)
+        a->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
+    a->MaximumComponentNameLength = 255;
+    a->FileSystemNameLength = 4 * sizeof(WCHAR);
+    Status = var_copy(a->FileSystemName, len - fixed, name_for(Irp), 4 * sizeof(WCHAR), &n);
+    *used = fixed + n;
+    return Status;
+}
+
+static void about_sectors(e4_vcb* vcb, E4_FILE_FS_SECTOR_SIZE_INFORMATION* s) {
+    ULONG sector = vcb->kdev.sector;
+
+    RtlZeroMemory(s, sizeof(*s));
+    s->LogicalBytesPerSector = sector;
+    s->PhysicalBytesPerSectorForAtomicity = sector;
+    s->PhysicalBytesPerSectorForPerformance = sector;
+    s->FileSystemEffectivePhysicalBytesPerSectorForAtomicity = sector;
+    s->Flags = E4_SSINFO_FLAGS_ALIGNED_DEVICE | E4_SSINFO_FLAGS_PARTITION_ALIGNED_ON_DEVICE;
+}
+
+/* what an answer takes without the names in it; 0: a class that isn't known */
+static ULONG least_length(FS_INFORMATION_CLASS class) {
+    switch (class) {
+    case FileFsVolumeInformation: return FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel);
+    case FileFsSizeInformation: return sizeof(FILE_FS_SIZE_INFORMATION);
+    case FileFsFullSizeInformation: return sizeof(FILE_FS_FULL_SIZE_INFORMATION);
+    case FileFsDeviceInformation: return sizeof(FILE_FS_DEVICE_INFORMATION);
+    case FileFsAttributeInformation: return FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName);
+    case FileFsSectorSizeInformation: return sizeof(E4_FILE_FS_SECTOR_SIZE_INFORMATION);
+    case FileFsObjectIdInformation: return sizeof(FILE_FS_OBJECTID_INFORMATION);
+    default: return 0;
     }
-    case FileFsSizeInformation: {
-        FILE_FS_SIZE_INFORMATION* s = buf;
+}
 
-        if (len < sizeof(*s))
-            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
-        s->TotalAllocationUnits.QuadPart = (LONGLONG)st.blocks;
-        s->AvailableAllocationUnits.QuadPart = (LONGLONG)st.avail_blocks;
-        s->SectorsPerAllocationUnit = spu;
-        s->BytesPerSector = bps;
-        used = sizeof(*s);
-        break;
-    }
-    case FileFsFullSizeInformation: {
-        FILE_FS_FULL_SIZE_INFORMATION* s = buf;
+NTSTATUS e4_query_volume(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    FS_INFORMATION_CLASS class = sl->Parameters.QueryVolume.FsInformationClass;
+    ULONG len = sl->Parameters.QueryVolume.Length, used = least_length(class);
+    void* buf = Irp->AssociatedIrp.SystemBuffer;
+    NTSTATUS Status = STATUS_SUCCESS;
 
-        if (len < sizeof(*s))
-            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
-        s->TotalAllocationUnits.QuadPart = (LONGLONG)st.blocks;
-        s->CallerAvailableAllocationUnits.QuadPart = (LONGLONG)st.avail_blocks;
-        s->ActualAvailableAllocationUnits.QuadPart = (LONGLONG)st.free_blocks;
-        s->SectorsPerAllocationUnit = spu;
-        s->BytesPerSector = bps;
-        used = sizeof(*s);
+    if (!used)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if (len < used)
+        return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+    switch (class) {
+    case FileFsVolumeInformation:
+        Status = about_volume(vcb, buf, len, &used);
         break;
-    }
-    case FileFsDeviceInformation: {
-        FILE_FS_DEVICE_INFORMATION* d = buf;
-
-        if (len < sizeof(*d))
-            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
-        d->DeviceType = FILE_DEVICE_DISK;
-        d->Characteristics = vcb->real->Characteristics | FILE_DEVICE_IS_MOUNTED;
-        if (vcb->flags & VCB_READONLY)
-            d->Characteristics |= FILE_READ_ONLY_DEVICE;
-        used = sizeof(*d);
+    case FileFsSizeInformation:
+        about_size(vcb, buf);
         break;
-    }
-    case FileFsAttributeInformation: {
-        FILE_FS_ATTRIBUTE_INFORMATION* a = buf;
-
-        if (len < FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName))
-            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
-        a->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK |
-                                  FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_SPARSE_FILES | FILE_SUPPORTS_HARD_LINKS |
-                                  FILE_SUPPORTS_EXTENDED_ATTRIBUTES | FILE_SUPPORTS_OPEN_BY_FILE_ID |
-                                  FILE_SUPPORTS_POSIX_UNLINK_RENAME | FILE_NAMED_STREAMS |
-                                  FILE_PERSISTENT_ACLS;
-        if (vcb->flags & VCB_READONLY)
-            a->FileSystemAttributes |= FILE_READ_ONLY_VOLUME;
-        a->MaximumComponentNameLength = 255;
-        a->FileSystemNameLength = 4 * sizeof(WCHAR);
-        Status = var_copy(a->FileSystemName, len - FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName),
-                          name_for(Irp), 4 * sizeof(WCHAR), &n);
-        used = FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName) + n;
+    case FileFsFullSizeInformation:
+        about_full_size(vcb, buf);
         break;
-    }
-    case FileFsSectorSizeInformation: {
-        E4_FILE_FS_SECTOR_SIZE_INFORMATION* s = buf;
-
-        if (len < sizeof(*s))
-            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
-        RtlZeroMemory(s, sizeof(*s));
-        s->LogicalBytesPerSector = sector;
-        s->PhysicalBytesPerSectorForAtomicity = sector;
-        s->PhysicalBytesPerSectorForPerformance = sector;
-        s->FileSystemEffectivePhysicalBytesPerSectorForAtomicity = sector;
-        s->Flags = E4_SSINFO_FLAGS_ALIGNED_DEVICE | E4_SSINFO_FLAGS_PARTITION_ALIGNED_ON_DEVICE;
-        used = sizeof(*s);
+    case FileFsDeviceInformation:
+        about_device(vcb, buf);
         break;
-    }
-    case FileFsObjectIdInformation: {
-        FILE_FS_OBJECTID_INFORMATION* o = buf;
-
-        if (len < sizeof(*o))
-            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
-        RtlZeroMemory(o, sizeof(*o));
-        RtlCopyMemory(o->ObjectId, vcb->uuid, 16);
-        used = sizeof(*o);
+    case FileFsAttributeInformation:
+        Status = about_file_system(vcb, Irp, buf, len, &used);
         break;
-    }
-    default:
-        Status = STATUS_INVALID_PARAMETER;
+    case FileFsSectorSizeInformation:
+        about_sectors(vcb, buf);
+        break;
+    default:    /* FileFsObjectIdInformation */
+        RtlZeroMemory(buf, used);
+        RtlCopyMemory(((FILE_FS_OBJECTID_INFORMATION*)buf)->ObjectId, vcb->uuid, 16);
     }
     return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? used : 0);
 }

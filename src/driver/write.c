@@ -510,59 +510,327 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
     return write_irp(vcb, Irp, true);
 }
 
+/* ------------------------------------------------------------------------
+ * A write request that isn't the memory manager's
+ * ------------------------------------------------------------------------ */
+
+typedef struct {
+    e4_vcb* vcb;
+    e4_fcb* fcb;
+    PFILE_OBJECT fo;
+    PIRP Irp;
+    LARGE_INTEGER off;
+    ULONG len;
+    bool nocache;
+    bool grew;          /* the file is longer than before */
+    ULONG_PTR done;     /* bytes written, for the caller */
+} write_req;
+
+static bool is_at_end(const LARGE_INTEGER* off) { return off->LowPart == FILE_WRITE_TO_END_OF_FILE && off->HighPart == -1; }
+
+static bool is_at_pointer(const LARGE_INTEGER* off) {
+    return off->LowPart == FILE_USE_FILE_POINTER_POSITION && off->HighPart == -1;
+}
+
+/* the metadata and the device's cache, too, for a handle that writes through */
+static NTSTATUS sync_through(e4_vcb* vcb, PFILE_OBJECT fo) {
+    int err = (fo->Flags & FO_WRITE_THROUGH) ? e4_sync(vcb->fs) : 0;
+
+    return err ? core_status(err) : STATUS_SUCCESS;
+}
+
+/* the end of a write whose caller filled the cache's pages itself */
+static NTSTATUS complete_mdl(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    /* (through a write-through handle this writes the data, which can fail) */
+    __try {
+        CcMdlWriteComplete(sl->FileObject, &sl->Parameters.Write.ByteOffset, Irp->MdlAddress);
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        Status = GetExceptionCode();
+    }
+    Irp->MdlAddress = NULL;
+    if (NT_SUCCESS(Status))
+        Status = sync_through(vcb, sl->FileObject);
+    return e4_complete(Irp, Status, 0);
+}
+
+static NTSTATUS check_writable(e4_vcb* vcb, e4_fcb* fcb) {
+    if (!fcb->inode)
+        return STATUS_FILE_DELETED;
+    if (vcb->flags & VCB_READONLY)
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
+        return STATUS_INVALID_DEVICE_REQUEST;
+    if (fcb->attr.encrypted || (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL)))
+        return STATUS_ACCESS_DENIED;
+    return STATUS_SUCCESS;
+}
+
+/* what every write leaves behind; main held */
+static void note_written(write_req* w, uint64_t off) {
+    if (w->fo->Flags & FO_SYNCHRONOUS_IO)
+        w->fo->CurrentByteOffset.QuadPart = (LONGLONG)(off + w->done);
+    e4_note_write(w->fcb, w->fo);
+    if (w->grew)
+        w->fo->Flags |= FO_FILE_SIZE_CHANGED;
+}
+
+/* Whole blocks that an uncached file has already, around the cache: under shared locks, right from the caller's buffer
+ * and without a journal commit, so that many run at once. STATUS_NOT_SUPPORTED: it takes the ordinary way.
+ * STATUS_PENDING: the request is completed elsewhere, and may be gone already. */
+static NTSTATUS overwrite_direct(write_req* w, bool may_post) {
+    e4_fcb* fcb = w->fcb;
+    LARGE_INTEGER at = w->off;
+    e4_io_run runs[E4_MAX_ASYNC_RUNS];
+    ULONG nruns = 0;
+    NTSTATUS Status = STATUS_BUFFER_OVERFLOW;
+    uint64_t off, size;
+
+    if (!w->nocache || !w->Irp->MdlAddress || is_at_end(&at) || (fcb->attr.flags & E4_APPEND_FL))
+        return STATUS_NOT_SUPPORTED;
+    if (is_at_pointer(&at))
+        at = w->fo->CurrentByteOffset;
+    off = (uint64_t)at.QuadPart;
+    if (at.QuadPart < 0 || ((off | w->len) & (w->vcb->block_size - 1)))
+        return STATUS_NOT_SUPPORTED;
+
+    ExAcquireResourceSharedLite(&fcb->main, TRUE);
+    e4_oplock_news(fcb, w->Irp);
+    size = (uint64_t)fcb->header.FileSize.QuadPart;
+    if (fcb->sop.DataSectionObject || (fcb->attr.flags & E4_INLINE_DATA_FL) || off > size || w->len > size - off) {
+        ExReleaseResourceLite(&fcb->main);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    e4_ilock_shared(fcb->inode);
+    if (!(w->fo->Flags & (FO_SYNCHRONOUS_IO | FO_WRITE_THROUGH)))
+        Status = collect_write_runs(w->vcb, fcb, off, w->len, runs, E4_MAX_ASYNC_RUNS, &nruns, false, NULL);
+    if (NT_SUCCESS(Status)) {
+        e4_fcb_async_begin(fcb);
+        e4_iunlock(fcb->inode);
+        /* (before it goes out: once it's completed, the file may be closed and its FCB freed) */
+        ExReleaseResourceLite(&fcb->main);
+        Status = e4_kdev_mdl_io_async(&w->vcb->kdev, fcb, w->Irp, w->fo, IRP_MJ_WRITE, runs, nruns, off, w->len, w->len,
+                                      true, false);
+        if (Status != STATUS_PENDING)
+            e4_fcb_async_end(fcb);
+        return Status;
+    }
+    if (Status == STATUS_MORE_PROCESSING_REQUIRED) { /* blocks have to be allocated */
+        e4_iunlock(fcb->inode);
+        ExReleaseResourceLite(&fcb->main);
+        return may_post && post_fill(w->vcb, fcb, w->Irp, off, w->len) ? STATUS_PENDING : STATUS_NOT_SUPPORTED;
+    }
+    if (Status == STATUS_BUFFER_OVERFLOW) /* in too many pieces, or its caller waits anyway */
+        Status = write_inplace_mdl(w->vcb, fcb, off, w->Irp->MdlAddress, w->len);
+    e4_iunlock(fcb->inode);
+    if (NT_SUCCESS(Status))
+        Status = sync_through(w->vcb, w->fo);
+    if (NT_SUCCESS(Status)) {
+        w->done = w->len;
+        note_written(w, off);
+    }
+    ExReleaseResourceLite(&fcb->main);
+    return Status;
+}
+
+/* the file reaches up to end at least; main held exclusively */
+static NTSTATUS grow_to(write_req* w, uint64_t end) {
+    NTSTATUS Status;
+
+    if (end <= (uint64_t)w->fcb->header.FileSize.QuadPart)
+        return STATUS_SUCCESS;
+    ExAcquireResourceExclusiveLite(&w->fcb->paging, TRUE);
+    Status = e4_fcb_set_size(w->fcb, w->fo, end);
+    ExReleaseResourceLite(&w->fcb->paging);
+    if (NT_SUCCESS(Status))
+        w->grew = true;
+    else
+        cut_to_size(w->fcb);
+    return Status;
+}
+
+/* The data into the cache's pages, or (MDL) the pages to the caller. buf is NULL for the request's own buffer. The cache
+ * manager raises (a bad buffer, a page it couldn't read): the locks held here must still go. */
+static NTSTATUS copy_to_cache(write_req* w, void* buf) {
+    bool wants_pages = !buf && (IoGetCurrentIrpStackLocation(w->Irp)->MinorFunction & IRP_MN_MDL);
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    __try {
+        if (wants_pages) {
+            CcPrepareMdlWrite(w->fo, &w->off, w->len, &w->Irp->MdlAddress, &w->Irp->IoStatus);
+            Status = w->Irp->IoStatus.Status;
+            w->done = w->Irp->IoStatus.Information;
+        } else {
+            if (!buf)
+                buf = e4_user_buffer(w->Irp);
+            if (!buf)
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+            else if (!CcCopyWrite(w->fo, &w->off, w->len, TRUE, buf))
+                Status = STATUS_UNSUCCESSFUL;
+            else
+                w->done = w->len;
+        }
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        Status = GetExceptionCode();
+        w->done = 0;
+    }
+    return Status;
+}
+
+static NTSTATUS write_cached(write_req* w) {
+    e4_fcb* fcb = w->fcb;
+    uint64_t off = (uint64_t)w->off.QuadPart, old = (uint64_t)fcb->header.FileSize.QuadPart;
+    /* A gap between the old end and the write has to read as zeros. A write that begins at the old end or before leaves
+     * none: it replaces whatever the page held there, and what it holds past the new end is seen to when the file grows
+     * again. (Dropped for each of these, a log's or a database journal's last page went to disk and back with every line
+     * appended.) */
+    bool gap = false;
+    NTSTATUS Status = prealloc(fcb, off, w->len);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (off > old)
+        gap = !drop_eof_page(fcb, old, false);
+    Status = grow_to(w, off + w->len);
+    if (NT_SUCCESS(Status))
+        Status = e4_init_cache(fcb, w->fo);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (gap)
+        zero_cached_tail(fcb, w->fo, old, off);
+    Status = copy_to_cache(w, NULL);
+    /* (write-through: the data went to disk with the copy) */
+    return NT_SUCCESS(Status) ? sync_through(w->vcb, w->fo) : Status;
+}
+
+/* The cached copies of the range go to disk first, then away; not *purged: a program has them mapped */
+static NTSTATUS purge_range(write_req* w, bool* purged) {
+    e4_fcb* fcb = w->fcb;
+    /* The only handle, and it doesn't use the cache: all goes, with the section that an earlier reader (a scanner) has
+     * left, so that the next writes can go down at once (overwrite_direct) */
+    bool all = fcb->handles == 1 && !w->fo->PrivateCacheMap;
+    PLARGE_INTEGER from = all ? NULL : &w->off;
+    ULONG len = all ? 0 : w->len;
+    IO_STATUS_BLOCK iosb;
+
+    *purged = true;
+    if (!fcb->sop.DataSectionObject)
+        return STATUS_SUCCESS;
+    CcFlushCache(&fcb->sop, from, len, &iosb);
+    if (!NT_SUCCESS(iosb.Status))
+        return iosb.Status;
+    ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+    *purged = CcPurgeCacheSection(&fcb->sop, from, len, FALSE) != FALSE;
+    ExReleaseResourceLite(&fcb->paging);
+    if (*purged && all)
+        MmForceSectionClosed(&fcb->sop, TRUE);
+    return STATUS_SUCCESS;
+}
+
+/* a program has the range mapped: through the cache and down at once, so that its view and the disk agree */
+static NTSTATUS write_under_view(write_req* w, void* buf) {
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status = prealloc(w->fcb, (uint64_t)w->off.QuadPart, w->len);
+
+    if (NT_SUCCESS(Status))
+        Status = grow_to(w, (uint64_t)w->off.QuadPart + w->len);
+    if (NT_SUCCESS(Status))
+        Status = e4_init_cache(w->fcb, w->fo);
+    if (NT_SUCCESS(Status))
+        Status = copy_to_cache(w, buf);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    CcFlushCache(&w->fcb->sop, &w->off, w->len, &iosb);
+    return iosb.Status;
+}
+
+static NTSTATUS write_to_disk(write_req* w, const uint8_t* buf) {
+    int err;
+
+    e4_ilock_excl(w->fcb->inode);
+    err = write_all(w->fcb->inode, (uint64_t)w->off.QuadPart, buf, w->len);
+    e4_iunlock(w->fcb->inode);
+    if (err) {
+        cut_to_size(w->fcb);    /* a part may be there */
+        return core_status(err);
+    }
+    w->done = w->len;
+    return grow_to(w, (uint64_t)w->off.QuadPart + w->len);
+}
+
+static NTSTATUS write_uncached(write_req* w) {
+    e4_fcb* fcb = w->fcb;
+    uint64_t off = (uint64_t)w->off.QuadPart, old = (uint64_t)fcb->header.FileSize.QuadPart;
+    NTSTATUS Status;
+    uint8_t* buf;
+    bool purged;
+
+    if ((off | w->len) & (w->vcb->kdev.sector - 1))
+        return STATUS_INVALID_PARAMETER;
+    if (off > old && !drop_eof_page(fcb, old, false))
+        zero_cached_tail(fcb, w->fo, old, off);
+    Status = purge_range(w, &purged);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (!w->Irp->MdlAddress)
+        return STATUS_INVALID_PARAMETER;
+    buf = e4_mdl_address(w->Irp->MdlAddress);
+    if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Status = purged ? write_to_disk(w, buf) : write_under_view(w, buf);
+    return NT_SUCCESS(Status) ? sync_through(w->vcb, w->fo) : Status;
+}
+
+/* main held exclusively */
+static NTSTATUS write_locked(write_req* w) {
+    e4_fcb* fcb = w->fcb;
+    NTSTATUS Status;
+
+    /* resolved once: a retry writes at the same place (an append mustn't land twice) */
+    if (is_at_end(&w->off))
+        w->off = fcb->header.FileSize;
+    else if (is_at_pointer(&w->off))
+        w->off = w->fo->CurrentByteOffset;
+    if (w->off.QuadPart < 0)
+        return STATUS_INVALID_PARAMETER;
+    /* append-only files take writes at their end only */
+    if ((fcb->attr.flags & E4_APPEND_FL) && w->off.QuadPart != fcb->header.FileSize.QuadPart)
+        return STATUS_ACCESS_DENIED;
+    if ((uint64_t)w->off.QuadPart + w->len > max_size(w->vcb))
+        return STATUS_DISK_FULL;
+    Status = w->nocache ? write_uncached(w) : write_cached(w);
+    if (NT_SUCCESS(Status))
+        note_written(w, (uint64_t)w->off.QuadPart);
+    return Status;
+}
+
 static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    PFILE_OBJECT fo = sl->FileObject;
-    e4_fcb* fcb = fo ? fo->FsContext : NULL;
-    LARGE_INTEGER off = sl->Parameters.Write.ByteOffset;
-    ULONG len = sl->Parameters.Write.Length;
-    bool paging = (Irp->Flags & IRP_PAGING_IO) != 0;
-    bool nocache = (Irp->Flags & IRP_NOCACHE) != 0;
-    bool to_eof = off.LowPart == FILE_WRITE_TO_END_OF_FILE && off.HighPart == -1;
-    bool grew = false;
-    ULONG_PTR info = 0;
-    NTSTATUS Status = STATUS_SUCCESS;
-    uint64_t end;
+    write_req w = { .vcb = vcb, .Irp = Irp, .fo = sl->FileObject, .off = sl->Parameters.Write.ByteOffset,
+                    .len = sl->Parameters.Write.Length, .nocache = (Irp->Flags & IRP_NOCACHE) != 0 };
+    e4_fcb* fcb = w.fo ? w.fo->FsContext : NULL;
+    NTSTATUS Status;
     ULONG tries = 0;
 
-    if (sl->MinorFunction & IRP_MN_COMPLETE) {
-        /* (through a write-through handle this writes the data, which can fail) */
-        __try {
-            CcMdlWriteComplete(fo, &sl->Parameters.Write.ByteOffset, Irp->MdlAddress);
-            Status = STATUS_SUCCESS;
-        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-            Status = GetExceptionCode();
-        }
-        Irp->MdlAddress = NULL;
-        if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH)) {
-            int err = e4_sync(vcb->fs);
-            if (err)
-                Status = core_status(err);
-        }
-        return e4_complete(Irp, Status, 0);
-    }
+    if (sl->MinorFunction & IRP_MN_COMPLETE)
+        return complete_mdl(vcb, Irp);
     if (!fcb || fcb->type != E4_NODE_FCB)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (fcb->is_volume)
         return e4_volume_io(vcb, Irp, true);
-    if (!fcb->inode)
-        return e4_complete(Irp, STATUS_FILE_DELETED, 0);
-    if (vcb->flags & VCB_READONLY)
-        return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
-    if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
-        return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
-    if (fcb->attr.encrypted || (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_VERITY_FL)))
-        return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
-    if (len == 0)
-        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    w.fcb = fcb;
+    Status = check_writable(vcb, fcb);
+    if (!NT_SUCCESS(Status) || w.len == 0)
+        return e4_complete(Irp, Status, 0);
 
-    if (paging) {
-        if (off.QuadPart < 0)
+    if (Irp->Flags & IRP_PAGING_IO) {
+        if (w.off.QuadPart < 0)
             return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-        Status = paging_write(fcb, Irp, (uint64_t)off.QuadPart, len, &info);
-        if (Status == STATUS_PENDING)
-            return STATUS_PENDING;
-        return e4_complete(Irp, Status, info);
+        Status = paging_write(fcb, Irp, (uint64_t)w.off.QuadPart, w.len, &w.done);
+        return Status == STATUS_PENDING ? Status : e4_complete(Irp, Status, w.done);
     }
 
     Status = e4_oplock_wait(fcb, Irp);
@@ -571,287 +839,28 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     if (!FsRtlCheckLockForWriteAccess(&fcb->lock, Irp))
         return e4_complete(Irp, STATUS_FILE_LOCK_CONFLICT, 0);
 
-    /* Concurrent direct I/O fast path: non-cached, block-aligned, non-extending overwrite
-     * of an uncached file runs under shared locks with zero-relock MDL I/O (no journal commit). */
-    if (nocache && !to_eof && !(fcb->attr.flags & E4_APPEND_FL) && Irp->MdlAddress) {
-        LARGE_INTEGER foff = off;
-        if (foff.LowPart == FILE_USE_FILE_POINTER_POSITION && foff.HighPart == -1)
-            foff = fo->CurrentByteOffset;
-        if (foff.QuadPart >= 0 && (((uint64_t)foff.QuadPart | len) & (vcb->block_size - 1)) == 0) {
-            ExAcquireResourceSharedLite(&fcb->main, TRUE);
-            e4_oplock_news(fcb, Irp);
-            if (!fcb->sop.DataSectionObject && !(fcb->attr.flags & E4_INLINE_DATA_FL) &&
-                (uint64_t)foff.QuadPart <= (uint64_t)fcb->header.FileSize.QuadPart &&
-                (uint64_t)len <= (uint64_t)fcb->header.FileSize.QuadPart - (uint64_t)foff.QuadPart) {
-                NTSTATUS fst;
-                if (!(fo->Flags & (FO_SYNCHRONOUS_IO | FO_WRITE_THROUGH))) {
-                    e4_io_run runs[E4_MAX_ASYNC_RUNS];
-                    ULONG nruns = 0;
-                    e4_ilock_shared(fcb->inode);
-                    NTSTATUS rst = collect_write_runs(vcb, fcb, (uint64_t)foff.QuadPart, len, runs, E4_MAX_ASYNC_RUNS,
-                                                      &nruns, false, NULL);
-                    if (rst == STATUS_MORE_PROCESSING_REQUIRED) {
-                        e4_iunlock(fcb->inode);
-                        ExReleaseResourceLite(&fcb->main);
-                        if (may_post && post_fill(vcb, fcb, Irp, (uint64_t)foff.QuadPart, len))
-                            return STATUS_PENDING;
-                        goto generic;
-                    }
-                    if (NT_SUCCESS(rst)) {
-                        e4_fcb_async_begin(fcb);
-                        e4_iunlock(fcb->inode);
-                        ExReleaseResourceLite(&fcb->main);
-                        NTSTATUS ast = e4_kdev_mdl_io_async(&vcb->kdev, fcb, Irp, fo, IRP_MJ_WRITE, runs, nruns,
-                                                            (uint64_t)foff.QuadPart, len, len, true, false);
-                        if (ast == STATUS_PENDING)
-                            return STATUS_PENDING;
-                        e4_fcb_async_end(fcb);
-                        return e4_complete(Irp, ast, 0);
-                    }
-                    fst = rst == STATUS_BUFFER_OVERFLOW
-                              ? write_inplace_mdl(vcb, fcb, (uint64_t)foff.QuadPart, Irp->MdlAddress, len)
-                              : rst;
-                    e4_iunlock(fcb->inode);
-                } else {
-                    e4_ilock_shared(fcb->inode);
-                    fst = write_inplace_mdl(vcb, fcb, (uint64_t)foff.QuadPart, Irp->MdlAddress, len);
-                    e4_iunlock(fcb->inode);
-                    if (NT_SUCCESS(fst) && (fo->Flags & FO_WRITE_THROUGH)) {
-                        int serr = e4_sync(vcb->fs);
-                        if (serr)
-                            fst = core_status(serr);
-                    }
-                }
-                if (fst != STATUS_NOT_SUPPORTED) {
-                    Status = fst;
-                    info = NT_SUCCESS(Status) ? len : 0;
-                    if (NT_SUCCESS(Status)) {
-                        if (fo->Flags & FO_SYNCHRONOUS_IO)
-                            fo->CurrentByteOffset.QuadPart = foff.QuadPart + (LONGLONG)info;
-                        e4_note_write(fcb, fo);
-                    }
-                    ExReleaseResourceLite(&fcb->main);
-                    return e4_complete(Irp, Status, info);
-                }
-            }
-            ExReleaseResourceLite(&fcb->main);
-        }
-    }
+    Status = overwrite_direct(&w, may_post);
+    if (Status == STATUS_PENDING)
+        return Status;
+    if (Status != STATUS_NOT_SUPPORTED)
+        return e4_complete(Irp, Status, w.done);
 
-generic:
     /* too many dirty pages: wait here, with no lock held, until the disk has caught up (as the
      * I/O manager's fast path does; without it a big copy to a slow disk fills the memory) */
-    if (!nocache)
-        CcCanIWrite(fo, len, TRUE, FALSE);
-again:
-    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-    e4_oplock_news(fcb, Irp);
-    e4_fcb_async_drain(fcb);
-    /* resolved once: a retry writes at the same place (an append mustn't land twice) */
-    if (to_eof) {
-        off = fcb->header.FileSize;
-        to_eof = false;
-    } else if (off.LowPart == FILE_USE_FILE_POINTER_POSITION && off.HighPart == -1)
-        off = fo->CurrentByteOffset;
-    if (off.QuadPart < 0) {
-        Status = STATUS_INVALID_PARAMETER;
-        goto out;
-    }
-    /* append-only files take writes at their end only */
-    if ((fcb->attr.flags & E4_APPEND_FL) && off.QuadPart != fcb->header.FileSize.QuadPart) {
-        Status = STATUS_ACCESS_DENIED;
-        goto out;
-    }
-    end = (uint64_t)off.QuadPart + len;
-    if (end > max_size(vcb)) {
-        Status = STATUS_DISK_FULL;
-        goto out;
-    }
-
-    if (!nocache) {
-        void* buf;
-        uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
-
-        Status = prealloc(fcb, (uint64_t)off.QuadPart, len);
-        if (!NT_SUCCESS(Status))
-            goto out;
-        if (end > old) {
-            /* A gap between the old end and the write has to read as zeros. A write that begins at
-             * the old end or before leaves none: it replaces whatever the page held there, and what
-             * it holds past the new end is seen to when the file grows again. (Dropped for each of
-             * these, a log's or a database journal's last page went to disk and back with every
-             * line appended.) */
-            bool dropped = (uint64_t)off.QuadPart <= old || drop_eof_page(fcb, old, false);
-            ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-            Status = e4_fcb_set_size(fcb, fo, end);
-            ExReleaseResourceLite(&fcb->paging);
-            if (!NT_SUCCESS(Status)) {
-                cut_to_size(fcb);
-                goto out;
-            }
-            grew = true;
-            Status = e4_init_cache(fcb, fo);
-            if (!NT_SUCCESS(Status))
-                goto out;
-            if (!dropped)
-                zero_cached_tail(fcb, fo, old, (uint64_t)off.QuadPart);
-        }
-        Status = e4_init_cache(fcb, fo);
-        if (!NT_SUCCESS(Status))
-            goto out;
-        /* the cache manager raises (a bad buffer, a page it couldn't read): the locks
-         * held here must still go */
-        __try {
-            if (sl->MinorFunction & IRP_MN_MDL) {
-                CcPrepareMdlWrite(fo, &off, len, &Irp->MdlAddress, &Irp->IoStatus);
-                Status = Irp->IoStatus.Status;
-                info = Irp->IoStatus.Information;
-            } else {
-                buf = e4_user_buffer(Irp);
-                if (!buf)
-                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                else if (!CcCopyWrite(fo, &off, len, TRUE, buf))
-                    Status = STATUS_UNSUCCESSFUL;
-                else
-                    info = len;
-            }
-        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-            Status = GetExceptionCode();
-            info = 0;
-        }
-        if (!NT_SUCCESS(Status))
-            goto out;
-        /* write-through: the data went to disk with the copy, the metadata and device cache go now */
-        if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH)) {
-            int err = e4_sync(vcb->fs);
-            if (err)
-                Status = core_status(err);
-        }
-    } else {
-        uint8_t* buf;
-        IO_STATUS_BLOCK iosb;
-        int err;
-
-        if (((uint64_t)off.QuadPart | len) & (vcb->kdev.sector - 1)) {
-            Status = STATUS_INVALID_PARAMETER;
-            goto out;
-        }
-        if ((uint64_t)off.QuadPart > (uint64_t)fcb->header.FileSize.QuadPart &&
-            !drop_eof_page(fcb, (uint64_t)fcb->header.FileSize.QuadPart, false))
-            zero_cached_tail(fcb, fo, (uint64_t)fcb->header.FileSize.QuadPart, (uint64_t)off.QuadPart);
-        /* cached copies of the range go to disk first, then away */
-        bool purged = true;
-        if (fcb->sop.DataSectionObject) {
-            if (fcb->handles == 1 && !fo->PrivateCacheMap) {
-                /* Sole handle is non-cached: flush, purge, and close any idle standby
-                 * section (e.g., left by a prior scanner) so subsequent non-cached writes
-                 * can use the concurrent async direct path. */
-                CcFlushCache(&fcb->sop, NULL, 0, &iosb);
-                if (!NT_SUCCESS(iosb.Status)) {
-                    Status = iosb.Status;
-                    goto out;
-                }
-                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-                purged = CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE) != FALSE;
-                ExReleaseResourceLite(&fcb->paging);
-                if (purged)
-                    MmForceSectionClosed(&fcb->sop, TRUE);
-            } else {
-                CcFlushCache(&fcb->sop, &off, len, &iosb);
-                if (!NT_SUCCESS(iosb.Status)) {
-                    Status = iosb.Status;
-                    goto out;
-                }
-                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-                purged = CcPurgeCacheSection(&fcb->sop, &off, len, FALSE) != FALSE;
-                ExReleaseResourceLite(&fcb->paging);
-            }
-        }
-        buf = Irp->MdlAddress ? e4_mdl_address(Irp->MdlAddress)
-                              : NULL;
-        if (!buf) {
-            Status = Irp->MdlAddress ? STATUS_INSUFFICIENT_RESOURCES : STATUS_INVALID_PARAMETER;
-            goto out;
-        }
-        if (!purged) {
-            /* A user memory-mapped view is active on this range: route through Cc and
-             * flush immediately so the mapped view and disk stay coherent. */
-            Status = prealloc(fcb, (uint64_t)off.QuadPart, len);
-            if (!NT_SUCCESS(Status))
-                goto out;
-            if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
-                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-                Status = e4_fcb_set_size(fcb, fo, end);
-                ExReleaseResourceLite(&fcb->paging);
-                if (!NT_SUCCESS(Status))
-                    goto out;
-                grew = true;
-            }
-            Status = e4_init_cache(fcb, fo);
-            if (!NT_SUCCESS(Status))
-                goto out;
-            __try {
-                if (!CcCopyWrite(fo, &off, len, TRUE, buf))
-                    Status = STATUS_UNSUCCESSFUL;
-                else
-                    info = len;
-            } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-                Status = GetExceptionCode();
-                info = 0;
-            }
-            if (!NT_SUCCESS(Status))
-                goto out;
-            CcFlushCache(&fcb->sop, &off, len, &iosb);
-            if (!NT_SUCCESS(iosb.Status)) {
-                Status = iosb.Status;
-                goto out;
-            }
-        } else {
-            e4_ilock_excl(fcb->inode);
-            err = write_all(fcb->inode, (uint64_t)off.QuadPart, buf, len);
-            e4_iunlock(fcb->inode);
-            if (err) {
-                cut_to_size(fcb);       /* a part may be there */
-                Status = core_status(err);
-                goto out;
-            }
-            info = len;
-            if (end > (uint64_t)fcb->header.FileSize.QuadPart) {
-                ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-                Status = e4_fcb_set_size(fcb, fo, end);
-                if (!NT_SUCCESS(Status))
-                    cut_to_size(fcb);
-                ExReleaseResourceLite(&fcb->paging);
-                if (!NT_SUCCESS(Status))
-                    goto out;
-                grew = true;
-            }
-        }
-        if (fo->Flags & FO_WRITE_THROUGH) {
-            err = e4_sync(vcb->fs);
-            if (err)
-                Status = core_status(err);
-        }
-    }
-
-    if (NT_SUCCESS(Status)) {
-        if (fo->Flags & FO_SYNCHRONOUS_IO)
-            fo->CurrentByteOffset.QuadPart = off.QuadPart + (LONGLONG)info;
-        e4_note_write(fcb, fo);
-        if (grew)
-            fo->Flags |= FO_FILE_SIZE_CHANGED;
-    }
-out:
-    e4_fcb_refresh(fcb);
-    ExReleaseResourceLite(&fcb->main);
-    if (e4_cant_wait_retry(Status, &tries, fcb->ino, "writing")) {
-        Status = STATUS_SUCCESS;
-        info = 0;
-        goto again;
-    }
-    if (NT_SUCCESS(Status) && !nocache && vcb->quick_removal)
-        Status = e4_write_behind(fcb, fo, (uint64_t)off.QuadPart, info);
-    return e4_complete(Irp, Status, NT_SUCCESS(Status) ? info : 0);
+    if (!w.nocache)
+        CcCanIWrite(w.fo, w.len, TRUE, FALSE);
+    do {
+        w.done = 0;
+        ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+        e4_oplock_news(fcb, Irp);
+        e4_fcb_async_drain(fcb);
+        Status = write_locked(&w);
+        e4_fcb_refresh(fcb);
+        ExReleaseResourceLite(&fcb->main);
+    } while (e4_cant_wait_retry(Status, &tries, fcb->ino, "writing"));
+    if (NT_SUCCESS(Status) && !w.nocache && vcb->quick_removal)
+        Status = e4_write_behind(fcb, w.fo, (uint64_t)w.off.QuadPart, w.done);
+    return e4_complete(Irp, Status, NT_SUCCESS(Status) ? w.done : 0);
 }
 
 /* A cached write to a disk for quick removal (USB sticks) is done, no lock is held. Such a disk may be pulled out without
@@ -955,7 +964,7 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     if (fcb->alloc_valid_end > size)
         fcb->alloc_valid_end = size;
     if (NT_SUCCESS(Status) && size < old)
-        fcb->prealloc_end = 0;      /* (cut off with the rest) */
+        e4_fcb_reserve(fcb, 0);     /* (cut off with the rest) */
     if (NT_SUCCESS(Status) && size > old)
         fcb->grown_from = min(fcb->grown_from, old);
     else if (fcb->grown_from >= size)

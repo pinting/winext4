@@ -131,7 +131,13 @@ static NTSTATUS check_delete_sharing(const struct open_req* r, e4_fcb* fcb, ACCE
     return STATUS_SUCCESS;
 }
 
-static bool is_going(const e4_fcb* fcb) { return fcb->delete_pending || fcb->deleted; }
+/* what is opened is deleted, or about to be: the file by this name, or the stream */
+static bool is_deleted(e4_fcb* fcb, const e4_ccb* ccb) {
+    e4_fcb* file = e4_file_of(fcb);
+
+    return fcb->deleted || file->deleted || (fcb->base && fcb->delete_pending) ||
+           e4_name_is_going(file, ccb->parent, ccb->name8, ccb->name8_len);
+}
 
 static NTSTATUS attach_file(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK granted, bool overwrite) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(r->Irp);
@@ -156,7 +162,7 @@ again:
     Status = check_delete_sharing(r, fcb, granted);
     if (r->vcb->flags & VCB_DISMOUNTED)
         Status = STATUS_VOLUME_DISMOUNTED;  /* while it was waited for */
-    else if ((is_going(fcb) || (fcb->base && is_going(fcb->base))) && !fcb->is_volume)
+    else if (!fcb->is_volume && is_deleted(fcb, ccb))
         Status = STATUS_DELETE_PENDING;
     else if (!NT_SUCCESS(Status)) {
     } else if (!fcb->is_dir && !fcb->is_volume && ((granted & (FILE_WRITE_DATA | FILE_APPEND_DATA)) || overwrite) &&
@@ -205,6 +211,7 @@ again:
         if (fcb->base)
             fcb->base->stream_handles++;
         e4_fast_io_update(fcb);
+        e4_ccb_attach(ccb, fcb);        /* (who deletes the name from now on finds the handle) */
     }
     unlock_open(fcb);
     if (!NT_SUCCESS(Status))
@@ -220,7 +227,6 @@ again:
         r->fo->Flags |= FO_WRITE_THROUGH;
     as->PreviouslyGrantedAccess |= granted;
     as->RemainingDesiredAccess &= ~(granted | MAXIMUM_ALLOWED);
-    e4_ccb_attach(ccb, fcb);
     InterlockedIncrement(&r->vcb->open_files);
     InterlockedIncrement(&r->vcb->open_handles);
     return STATUS_SUCCESS;
@@ -256,11 +262,18 @@ static NTSTATUS reserve_oplock(struct open_req* r, e4_fcb* fcb) {
 
 /* undoes attach (an overwrite failed after the share check) */
 static void detach(struct open_req* r, e4_fcb* fcb) {
+    e4_ccb* ccb = r->fo->FsContext2;
+
     lock_open(fcb);
     IoRemoveShareAccess(r->fo, &fcb->share);
     fcb->handles--;
     if (fcb->base)
         fcb->base->stream_handles--;
+    /* somebody may have deleted its name, and have left that to the last handle */
+    ccb->closed = true;
+    ccb->delete_on_close = false;
+    if (!fcb->is_volume)
+        e4_let_go(r->vcb, e4_file_of(fcb), NULL, ccb);
     unlock_open(fcb);
     r->fo->FsContext = r->fo->FsContext2 = NULL;
     InterlockedDecrement(&r->vcb->open_files);
@@ -341,9 +354,9 @@ static bool is_create_disposition(ULONG d) {
 }
 
 /* What FILE_CREATE is told if there is a file of that name: programs try again if the name is about to be free */
-static NTSTATUS refuse_to_create(e4_vcb* vcb, uint32_t ino) {
-    e4_fcb* fcb = e4_fcb_find(vcb, ino);
-    bool going = fcb && fcb->delete_pending;
+static NTSTATUS refuse_to_create(const struct open_req* r) {
+    e4_fcb* fcb = e4_fcb_find(r->vcb, e4_ino(r->cur));
+    bool going = fcb && e4_name_is_going(fcb, r->parent, r->name8, (unsigned)r->name8_len);
 
     if (fcb)
         e4_fcb_put(fcb);
@@ -371,7 +384,8 @@ static void new_owner(const struct e4_attr* parent, bool dir, ULONG attrs, struc
 
 /* a file that was overwritten gets the attributes asked for besides its own, a superseded one instead of them */
 static NTSTATUS attributes_of_emptied(e4_fcb* fcb, bool dot, bool superseded, ULONG asked) {
-    ULONG want = e4_new_attributes(&fcb->attr, false, false, asked) | (dot ? e4_file_attributes(&fcb->attr, dot) & FILE_ATTRIBUTE_HIDDEN : 0);
+    ULONG want = e4_new_attributes(&fcb->attr, false, false, asked) |
+                 (dot ? e4_file_attributes(&fcb->attr, dot) & FILE_ATTRIBUTE_HIDDEN : 0);
     struct e4_setattr sa = { 0 };
     int err = 0;
 
@@ -467,7 +481,8 @@ static NTSTATUS open_stream(struct open_req* r, e4_fcb* file, e4_ccb* ccb, bool 
 
     for (int tries = 0; tries < 100; tries++) {
         ExAcquireResourceExclusiveLite(&file->main, TRUE);
-        Status = is_going(file) ? STATUS_DELETE_PENDING : find_or_make_stream(r, file, new_file, ccb->dot_name, &stream, &result);
+        Status = is_deleted(file, ccb) ? STATUS_DELETE_PENDING
+                                       : find_or_make_stream(r, file, new_file, ccb->dot_name, &stream, &result);
         if (NT_SUCCESS(Status))
             Status = e4_fcb_stream(file, &stream, &fcb);
         ExReleaseResourceLite(&file->main);
@@ -518,7 +533,8 @@ static NTSTATUS check_request(const struct open_req* r, ULONG_PTR* info) {
     ULONG bad = 0;
     NTSTATUS Status;
 
-    if (r->readonly && (is_overwrite_disposition(r->disposition) || (r->options & FILE_DELETE_ON_CLOSE) || r->target_dir || r->ea_len))
+    if (r->readonly && (is_overwrite_disposition(r->disposition) || (r->options & FILE_DELETE_ON_CLOSE) || r->target_dir ||
+                        r->ea_len))
         return STATUS_MEDIA_WRITE_PROTECTED;
     if (r->disposition > FILE_MAXIMUM_DISPOSITION || (folder && (r->options & FILE_NON_DIRECTORY_FILE)))
         return STATUS_INVALID_PARAMETER;
@@ -816,7 +832,7 @@ static NTSTATUS reserve_space(struct open_req* r, e4_fcb* fcb) {
         return create_status(err);
     }
     if (!err)
-        fcb->prealloc_end = (alloc + mask) & ~mask;
+        e4_fcb_reserve(fcb, (alloc + mask) & ~mask);
     e4_fcb_refresh(fcb);
     return STATUS_SUCCESS;
 }
@@ -839,7 +855,7 @@ static NTSTATUS empty_file(struct open_req* r) {
     if (NT_SUCCESS(Status))
         Status = e4_stream_remove_all(fcb, &r->ccb->name);
     if (NT_SUCCESS(Status)) {
-        fcb->prealloc_end = 0;
+        e4_fcb_reserve(fcb, 0);
         fcb->sparse = false;
         Status = attributes_of_emptied(fcb, r->ccb->dot_name, r->disposition == FILE_SUPERSEDE,
                                        r->sl->Parameters.Create.FileAttributes);
@@ -881,7 +897,7 @@ static NTSTATUS check_existing(const struct open_req* r, const struct e4_attr* a
     if ((r->options & FILE_NON_DIRECTORY_FILE) && is_folder)
         return STATUS_FILE_IS_A_DIRECTORY;
     if (r->disposition == FILE_CREATE)
-        return refuse_to_create(r->vcb, e4_ino(r->cur));
+        return refuse_to_create(r);
     if (r->trailing && !is_folder)
         return STATUS_OBJECT_NAME_INVALID;
     if ((r->options & FILE_DIRECTORY_FILE) && !is_folder)
@@ -917,7 +933,7 @@ static NTSTATUS open_existing(struct open_req* r) {
         /* the name of a junction or of a link to a folder is taken: a new file isn't made where it leads */
         if (r->disposition == FILE_CREATE && !r->stream.Length &&
             (is_dir || e4_is_folder_link(&a) || (is_link && r->parent && e4_link_is_folder(r->vcb, r->parent, r->cur))))
-            return r->options & FILE_NON_DIRECTORY_FILE ? STATUS_FILE_IS_A_DIRECTORY : refuse_to_create(r->vcb, e4_ino(r->cur));
+            return r->options & FILE_NON_DIRECTORY_FILE ? STATUS_FILE_IS_A_DIRECTORY : refuse_to_create(r);
         /* (a stream is the target's) */
         return reparse(r, r->stream.Length && !r->own_stream ? r->fo->FileName.Length - r->name.Length : 0);
     }
@@ -1268,119 +1284,143 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
  * sends the create instead, which also gives every error its proper status.
  * ------------------------------------------------------------------------ */
 
+/* a request that FastIoQueryOpen answers */
+struct by_name {
+    e4_vcb* vcb;
+    e4_caller caller;
+    bool case_sensitive;
+    UNICODE_STRING last;        /* the name's last part */
+    struct e4_inode* cur;       /* referenced */
+    struct e4_attr a;           /* cur's */
+    WCHAR* found;               /* MAX_NAME_UNITS */
+    char* u8;                   /* 256 */
+};
+
+static bool is_dots(PCUNICODE_STRING s) {
+    return (s->Length == sizeof(WCHAR) || s->Length == 2 * sizeof(WCHAR)) && s->Buffer[0] == L'.' &&
+           (s->Length == sizeof(WCHAR) || s->Buffer[1] == L'.');
+}
+
+/* from the folder cur to what's called q->last there */
+static bool step_down(struct by_name* q) {
+    ULONG units = q->last.Length / sizeof(WCHAR);
+    const uint16_t* text = (const uint16_t*)q->last.Buffer;
+    struct e4_inode* next;
+    uint32_t ino;
+    unsigned type;
+    int err, len;
+
+    if (!units || units > MAX_NAME_UNITS || is_dots(&q->last) || (q->a.mode & E4_S_IFMT) != E4_S_IFDIR || q->a.encrypted ||
+        (!q->caller.traverses && !e4_allows(&q->caller, q->cur, FILE_TRAVERSE)))
+        return false;
+    len = e4_name_from_utf16(text, units, q->u8, 256);
+    if (len < 0 || !e4_name_allowed(text, units))
+        return false;
+    e4_ilock_shared(q->cur);
+    err = e4_lookup(q->cur, q->u8, (unsigned)len, &ino, &type);
+    if (err == E4_ERR_NOENT && !q->case_sensitive)
+        err = e4_ci_lookup(q->vcb, q->cur, &q->last, &ino, &type, q->found);
+    e4_iunlock(q->cur);
+    if (err || e4_iget(q->vcb->fs, ino, &next))
+        return false;
+    e4_iput(q->cur);
+    q->cur = next;
+    e4_getattr(next, &q->a);
+    return !e4_reparse_tag(&q->a);
+}
+
+static bool walk_to(struct by_name* q, PCUNICODE_STRING name) {
+    USHORT n = name->Length / sizeof(WCHAR), end;
+
+    if (e4_iget(q->vcb->fs, E4_ROOT_INO, &q->cur))
+        return false;
+    e4_getattr(q->cur, &q->a);
+    for (USHORT pos = 1; pos < n; pos = end + 1) {
+        for (end = pos; end < n && name->Buffer[end] != L'\\';)
+            end++;
+        q->last.Buffer = name->Buffer + pos;
+        q->last.Length = q->last.MaximumLength = (USHORT)((end - pos) * sizeof(WCHAR));
+        if (!step_down(q))
+            return false;
+    }
+    return true;
+}
+
+/* q->cur has been found; options: the open's */
+static bool answer_by_name(struct by_name* q, ULONG options, PFILE_NETWORK_OPEN_INFORMATION ni) {
+    unsigned type = q->a.mode & E4_S_IFMT;
+    uint64_t open_size;
+    LONG handles = 0;
+
+    if ((type != E4_S_IFREG && type != E4_S_IFDIR) || e4_ino(q->cur) == E4_ROOT_INO)
+        return false;
+    if (options & (type == E4_S_IFDIR ? FILE_NON_DIRECTORY_FILE : FILE_DIRECTORY_FILE))
+        return false;
+    if (q->a.acl && !e4_allows(&q->caller, q->cur, FILE_READ_ATTRIBUTES))
+        return false;
+    if (type == E4_S_IFREG && e4_fcb_open_size(q->vcb, e4_ino(q->cur), &open_size, &handles)) {
+        /* open: its FCB has the say; closed, but still cached: as a listing shows it */
+        if (handles)
+            return false;
+        q->a.size = open_size;
+    }
+
+    RtlZeroMemory(ni, sizeof(*ni));
+    ni->CreationTime.QuadPart = e4_nt_time(q->a.has_crtime ? &q->a.crtime : &q->a.mtime);
+    ni->LastAccessTime.QuadPart = e4_nt_time(&q->a.atime);
+    ni->LastWriteTime.QuadPart = e4_nt_time(&q->a.mtime);
+    ni->ChangeTime.QuadPart = e4_nt_time(&q->a.ctime);
+    if (type == E4_S_IFREG) {
+        /* as an open file reports them */
+        ni->EndOfFile.QuadPart = (LONGLONG)q->a.size;
+        ni->AllocationSize.QuadPart = (LONGLONG)e4_shown_space(q->vcb, &q->a, q->a.size, 0);
+    }
+    ni->FileAttributes = e4_file_attributes(&q->a, e4_is_dot_name(q->last.Buffer, q->last.Length / sizeof(WCHAR)));
+    return true;
+}
+
+/* an absolute name of something below the root, without a stream */
+static bool is_plain_name(PCUNICODE_STRING name) {
+    USHORT n = name->Length / sizeof(WCHAR);
+
+    if (n < 2 || name->Buffer[0] != L'\\' || name->Buffer[n - 1] == L'\\')
+        return false;
+    for (USHORT i = 0; i < n; i++)
+        if (name->Buffer[i] == L':')
+            return false;
+    return true;
+}
+
 BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni, PDEVICE_OBJECT dev) {
     e4_vcb* vcb = dev->DeviceExtension;
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
-    UNICODE_STRING name, comp = { 0 };
-    struct e4_inode* cur = NULL;
-    struct e4_attr a;
-    WCHAR* found;
-    char* u8;
-    ULONG options;
-    USHORT pos, n, i;
-    uint32_t ino;
-    uint64_t open_size;
-    LONG handles = 0;
-    unsigned type;
-    int err, len;
-    e4_caller caller;
-    BOOLEAN done = FALSE;
+    struct by_name q = { .vcb = vcb, .case_sensitive = (sl->Flags & SL_CASE_SENSITIVE) != 0 };
+    ULONG options = sl->Parameters.Create.Options & FILE_VALID_OPTION_FLAGS;
     LONG64 t0 = e4_perf_now();
+    bool done;
 
     if (!vcb || vcb->type != E4_NODE_VCB || (vcb->flags & (VCB_DISMOUNTED | VCB_LOCKED)) || !vcb->fs)
         return FALSE;
-    if (sl->MajorFunction != IRP_MJ_CREATE || !fo || fo->RelatedFileObject || (sl->Flags & SL_OPEN_TARGET_DIRECTORY))
+    if (sl->MajorFunction != IRP_MJ_CREATE || !fo || fo->RelatedFileObject || (sl->Flags & SL_OPEN_TARGET_DIRECTORY) ||
+        (options & FILE_OPEN_BY_FILE_ID) || !sl->Parameters.Create.SecurityContext || !is_plain_name(&fo->FileName))
         return FALSE;
-    options = sl->Parameters.Create.Options & FILE_VALID_OPTION_FLAGS;
-    if ((options & FILE_OPEN_BY_FILE_ID) || !sl->Parameters.Create.SecurityContext)
+    e4_caller_of_create(&q.caller, Irp);
+    q.found = e4_alloc(PagedPool, MAX_NAME_UNITS * sizeof(WCHAR) + 256);
+    if (!q.found)
         return FALSE;
-    e4_caller_of_create(&caller, Irp);
-    name = fo->FileName;
-    n = name.Length / sizeof(WCHAR);
-    if (n < 2 || name.Buffer[0] != L'\\' || name.Buffer[n - 1] == L'\\')
-        return FALSE;
-    for (i = 0; i < n; i++)
-        if (name.Buffer[i] == L':')
-            return FALSE;
-
-    found = e4_alloc(PagedPool, MAX_NAME_UNITS * sizeof(WCHAR) + 256);
-    if (!found)
-        return FALSE;
-    u8 = (char*)found + MAX_NAME_UNITS * sizeof(WCHAR);
+    q.u8 = (char*)q.found + MAX_NAME_UNITS * sizeof(WCHAR);
 
     FsRtlEnterFileSystem();
-    if (e4_iget(vcb->fs, E4_ROOT_INO, &cur))
-        goto out;
-    for (pos = 1; pos < n;) {
-        USHORT end = pos;
-        struct e4_inode* next;
-
-        while (end < n && name.Buffer[end] != L'\\')
-            end++;
-        comp.Buffer = name.Buffer + pos;
-        comp.Length = comp.MaximumLength = (USHORT)((end - pos) * sizeof(WCHAR));
-        if (!comp.Length || comp.Length > MAX_NAME_UNITS * sizeof(WCHAR) ||
-            (comp.Length == sizeof(WCHAR) && comp.Buffer[0] == L'.') ||
-            (comp.Length == 2 * sizeof(WCHAR) && comp.Buffer[0] == L'.' && comp.Buffer[1] == L'.'))
-            goto out;
-        e4_getattr(cur, &a);
-        if ((a.mode & E4_S_IFMT) != E4_S_IFDIR || a.encrypted ||
-            (!caller.traverses && !e4_allows(&caller, cur, FILE_TRAVERSE)))
-            goto out;
-        len = e4_name_from_utf16((const uint16_t*)comp.Buffer, comp.Length / sizeof(WCHAR), u8, 256);
-        if (len < 0 || !e4_name_allowed((const uint16_t*)comp.Buffer, comp.Length / sizeof(WCHAR)))
-            goto out;
-        e4_ilock_shared(cur);
-        err = e4_lookup(cur, u8, (unsigned)len, &ino, &type);
-        if (err == E4_ERR_NOENT && !(sl->Flags & SL_CASE_SENSITIVE))
-            err = e4_ci_lookup(vcb, cur, &comp, &ino, &type, found);
-        e4_iunlock(cur);
-        if (err || e4_iget(vcb->fs, ino, &next))
-            goto out;
-        e4_iput(cur);
-        cur = next;
-        e4_getattr(cur, &a);
-        if (e4_reparse_tag(&a))
-            goto out;
-        pos = end + 1;
-    }
-
-    type = a.mode & E4_S_IFMT;
-    if ((type != E4_S_IFREG && type != E4_S_IFDIR) || e4_ino(cur) == E4_ROOT_INO)
-        goto out;
-    if (((options & FILE_DIRECTORY_FILE) && type != E4_S_IFDIR) || ((options & FILE_NON_DIRECTORY_FILE) && type == E4_S_IFDIR))
-        goto out;
-    if (a.acl && !e4_allows(&caller, cur, FILE_READ_ATTRIBUTES))
-        goto out;
-    if (type == E4_S_IFREG && e4_fcb_open_size(vcb, e4_ino(cur), &open_size, &handles)) {
-        /* open: its FCB has the say; closed, but still cached: as a listing shows it */
-        if (handles)
-            goto out;
-        a.size = open_size;
-    }
-
-    RtlZeroMemory(ni, sizeof(*ni));
-    ni->CreationTime.QuadPart = e4_nt_time(a.has_crtime ? &a.crtime : &a.mtime);
-    ni->LastAccessTime.QuadPart = e4_nt_time(&a.atime);
-    ni->LastWriteTime.QuadPart = e4_nt_time(&a.mtime);
-    ni->ChangeTime.QuadPart = e4_nt_time(&a.ctime);
-    if (type == E4_S_IFREG) {
-        /* as an open file reports them */
-        ni->EndOfFile.QuadPart = (LONGLONG)a.size;
-        ni->AllocationSize.QuadPart = (LONGLONG)e4_shown_space(vcb, &a, a.size);
-    }
-    ni->FileAttributes = e4_file_attributes(&a, e4_is_dot_name(comp.Buffer, comp.Length / sizeof(WCHAR)));
+    done = walk_to(&q, &fo->FileName) && answer_by_name(&q, options, ni);
+    if (q.cur)
+        e4_iput(q.cur);
+    FsRtlExitFileSystem();
+    e4_free(q.found);
+    if (!done)
+        return FALSE;
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = sizeof(*ni);
-    done = TRUE;
-
-out:
-    if (cur)
-        e4_iput(cur);
-    FsRtlExitFileSystem();
-    e4_free(found);
-    if (done)
-        e4_perf_add(&g_e4.fast_count[2], &g_e4.fast_ticks[2], t0);
-    return done;
+    e4_perf_add(&g_e4.fast_count[2], &g_e4.fast_ticks[2], t0);
+    return TRUE;
 }

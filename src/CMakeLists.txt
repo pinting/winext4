@@ -44,7 +44,7 @@ add_library(winext4 SHARED
     driver/write.c
     driver/fileinfo.c
     driver/setinfo.c
-    driver/stream.c driver/links.c
+    driver/stream.c driver/links.c driver/names.c
     driver/dirctl.c
     driver/volinfo.c
     driver/fsctl.c

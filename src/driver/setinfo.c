@@ -152,8 +152,7 @@ static NTSTATUS set_disposition(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_cc
         if (flags & FILE_DISPOSITION_ON_CLOSE)
             ccb->delete_on_close = false;
         else {
-            fcb->delete_pending = false;
-            ccb->posix_delete = false;
+            e4_name_stays(fcb, ccb);
             if (fo)
                 fo->DeletePending = FALSE;
         }
@@ -181,21 +180,9 @@ static NTSTATUS set_disposition(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_cc
         ccb->delete_on_close = true;
         return STATUS_SUCCESS;
     }
-    if (flags & FILE_DISPOSITION_POSIX_SEMANTICS) {
+    e4_name_goes(fcb, ccb);
+    if (flags & FILE_DISPOSITION_POSIX_SEMANTICS)
         ccb->posix_delete = true;
-        fcb->delete_pending = true;
-        if (fo)
-            fo->DeletePending = TRUE;
-        if (fcb->is_dir)
-            notify_dir_delete(vcb, fcb);
-        return STATUS_SUCCESS;
-    }
-    if (!fcb->delete_pending) {
-        fcb->delete_pending = true;
-        fcb->del_parent = ccb->parent;
-        fcb->del_len = ccb->name8_len;
-        RtlCopyMemory(fcb->del_name, ccb->name8, ccb->name8_len);
-    }
     if (fo)
         fo->DeletePending = TRUE;
     if (fcb->is_dir)
@@ -254,7 +241,7 @@ static NTSTATUS reserve_space(e4_fcb* fcb, uint64_t size, uint64_t reserved) {
     err = e4_fallocate(fcb->inode, size, reserved - size, E4_FALLOC_KEEP_SIZE);
     e4_iunlock(fcb->inode);
     if (!err)
-        fcb->prealloc_end = reserved;
+        e4_fcb_reserve(fcb, reserved);
     else if (err != E4_ERR_UNSUPP) {
         Status = core_status(err);
         e4_undo_prealloc(fcb, size, reserved);
@@ -273,7 +260,7 @@ static NTSTATUS free_space(e4_fcb* fcb, uint64_t from, uint64_t to) {
     if (fcb->alloc_valid_end > from)
         fcb->alloc_valid_end = from;
     if (!err && fcb->prealloc_end > from)
-        fcb->prealloc_end = from;
+        e4_fcb_reserve(fcb, from);
     e4_fcb_refresh(fcb);
     return err && err != E4_ERR_UNSUPP ? core_status(err) : STATUS_SUCCESS;
 }
@@ -449,12 +436,6 @@ static void rename_handles(e4_vcb* vcb, e4_fcb* fcb, const UNICODE_STRING* old, 
         ExReleaseResourceLite(&vcb->name_lock);
     }
     ExReleaseResourceLite(&vcb->resource);
-    if (fcb->delete_pending && fcb->del_parent == oparent && fcb->del_len == olen &&
-        RtlEqualMemory(fcb->del_name, oname, olen)) {
-        fcb->del_parent = nparent;
-        fcb->del_len = (UCHAR)nlen;
-        RtlCopyMemory(fcb->del_name, nname, nlen);
-    }
 }
 
 /* ":name" renames an open stream */
@@ -814,200 +795,197 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
  * The dispatch
  * ------------------------------------------------------------------------ */
 
-NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
+static NTSTATUS set_position(e4_vcb* vcb, PFILE_OBJECT fo, const FILE_POSITION_INFORMATION* p) {
+    if (p->CurrentByteOffset.QuadPart < 0 ||
+        ((fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) && (p->CurrentByteOffset.QuadPart & (vcb->kdev.sector - 1))))
+        return STATUS_INVALID_PARAMETER;
+    fo->CurrentByteOffset = p->CurrentByteOffset;
+    return STATUS_SUCCESS;
+}
+
+/* case-insensitive (+F) needs the casefold feature and an empty folder */
+static NTSTATUS set_case_sensitive(e4_fcb* fcb, bool sensitive) {
+    struct e4_setattr sa = { .mask = E4_SET_FLAGS };
+    int err;
+
+    if (!fcb->is_dir)
+        return STATUS_INVALID_PARAMETER;
+    if (sensitive == !e4_dir_casefolded(fcb->inode))
+        return STATUS_SUCCESS;
+    sa.flags = sensitive ? (fcb->attr.flags & ~E4_CASEFOLD_FL) : (fcb->attr.flags | E4_CASEFOLD_FL);
+    e4_ilock_excl(fcb->inode);
+    err = e4_setattr(fcb->inode, &sa);
+    e4_iunlock(fcb->inode);
+    e4_fcb_refresh(fcb);
+    return err == E4_ERR_NOTEMPTY ? STATUS_DIRECTORY_NOT_EMPTY
+           : err == E4_ERR_INVAL  ? STATUS_NOT_SUPPORTED
+           : err                  ? core_status(err)
+                                  : STATUS_SUCCESS;
+}
+
+/* (renames and links look at their buffers themselves: read_rename) */
+static ULONG least_length(FILE_INFORMATION_CLASS class) {
+    switch (class) {
+    case FilePositionInformation:        return sizeof(FILE_POSITION_INFORMATION);
+    case FileBasicInformation:           return sizeof(FILE_BASIC_INFORMATION);
+    case FileDispositionInformation:     return sizeof(FILE_DISPOSITION_INFORMATION);
+    case FileDispositionInformationEx:   return sizeof(E4_DISPOSITION_INFO_EX);
+    case FileEndOfFileInformation:       return sizeof(FILE_END_OF_FILE_INFORMATION);
+    case FileAllocationInformation:      return sizeof(FILE_ALLOCATION_INFORMATION);
+    case FileValidDataLengthInformation: return sizeof(FILE_VALID_DATA_LENGTH_INFORMATION);
+    case FileCaseSensitiveInformation:   return sizeof(E4_CASE_SENSITIVE_INFO);
+    default:                             return 0;
+    }
+}
+
+/* the lazy writer telling how much of the file it has written */
+static bool is_advance(PIO_STACK_LOCATION sl) {
+    return sl->Parameters.SetFile.FileInformationClass == FileEndOfFileInformation && sl->Parameters.SetFile.AdvanceOnly;
+}
+
+/* whether the holders of oplocks hear of it: other contents, another name, a deletion */
+static bool concerns_holders(PIRP Irp, PIO_STACK_LOCATION sl) {
+    if (Irp->Flags & IRP_PAGING_IO)
+        return false;
+    switch (sl->Parameters.SetFile.FileInformationClass) {
+    case FileEndOfFileInformation:
+        return !sl->Parameters.SetFile.AdvanceOnly;
+    case FileAllocationInformation:
+    case FileValidDataLengthInformation:
+    case FileRenameInformation:
+    case FileRenameInformationEx:
+    case FileLinkInformation:
+    case FileLinkInformationEx:
+    case FileDispositionInformation:
+    case FileDispositionInformationEx:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* fcb: the stream's, if one is open. Its main is held exclusively, and its file's. busy: see in_the_way */
+static NTSTATUS set_locked(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_fcb** busy) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
-    e4_fcb* fcb = fo ? fo->FsContext : NULL;    /* the stream's, if one is open */
-    e4_fcb* file;
-    e4_ccb* ccb = fo ? fo->FsContext2 : NULL;
-    FILE_INFORMATION_CLASS cls = sl->Parameters.SetFile.FileInformationClass;
-    ULONG len = sl->Parameters.SetFile.Length;
+    e4_ccb* ccb = fo->FsContext2;
     void* buf = Irp->AssociatedIrp.SystemBuffer;
     NTSTATUS Status;
-    e4_fcb* busy;
-    ULONG tries = 0, mapped_tries = 0;
-    bool asks, renamed;
+    LONGLONG size;
+    bool renamed;
 
-    if (!fcb || fcb->type != E4_NODE_FCB || !ccb)
-        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-
-    if (cls == FilePositionInformation) {
-        FILE_POSITION_INFORMATION* p = buf;
-
-        if (len < sizeof(*p))
-            return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
-        if (p->CurrentByteOffset.QuadPart < 0 ||
-            ((fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) && (p->CurrentByteOffset.QuadPart & (vcb->kdev.sector - 1))))
-            return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-        fo->CurrentByteOffset = p->CurrentByteOffset;
-        return e4_complete(Irp, STATUS_SUCCESS, 0);
+    switch (sl->Parameters.SetFile.FileInformationClass) {
+    case FileBasicInformation:
+        Status = set_basic(e4_file_of(fcb), ccb, buf);
+        if (NT_SUCCESS(Status))
+            e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED);
+        return Status;
+    case FileDispositionInformation:
+        return set_disposition(vcb, fcb, fo, ccb, ((FILE_DISPOSITION_INFORMATION*)buf)->DeleteFile
+                               ? FILE_DISPOSITION_DELETE | FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK : 0);
+    case FileDispositionInformationEx:
+        return set_disposition(vcb, fcb, fo, ccb, ((E4_DISPOSITION_INFO_EX*)buf)->Flags);
+    case FileEndOfFileInformation:
+        size = ((FILE_END_OF_FILE_INFORMATION*)buf)->EndOfFile.QuadPart;
+        if (size < 0)
+            return STATUS_INVALID_PARAMETER;
+        /* (a paging request that doesn't come from the lazy writer: CreateFileMapping makes the file longer) */
+        Status = set_eof(fcb, fo, sl, (uint64_t)size, (Irp->Flags & IRP_PAGING_IO) != 0);
+        if (NT_SUCCESS(Status) && !is_advance(sl))
+            e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED);
+        return Status;
+    case FileAllocationInformation:
+        size = ((FILE_ALLOCATION_INFORMATION*)buf)->AllocationSize.QuadPart;
+        return size < 0 ? STATUS_INVALID_PARAMETER : set_allocation(fcb, fo, (uint64_t)size);
+    case FileValidDataLengthInformation:
+        /* everything up to the size reads as written or as zeros already */
+        size = ((FILE_VALID_DATA_LENGTH_INFORMATION*)buf)->ValidDataLength.QuadPart;
+        return fcb->is_dir || size < 0 || size > fcb->header.FileSize.QuadPart ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+    case FileRenameInformation:
+    case FileRenameInformationEx:
+        Status = rename_stream(Irp, fcb, ccb, &renamed);
+        if (renamed)
+            return Status;
+        return fcb->base ? STATUS_INVALID_PARAMETER : rename_or_link(vcb, Irp, fcb, ccb, false, busy);
+    case FileLinkInformation:
+    case FileLinkInformationEx:
+        return fcb->base ? STATUS_INVALID_PARAMETER : rename_or_link(vcb, Irp, fcb, ccb, true, busy);
+    case FileCaseSensitiveInformation:
+        return set_case_sensitive(fcb, ((E4_CASE_SENSITIVE_INFO*)buf)->Flags & E4_FILE_CS_FLAG_CASE_SENSITIVE_DIR);
+    default:
+        return STATUS_INVALID_PARAMETER;
     }
+}
+
+/* until nobody is in the way any more: whoever is gets asked to close the file, with no lock held */
+static NTSTATUS set_info(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb) {
+    bool asks = concerns_holders(Irp, IoGetCurrentIrpStackLocation(Irp)), underway;
+    e4_fcb* file = e4_file_of(fcb);
+    ULONG tries = 0, mapped_tries = 0;
+
+    for (;;) {
+        e4_fcb* busy = NULL;
+        NTSTATUS Status = asks ? e4_oplock_wait(fcb, Irp) : STATUS_SUCCESS;
+
+        if (!NT_SUCCESS(Status))
+            return Status;
+        ExAcquireResourceExclusiveLite(&file->main, TRUE);
+        if (file != fcb)
+            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+        if (asks)
+            e4_oplock_news(fcb, Irp);
+        Status = set_locked(vcb, Irp, fcb, tries < 3 ? &busy : NULL);
+        if (file != fcb)
+            ExReleaseResourceLite(&fcb->main);
+        ExReleaseResourceLite(&file->main);
+
+        if (busy) {
+            e4_oplock_break_handle(busy, Irp, true, &underway);
+            e4_fcb_put(busy);
+            tries++;
+        } else if (Status == STATUS_USER_MAPPED_FILE && asks && mapped_tries++ < MAPPED_TRIES)
+            e4_os_sleep_ms(10);
+        else
+            return Status;
+        if (Irp->Cancel)
+            return busy ? STATUS_CANCELLED : Status;
+        if (vcb->flags & VCB_DISMOUNTED)
+            return busy ? STATUS_VOLUME_DISMOUNTED : Status;
+    }
+}
+
+NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    FILE_INFORMATION_CLASS class = sl->Parameters.SetFile.FileInformationClass;
+    PFILE_OBJECT fo = sl->FileObject;
+    e4_fcb* fcb = fo ? fo->FsContext : NULL;
+    bool too_short = sl->Parameters.SetFile.Length < least_length(class);
+    e4_fcb* file;
+    NTSTATUS Status;
+
+    if (!fcb || fcb->type != E4_NODE_FCB || !fo->FsContext2)
+        return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    if (class == FilePositionInformation)
+        return e4_complete(Irp, too_short ? STATUS_INFO_LENGTH_MISMATCH
+                                          : set_position(vcb, fo, Irp->AssociatedIrp.SystemBuffer), 0);
     if (vcb->flags & VCB_READONLY)
         return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
     file = e4_file_of(fcb);
     if (fcb->is_volume || !file->inode)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-    if (file->attr.encrypted && cls != FileDispositionInformation && cls != FileDispositionInformationEx)
+    if (file->attr.encrypted && class != FileDispositionInformation && class != FileDispositionInformationEx)
         return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
+    if (too_short)
+        return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
 
-    /* what the holders of oplocks hear of: other contents, another name, a deletion */
-    asks = !(Irp->Flags & IRP_PAGING_IO) &&
-           (cls == FileEndOfFileInformation ? !sl->Parameters.SetFile.AdvanceOnly
-                                            : cls == FileAllocationInformation ||
-                                                  cls == FileValidDataLengthInformation || cls == FileRenameInformation ||
-                                                  cls == FileRenameInformationEx || cls == FileLinkInformation ||
-                                                  cls == FileLinkInformationEx || cls == FileDispositionInformation ||
-                                                  cls == FileDispositionInformationEx);
     /* (a link may be meant to be beside the file's own name) */
-    if (cls == FileLinkInformation || cls == FileLinkInformationEx)
-        e4_find_own_name(file, ccb, Irp, true);
-again:
-    if (asks) {
-        Status = e4_oplock_wait(fcb, Irp);
-        if (!NT_SUCCESS(Status))
-            return e4_complete(Irp, Status, 0);
-    }
-    busy = NULL;
-    ExAcquireResourceExclusiveLite(&file->main, TRUE);
-    if (file != fcb)
-        ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-    if (asks)
-        e4_oplock_news(fcb, Irp);
-    switch (cls) {
-    case FileBasicInformation:
-        if (len < sizeof(FILE_BASIC_INFORMATION)) {
-            Status = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        Status = set_basic(file, ccb, buf);
-        if (NT_SUCCESS(Status))
-            e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_LAST_WRITE,
-                      FILE_ACTION_MODIFIED);
-        break;
-    case FileDispositionInformation:
-        if (len < sizeof(FILE_DISPOSITION_INFORMATION)) {
-            Status = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        Status = set_disposition(vcb, fcb, fo, ccb, ((FILE_DISPOSITION_INFORMATION*)buf)->DeleteFile
-                                 ? FILE_DISPOSITION_DELETE | FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK : 0);
-        break;
-    case FileDispositionInformationEx:
-        if (len < sizeof(E4_DISPOSITION_INFO_EX)) {
-            Status = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        Status = set_disposition(vcb, fcb, fo, ccb, ((E4_DISPOSITION_INFO_EX*)buf)->Flags);
-        break;
-    case FileEndOfFileInformation:
-        if (len < sizeof(FILE_END_OF_FILE_INFORMATION)) {
-            Status = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        if (((FILE_END_OF_FILE_INFORMATION*)buf)->EndOfFile.QuadPart < 0) {
-            Status = STATUS_INVALID_PARAMETER;
-            break;
-        }
-        /* (a paging request that doesn't come from the lazy writer: CreateFileMapping makes the file longer) */
-        Status = set_eof(fcb, fo, sl, (uint64_t)((FILE_END_OF_FILE_INFORMATION*)buf)->EndOfFile.QuadPart,
-                         (Irp->Flags & IRP_PAGING_IO) != 0);
-        if (NT_SUCCESS(Status) && !sl->Parameters.SetFile.AdvanceOnly)
-            e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED);
-        break;
-    case FileAllocationInformation:
-        if (len < sizeof(FILE_ALLOCATION_INFORMATION)) {
-            Status = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        if (((FILE_ALLOCATION_INFORMATION*)buf)->AllocationSize.QuadPart < 0) {
-            Status = STATUS_INVALID_PARAMETER;
-            break;
-        }
-        Status = set_allocation(fcb, fo, (uint64_t)((FILE_ALLOCATION_INFORMATION*)buf)->AllocationSize.QuadPart);
-        break;
-    case FileValidDataLengthInformation: {
-        FILE_VALID_DATA_LENGTH_INFORMATION* v = buf;
-
-        if (len < sizeof(*v)) {
-            Status = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        /* everything up to the size reads as written or as zeros already */
-        if (fcb->is_dir || v->ValidDataLength.QuadPart < 0 || v->ValidDataLength.QuadPart > fcb->header.FileSize.QuadPart)
-            Status = STATUS_INVALID_PARAMETER;
-        else
-            Status = STATUS_SUCCESS;
-        break;
-    }
-    case FileRenameInformation:
-    case FileRenameInformationEx:
-        Status = rename_stream(Irp, fcb, ccb, &renamed);
-        if (!renamed)
-            Status = fcb->base ? STATUS_INVALID_PARAMETER : rename_or_link(vcb, Irp, fcb, ccb, false, tries < 3 ? &busy : NULL);
-        break;
-    case FileLinkInformation:
-    case FileLinkInformationEx:
-        Status = fcb->base ? STATUS_INVALID_PARAMETER : rename_or_link(vcb, Irp, fcb, ccb, true, tries < 3 ? &busy : NULL);
-        break;
-    case FileCaseSensitiveInformation: {
-        struct e4_setattr sa;
-        bool cs;
-        int err;
-
-        if (len < sizeof(E4_CASE_SENSITIVE_INFO)) {
-            Status = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        if (!fcb->is_dir) {
-            Status = STATUS_INVALID_PARAMETER;
-            break;
-        }
-        /* case-insensitive (+F) needs the casefold feature and an empty directory */
-        cs = (((E4_CASE_SENSITIVE_INFO*)buf)->Flags & E4_FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0;
-        if (cs == !e4_dir_casefolded(fcb->inode)) {
-            Status = STATUS_SUCCESS;
-            break;
-        }
-        RtlZeroMemory(&sa, sizeof(sa));
-        sa.mask = E4_SET_FLAGS;
-        sa.flags = cs ? (fcb->attr.flags & ~E4_CASEFOLD_FL) : (fcb->attr.flags | E4_CASEFOLD_FL);
-        e4_ilock_excl(fcb->inode);
-        err = e4_setattr(fcb->inode, &sa);
-        e4_iunlock(fcb->inode);
-        e4_fcb_refresh(fcb);
-        Status = err == E4_ERR_NOTEMPTY ? STATUS_DIRECTORY_NOT_EMPTY
-                 : err == E4_ERR_INVAL  ? STATUS_NOT_SUPPORTED
-                 : err                  ? core_status(err)
-                                        : STATUS_SUCCESS;
-        break;
-    }
-    default:
-        Status = STATUS_INVALID_PARAMETER;
-    }
-    if (file != fcb)
-        ExReleaseResourceLite(&fcb->main);
-    ExReleaseResourceLite(&file->main);
-    if (busy) {
-        bool underway;
-
-        e4_oplock_break_handle(busy, Irp, true, &underway);
-        e4_fcb_put(busy);
-        if (Irp->Cancel)
-            return e4_complete(Irp, STATUS_CANCELLED, 0);
-        if (vcb->flags & VCB_DISMOUNTED)
-            return e4_complete(Irp, STATUS_VOLUME_DISMOUNTED, 0);
-        tries++;
-        goto again;
-    }
-    if (Status == STATUS_USER_MAPPED_FILE && asks && mapped_tries++ < MAPPED_TRIES && !Irp->Cancel &&
-        !(vcb->flags & VCB_DISMOUNTED)) {
-        e4_os_sleep_ms(10);
-        goto again;
-    }
+    if (class == FileLinkInformation || class == FileLinkInformationEx)
+        e4_find_own_name(file, fo->FsContext2, Irp, true);
+    Status = set_info(vcb, Irp, fcb);
     /* a write-through handle (MOVEFILE_WRITE_THROUGH, say): the change is on the disk when the call returns.
      * (The lazy writer's requests, which come with its own locks held, promise nothing.) */
-    if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH) && !(Irp->Flags & IRP_PAGING_IO) &&
-        !(cls == FileEndOfFileInformation && sl->Parameters.SetFile.AdvanceOnly) && e4_commit_pending(vcb->fs)) {
+    if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH) && !(Irp->Flags & IRP_PAGING_IO) && !is_advance(sl) &&
+        e4_commit_pending(vcb->fs)) {
         int err = e4_commit(vcb->fs);
         if (err)
             Status = core_status(err);

@@ -133,6 +133,7 @@ static void fcb_free(e4_fcb* fcb) {
     FsRtlTeardownPerStreamContexts(&fcb->header);
     if (fcb->inode) {
         e4_set_open_size(fcb->inode, -1);
+        e4_set_open_space(fcb->inode, 0);
         e4_iput(fcb->inode);
     }
     ExDeleteResourceLite(&fcb->main);
@@ -181,6 +182,12 @@ NTSTATUS e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     if (fcb->inode)
         e4_set_open_size(fcb->inode, fcb->header.FileSize.QuadPart);
     return Status;
+}
+
+/* the file has space up to end, whatever its size is (0: none beyond that) */
+void e4_fcb_reserve(e4_fcb* fcb, uint64_t end) {
+    fcb->prealloc_end = end;
+    e4_set_open_space(fcb->inode, end);
 }
 
 NTSTATUS e4_init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {

@@ -304,12 +304,55 @@ static NTSTATUS get_statistics(e4_vcb* vcb, void* out, ULONG room, ULONG_PTR* wr
     return room < all ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
 
+/* what changes a file, refused as a whole on a volume that is read-only. (A stream's handle does as well as the file's.) */
+static NTSTATUS change_by_fsctl(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG code) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    ULONG inlen = sl->Parameters.FileSystemControl.InputBufferLength;
+    ULONG outlen = sl->Parameters.FileSystemControl.OutputBufferLength;
+    void* buf = Irp->AssociatedIrp.SystemBuffer;
+    e4_ccb* ccb = sl->FileObject->FsContext2;
+    e4_fcb* file = e4_file_of(fcb);
+    bool sparse = true;
+    NTSTATUS Status;
+
+    if (vcb->flags & VCB_READONLY)
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    if (code == FSCTL_SET_ZERO_DATA)
+        return file->inode ? zero_data(fcb, Irp) : STATUS_INVALID_PARAMETER;
+    if (code == FSCTL_SET_SPARSE) {
+        if (fcb->base)          /* (it has no holes, whatever it is called) */
+            return STATUS_SUCCESS;
+        if (fcb->is_dir || !fcb->inode || (inlen && (inlen < sizeof(FILE_SET_SPARSE_BUFFER) || !buf)))
+            return STATUS_INVALID_PARAMETER;
+        if (inlen)
+            sparse = ((FILE_SET_SPARSE_BUFFER*)buf)->SetSparse != FALSE;
+    } else {
+        if (outlen)
+            return STATUS_INVALID_PARAMETER;
+        if (!file->inode || !ccb)
+            return code == FSCTL_SET_REPARSE_POINT ? STATUS_INVALID_PARAMETER : STATUS_NOT_A_REPARSE_POINT;
+    }
+
+    ExAcquireResourceExclusiveLite(&file->main, TRUE);
+    if (code == FSCTL_SET_REPARSE_POINT)
+        Status = e4_set_reparse(file, ccb, file != fcb, buf, inlen);
+    else if (code == FSCTL_DELETE_REPARSE_POINT)
+        Status = e4_delete_reparse(file, ccb, buf, inlen);
+    else {
+        /* every ext4 file can have holes: only whether it's called so is kept */
+        Status = e4_keep_sparse(file, ccb && ccb->dot_name, sparse);
+        if (NT_SUCCESS(Status))
+            file->sparse = sparse;
+    }
+    ExReleaseResourceLite(&file->main);
+    return Status;
+}
+
 NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     ULONG code = sl->Parameters.FileSystemControl.FsControlCode;
     ULONG outlen = sl->Parameters.FileSystemControl.OutputBufferLength;
     e4_fcb* fcb = sl->FileObject ? sl->FileObject->FsContext : NULL;
-    e4_ccb* ccb = sl->FileObject ? sl->FileObject->FsContext2 : NULL;
     ULONG_PTR info = 0;
     NTSTATUS Status;
     bool handled;
@@ -363,65 +406,10 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
         Status = STATUS_SUCCESS;
         break;
     case FSCTL_SET_REPARSE_POINT:
-        if (vcb->flags & VCB_READONLY)
-            Status = STATUS_MEDIA_WRITE_PROTECTED;
-        else if (!e4_file_of(fcb)->inode || !ccb || outlen)
-            Status = STATUS_INVALID_PARAMETER;
-        else {
-            e4_fcb* file = e4_file_of(fcb);     /* (a stream's handle does as well as the file's) */
-
-            ExAcquireResourceExclusiveLite(&file->main, TRUE);
-            Status = e4_set_reparse(file, ccb, file != fcb, Irp->AssociatedIrp.SystemBuffer,
-                                    sl->Parameters.FileSystemControl.InputBufferLength);
-            ExReleaseResourceLite(&file->main);
-        }
-        break;
     case FSCTL_DELETE_REPARSE_POINT:
-        if (vcb->flags & VCB_READONLY)
-            Status = STATUS_MEDIA_WRITE_PROTECTED;
-        else if (outlen)
-            Status = STATUS_INVALID_PARAMETER;
-        else if (!e4_file_of(fcb)->inode || !ccb)
-            Status = STATUS_NOT_A_REPARSE_POINT;
-        else {
-            e4_fcb* file = e4_file_of(fcb);
-
-            ExAcquireResourceExclusiveLite(&file->main, TRUE);
-            Status = e4_delete_reparse(file, ccb, Irp->AssociatedIrp.SystemBuffer,
-                                       sl->Parameters.FileSystemControl.InputBufferLength);
-            ExReleaseResourceLite(&file->main);
-        }
-        break;
     case FSCTL_SET_SPARSE:
-        /* every ext4 file can have holes */
-        if (vcb->flags & VCB_READONLY)
-            Status = STATUS_MEDIA_WRITE_PROTECTED;
-        else if (fcb->base)     /* (it has no holes, whatever it is called) */
-            Status = STATUS_SUCCESS;
-        else if (fcb->is_dir || !fcb->inode)
-            Status = STATUS_INVALID_PARAMETER;
-        else {
-            bool set = true;
-            ULONG inlen = sl->Parameters.FileSystemControl.InputBufferLength;
-            if (inlen > 0) {
-                FILE_SET_SPARSE_BUFFER* sb = Irp->AssociatedIrp.SystemBuffer;
-                if (inlen < sizeof(*sb) || !sb) {
-                    Status = STATUS_INVALID_PARAMETER;
-                    break;
-                }
-                set = sb->SetSparse != FALSE;
-            }
-            ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
-            Status = e4_keep_sparse(fcb, ccb && ccb->dot_name, set);
-            if (NT_SUCCESS(Status))
-                fcb->sparse = set;
-            ExReleaseResourceLite(&fcb->main);
-        }
-        break;
     case FSCTL_SET_ZERO_DATA:
-        Status = (vcb->flags & VCB_READONLY) ? STATUS_MEDIA_WRITE_PROTECTED
-                 : !e4_file_of(fcb)->inode       ? STATUS_INVALID_PARAMETER
-                                                 : zero_data(fcb, Irp);
+        Status = change_by_fsctl(vcb, fcb, Irp, code);
         break;
     case FSCTL_MARK_HANDLE:
         Status = STATUS_SUCCESS;
@@ -437,7 +425,6 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
     case FSCTL_OPLOCK_BREAK_NOTIFY:
         return e4_oplock_fsctl(fcb, Irp);
     default:
-        /* object IDs and the rest don't exist */
         Status = STATUS_INVALID_DEVICE_REQUEST;
     }
     return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? info : 0);

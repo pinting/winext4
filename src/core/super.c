@@ -410,9 +410,11 @@ static bool same_volume(const struct e4_super *a, const struct e4_super *b) {
     const uint32_t ro_changes = E4_RO_COMPAT_LARGE_FILE | E4_RO_COMPAT_ORPHAN_PRESENT | E4_RO_COMPAT_DIR_NLINK | E4_RO_COMPAT_EXTRA_ISIZE;
 
 #define SAME(f) (a->f == b->f)
-    return !e4_memcmp(a->s_uuid, b->s_uuid, sizeof(a->s_uuid)) && !e4_memcmp(a->s_hash_seed, b->s_hash_seed, sizeof(a->s_hash_seed)) &&
+    return !e4_memcmp(a->s_uuid, b->s_uuid, sizeof(a->s_uuid)) &&
+           !e4_memcmp(a->s_hash_seed, b->s_hash_seed, sizeof(a->s_hash_seed)) &&
            !((a->s_feature_incompat ^ b->s_feature_incompat) & ~E4_INCOMPAT_RECOVER) &&
-           !((a->s_feature_ro_compat ^ b->s_feature_ro_compat) & ~ro_changes) && !((a->s_feature_compat ^ b->s_feature_compat) & ~E4_COMPAT_EXT_ATTR) && SAME(s_rev_level) &&
+           !((a->s_feature_ro_compat ^ b->s_feature_ro_compat) & ~ro_changes) &&
+           !((a->s_feature_compat ^ b->s_feature_compat) & ~E4_COMPAT_EXT_ATTR) && SAME(s_rev_level) &&
            SAME(s_inodes_count) && SAME(s_blocks_count_lo) && SAME(s_blocks_count_hi) && SAME(s_first_data_block) &&
            SAME(s_log_block_size) && SAME(s_log_cluster_size) && SAME(s_blocks_per_group) && SAME(s_clusters_per_group) &&
            SAME(s_inodes_per_group) && SAME(s_first_ino) && SAME(s_inode_size) && SAME(s_desc_size) &&

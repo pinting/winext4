@@ -169,19 +169,18 @@ NTSTATUS e4_keep_sparse(e4_fcb* fcb, bool dot, bool sparse) {
 
 /* The space Windows is told that a file of this size takes. NTFS gives files their clusters as they're made longer,
  * and programs count on that: a file has less than its size only if it says "sparse". What ext4 has really given it
- * so far, with the blocks of its extent tree and its extended attributes, isn't what they ask for. */
-uint64_t e4_shown_space(const e4_vcb* vcb, const struct e4_attr* a, uint64_t size) {
+ * so far, with the blocks of its extent tree and its extended attributes, isn't what they ask for. reserved: where
+ * the space ends that a program has asked for in advance (0: none has) */
+uint64_t e4_shown_space(const e4_vcb* vcb, const struct e4_attr* a, uint64_t size, uint64_t reserved) {
     uint64_t bs = vcb->block_size;
 
     if (!is_type(a, E4_S_IFREG))
         return 0;
-    return e4_is_sparse(a) ? a->alloc_bytes : (size + bs - 1) & ~(bs - 1);
+    return e4_is_sparse(a) ? a->alloc_bytes : max((size + bs - 1) & ~(bs - 1), reserved);
 }
 
 uint64_t e4_fcb_shown_space(e4_fcb* fcb) {
-    uint64_t space = e4_shown_space(fcb->vcb, &fcb->attr, (uint64_t)fcb->header.FileSize.QuadPart);
-
-    return e4_is_sparse(&fcb->attr) ? space : max(space, fcb->prealloc_end);
+    return e4_shown_space(fcb->vcb, &fcb->attr, (uint64_t)fcb->header.FileSize.QuadPart, fcb->prealloc_end);
 }
 
 /* the size: a link's target is its reparse point's data, not the file's */

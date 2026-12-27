@@ -372,98 +372,95 @@ void e4_jw_free(struct e4_fs *fs) {
     fs->jw = NULL;
 }
 
-int e4_jw_init(struct e4_fs *fs, char *why, size_t why_len) {
-    struct e4_jwriter *jw;
-    int err;
+/* why a volume isn't mounted, in words */
+struct reason {
+    char *text;
+    size_t len;
+};
 
-    if (!(fs->compat & E4_COMPAT_HAS_JOURNAL))
-        return 0;
-    if (!fs->sb.s_journal_inum) {
-        e4_snprintf(why, why_len, "the journal is on another device");
-        return E4_ERR_UNSUPP;
-    }
-    jw = e4_os_zalloc(sizeof(*jw));
-    if (!jw)
-        return E4_ERR_NOMEM;
-    fs->jw = jw;
-    err = e4_iget(fs, fs->sb.s_journal_inum, &jw->jinode);
+/* the journal's inode, the memory for its blocks, and where they are; *blocks: how many there are */
+static int open_journal(struct e4_fs *fs, struct reason *why, uint64_t *blocks) {
+    struct e4_jwriter *jw = fs->jw;
+    int err = e4_iget(fs, fs->sb.s_journal_inum, &jw->jinode);
+
     if (err) {
-        e4_snprintf(why, why_len, "can't read the journal inode (%s)", e4_strerror(err));
-        goto fail;
+        e4_snprintf(why->text, why->len, "can't read the journal inode (%s)", e4_strerror(err));
+        return err;
     }
-    uint64_t jblocks = jw->jinode->size >> fs->block_bits;
-    if (jblocks < JBD2_MIN_JOURNAL_BLOCKS / 4 || jblocks > (1u << 30)) {
-        e4_snprintf(why, why_len, "the journal size is bad");
-        err = e4_corrupt(fs, "journal size", jblocks);
-        goto fail;
+    uint64_t n = *blocks = jw->jinode->size >> fs->block_bits;
+    if (n < JBD2_MIN_JOURNAL_BLOCKS / 4 || n > (1u << 30)) {
+        e4_snprintf(why->text, why->len, "the journal size is bad");
+        return e4_corrupt(fs, "journal size", n);
     }
     jw->sb = e4_os_alloc(fs->block_size);
-    jw->map = e4_os_alloc(jblocks * sizeof(*jw->map));
+    jw->map = e4_os_alloc(n * sizeof(*jw->map));
     jw->desc = e4_os_alloc(fs->block_size);
     jw->data = e4_os_alloc(fs->block_size);
-    if (!jw->sb || !jw->map || !jw->desc || !jw->data) {
-        err = E4_ERR_NOMEM;
-        goto fail;
-    }
-    for (uint32_t l = 0; l < jblocks;) {
+    if (!jw->sb || !jw->map || !jw->desc || !jw->data)
+        return E4_ERR_NOMEM;
+    for (uint32_t l = 0; l < n;) {
         struct e4_map m;
-        err = e4_bmap(jw->jinode, l, (uint32_t)(jblocks - l), &m);
+        err = e4_bmap(jw->jinode, l, (uint32_t)(n - l), &m);
         if (err)
-            goto fail;
+            return err;
         if (m.kind != E4_MAP_DATA) {
-            e4_snprintf(why, why_len, "the journal has holes");
-            err = e4_corrupt(fs, "hole in the journal", l);
-            goto fail;
+            e4_snprintf(why->text, why->len, "the journal has holes");
+            return e4_corrupt(fs, "hole in the journal", l);
         }
-        for (uint32_t i = 0; i < m.len && l < jblocks; i++, l++)
+        for (uint32_t i = 0; i < m.len && l < n; i++, l++)
             jw->map[l] = m.pblk + i;
     }
-    err = e4_dev_read(fs, jw->map[0], 1, jw->sb);
-    if (err)
-        goto fail;
-    struct jbd2_super *s = (struct jbd2_super *)jw->sb;
-    uint32_t type = be32(s->s_header.h_blocktype);
+    return e4_dev_read(fs, jw->map[0], 1, jw->sb);
+}
+
+/* whether the journal is one that this can write to, and empty */
+static int check_journal(struct e4_fs *fs, struct reason *why) {
+    const struct jbd2_super *s = (const struct jbd2_super *)fs->jw->sb;
+    uint32_t type = be32(s->s_header.h_blocktype), unknown = be32(s->s_feature_incompat) & ~JBD2_KNOWN_INCOMPAT;
+
     if (be32(s->s_header.h_magic) != JBD2_MAGIC || (type != JBD2_SUPERBLOCK_V1 && type != JBD2_SUPERBLOCK_V2) ||
         be32(s->s_blocksize) != fs->block_size) {
-        e4_snprintf(why, why_len, "the journal superblock is bad");
-        err = e4_corrupt(fs, "journal superblock", 0);
-        goto fail;
+        e4_snprintf(why->text, why->len, "the journal superblock is bad");
+        return e4_corrupt(fs, "journal superblock", 0);
     }
     if (type == JBD2_SUPERBLOCK_V1) {
-        e4_snprintf(why, why_len, "a version 1 journal");
-        err = E4_ERR_UNSUPP;
-        goto fail;
+        e4_snprintf(why->text, why->len, "a version 1 journal");
+        return E4_ERR_UNSUPP;
     }
-    uint32_t incompat = be32(s->s_feature_incompat);
-    if (incompat & ~JBD2_KNOWN_INCOMPAT) {
-        e4_snprintf(why, why_len, "the journal has unknown features 0x%x", incompat & ~JBD2_KNOWN_INCOMPAT);
-        err = E4_ERR_UNSUPP;
-        goto fail;
+    if (unknown) {
+        e4_snprintf(why->text, why->len, "the journal has unknown features 0x%x", unknown);
+        return E4_ERR_UNSUPP;
     }
     if (be32(s->s_start) != 0) {
-        e4_snprintf(why, why_len, "the journal isn't empty after recovery");
-        err = e4_corrupt(fs, "journal start", be32(s->s_start));
-        goto fail;
+        e4_snprintf(why->text, why->len, "the journal isn't empty after recovery");
+        return e4_corrupt(fs, "journal start", be32(s->s_start));
     }
-    /* like Linux: 64-bit tags on big volumes, checksum v3 with metadata_csum */
-    uint32_t want = incompat;
+    return 0;
+}
+
+/* the features the journal is written with, like Linux: 64-bit tags on big volumes, checksum v3 with metadata_csum */
+static int choose_features(struct e4_fs *fs, struct reason *why, uint32_t *features) {
+    const uint32_t csums = JBD2_FEATURE_INCOMPAT_CSUM_V2 | JBD2_FEATURE_INCOMPAT_CSUM_V3;
+    struct e4_jwriter *jw = fs->jw;
+    struct jbd2_super *s = (struct jbd2_super *)jw->sb;
+    uint32_t has = be32(s->s_feature_incompat), want = has;
+
     if (fs->blocks > 0xFFFFFFFFull)
         want |= JBD2_FEATURE_INCOMPAT_64BIT;
-    if (fs->csum && !(want & (JBD2_FEATURE_INCOMPAT_CSUM_V2 | JBD2_FEATURE_INCOMPAT_CSUM_V3)))
+    if (fs->csum && !(want & csums))
         want |= JBD2_FEATURE_INCOMPAT_CSUM_V3;
     if (want & JBD2_FEATURE_INCOMPAT_CSUM_V3)
         want &= ~JBD2_FEATURE_INCOMPAT_CSUM_V2;
     jw->csum2 = want & JBD2_FEATURE_INCOMPAT_CSUM_V2;
     jw->csum3 = want & JBD2_FEATURE_INCOMPAT_CSUM_V3;
     jw->is64 = want & JBD2_FEATURE_INCOMPAT_64BIT;
-    if (jw->csum2 || jw->csum3) {
-        if (!(incompat & (JBD2_FEATURE_INCOMPAT_CSUM_V2 | JBD2_FEATURE_INCOMPAT_CSUM_V3))) {
+    if (want & csums) {
+        if (!(has & csums)) {
             s->s_checksum_type = JBD2_CRC32C_CHKSUM;
             s->s_feature_compat &= ~be32(JBD2_FEATURE_COMPAT_CHECKSUM);
         } else if (s->s_checksum_type != JBD2_CRC32C_CHKSUM) {
-            e4_snprintf(why, why_len, "unknown journal checksum type");
-            err = E4_ERR_UNSUPP;
-            goto fail;
+            e4_snprintf(why->text, why->len, "unknown journal checksum type");
+            return E4_ERR_UNSUPP;
         }
         jw->csum_seed = e4_crc32c(~0u, s->s_uuid, 16);
     }
@@ -474,24 +471,61 @@ int e4_jw_init(struct e4_fs *fs, char *why, size_t why_len) {
         if (!jw->is64)
             jw->tag_bytes -= 4;
     }
+    *features = want;
+    return 0;
+}
+
+/* the part of its blocks that the log is in */
+static int find_log(struct e4_fs *fs, struct reason *why, uint64_t blocks, uint32_t features) {
+    struct e4_jwriter *jw = fs->jw;
+    const struct jbd2_super *s = (const struct jbd2_super *)jw->sb;
     uint32_t maxlen = be32(s->s_maxlen);
+
     jw->first = be32(s->s_first);
     jw->last = maxlen;
-    if (want & JBD2_FEATURE_INCOMPAT_FAST_COMMIT) {
+    if (features & JBD2_FEATURE_INCOMPAT_FAST_COMMIT) {
         uint32_t fc = be32(s->s_num_fc_blks) ? be32(s->s_num_fc_blks) : JBD2_MIN_FC_BLOCKS;
         jw->last = fc < maxlen ? maxlen - fc : 0;
     }
-    if (maxlen > jblocks || jw->first == 0 || jw->first + 16 >= jw->last) {
-        e4_snprintf(why, why_len, "the journal geometry is bad");
-        err = e4_corrupt(fs, "journal geometry", 0);
-        goto fail;
+    if (maxlen > blocks || jw->first == 0 || jw->first + 16 >= jw->last) {
+        e4_snprintf(why->text, why->len, "the journal geometry is bad");
+        return e4_corrupt(fs, "journal geometry", 0);
     }
     jw->seq = be32(s->s_sequence);
-    if (want != incompat) {
-        s->s_feature_incompat = be32(want);
+    return 0;
+}
+
+int e4_jw_init(struct e4_fs *fs, char *text, size_t len) {
+    struct reason why = {text, len};
+    struct e4_jwriter *jw;
+    uint32_t features = 0;
+    uint64_t blocks = 0;
+    int err;
+
+    if (!(fs->compat & E4_COMPAT_HAS_JOURNAL))
+        return 0;
+    if (!fs->sb.s_journal_inum) {
+        e4_snprintf(text, len, "the journal is on another device");
+        return E4_ERR_UNSUPP;
+    }
+    fs->jw = jw = e4_os_zalloc(sizeof(*jw));
+    if (!jw)
+        return E4_ERR_NOMEM;
+    err = open_journal(fs, &why, &blocks);
+    if (!err)
+        err = check_journal(fs, &why);
+    if (!err)
+        err = choose_features(fs, &why, &features);
+    if (!err)
+        err = find_log(fs, &why, blocks, features);
+    struct jbd2_super *s = (struct jbd2_super *)jw->sb;
+    if (!err && features != be32(s->s_feature_incompat)) {
+        s->s_feature_incompat = be32(features);
         err = jsb_write(fs, 0, jw->seq, E4_IO_DURABLE);
-        if (err)
-            goto fail;
+    }
+    if (err) {
+        e4_jw_free(fs);
+        return err;
     }
     /* Linux's j_max_transaction_buffers: a quarter of the log */
     fs->max_tx_bufs = (jw->last - jw->first) / 4;
@@ -499,9 +533,6 @@ int e4_jw_init(struct e4_fs *fs, char *why, size_t why_len) {
      * descriptors and what the commit itself changes) */
     fs->tx_hard = fs->max_tx_bufs * 3;
     return 0;
-fail:
-    e4_jw_free(fs);
-    return err;
 }
 
 /* tags that fit in one descriptor block (the first one also carries the UUID) */
@@ -511,21 +542,133 @@ static uint32_t tags_per_desc(struct e4_fs *fs) {
     return room / jw->tag_bytes;
 }
 
-/* writes the log: descriptor blocks, the copies (coalesced into contiguous runs), then
- * (after a flush) the commit block */
+/* what begins like a block of the journal's own is escaped: its copy in the log starts with zeros */
+static bool is_escaped(const struct frozen *f) { return be32(e4_le32(f->data)) == JBD2_MAGIC; }
+
+static void copy_for_log(uint8_t *to, const struct frozen *f, uint32_t bs) {
+    e4_memcpy(to, f->data, bs);
+    if (is_escaped(f))
+        e4_memset(to, 0, 4);
+}
+
+static uint32_t copy_csum(struct e4_fs *fs, const struct frozen *f, uint32_t tid) {
+    struct e4_jwriter *jw = fs->jw;
+    const uint8_t *src = f->data;
+    uint32_t seq = be32(tid);
+    if (!jw->csum2 && !jw->csum3)
+        return 0;
+    if (is_escaped(f)) {
+        copy_for_log(jw->data, f, fs->block_size);
+        src = jw->data;
+    }
+    return e4_crc32c(e4_crc32c(jw->csum_seed, &seq, 4), src, fs->block_size);
+}
+
+/* the descriptor block for n copies, into jw->desc: a tag for each */
+static void fill_descriptor(struct e4_fs *fs, const struct frozen *fr, uint32_t n, uint32_t tid) {
+    struct e4_jwriter *jw = fs->jw;
+    uint8_t *desc = jw->desc;
+    uint32_t bs = fs->block_size;
+    struct jbd2_header *h = (struct jbd2_header *)desc;
+    uint32_t off = sizeof(*h);
+
+    e4_memset(desc, 0, bs);
+    h->h_magic = be32(JBD2_MAGIC);
+    h->h_blocktype = be32(JBD2_DESCRIPTOR_BLOCK);
+    h->h_sequence = be32(tid);
+    for (uint32_t k = 0; k < n; k++) {
+        const struct frozen *f = &fr[k];
+        uint32_t flags = (is_escaped(f) ? JBD2_FLAG_ESCAPE : 0) | (k > 0 ? JBD2_FLAG_SAME_UUID : 0) |
+                         (k == n - 1 ? JBD2_FLAG_LAST_TAG : 0);
+        uint32_t c = copy_csum(fs, f, tid);
+        if (jw->csum3) {
+            struct jbd2_block_tag3 *t = (void *)(desc + off);
+            t->t_blocknr = be32((uint32_t)f->blk);
+            t->t_blocknr_high = jw->is64 ? be32((uint32_t)(f->blk >> 32)) : 0;
+            t->t_flags = be32(flags);
+            t->t_checksum = be32(c);
+        } else {
+            struct jbd2_block_tag *t = (void *)(desc + off);
+            t->t_blocknr = be32((uint32_t)f->blk);
+            t->t_flags = be16((uint16_t)flags);
+            t->t_checksum = be16((uint16_t)c);
+            if (jw->is64)
+                t->t_blocknr_high = be32((uint32_t)(f->blk >> 32));
+        }
+        off += jw->tag_bytes;
+        if (k == 0) {
+            e4_memcpy(desc + off, ((struct jbd2_super *)jw->sb)->s_uuid, 16);
+            off += 16;
+        }
+    }
+    if (jw->csum2 || jw->csum3) {
+        struct jbd2_block_tail *t = (void *)(desc + bs - sizeof(*t));
+        t->t_checksum = 0;
+        t->t_checksum = be32(e4_crc32c(jw->csum_seed, desc, bs));
+    }
+}
+
+/* how many blocks are written at once at most */
+static uint32_t longest_run(struct e4_fs *fs) { return e4_max(1u, (256u << 10) >> fs->block_bits); }
+
+/* jw->desc and the n copies it describes, to the log from pos on; run: room for longest_run() blocks, or NULL */
+static int write_copies(struct e4_fs *fs, uint32_t pos, const struct frozen *fr, uint32_t n, uint8_t *run) {
+    struct e4_jwriter *jw = fs->jw;
+    uint32_t bs = fs->block_size, total = 1 + n, most = run ? longest_run(fs) : 1;
+    uint8_t *room = run ? run : jw->data;
+
+    for (uint32_t j = 0, r; j < total; j += r) {
+        uint64_t pblk = jw->map[pos + j];
+        for (r = 1; j + r < total && r < most && jw->map[pos + j + r] == pblk + r;)
+            r++;
+        const uint8_t *src = room;
+        if (r == 1 && j == 0)
+            src = jw->desc;
+        else if (r == 1 && !is_escaped(&fr[j - 1]))
+            src = fr[j - 1].data;
+        else
+            for (uint32_t m = 0; m < r; m++) {
+                if (j + m == 0)
+                    e4_memcpy(room, jw->desc, bs);
+                else
+                    copy_for_log(room + (size_t)m * bs, &fr[j + m - 1], bs);
+            }
+        int err = e4_dev_write(fs, pblk, r, src, 0);
+        if (err)
+            return err;
+    }
+    return 0;
+}
+
+static int write_commit_block(struct e4_fs *fs, uint32_t pos, uint32_t tid) {
+    struct e4_jwriter *jw = fs->jw;
+    struct jbd2_commit_header *c = (struct jbd2_commit_header *)jw->desc;
+    int64_t sec;
+    uint32_t nsec;
+
+    e4_memset(c, 0, fs->block_size);
+    c->h_magic = be32(JBD2_MAGIC);
+    c->h_blocktype = be32(JBD2_COMMIT_BLOCK);
+    c->h_sequence = be32(tid);
+    e4_os_now(&sec, &nsec);
+    c->h_commit_sec = be64((uint64_t)sec);
+    c->h_commit_nsec = be32(nsec);
+    if (jw->csum2 || jw->csum3) {
+        c->h_chksum_type = JBD2_CRC32C_CHKSUM;
+        c->h_chksum_size = 4;
+        c->h_chksum[0] = be32(e4_crc32c(jw->csum_seed, c, fs->block_size));
+    }
+    return e4_dev_write(fs, jw->map[pos], 1, c, E4_IO_DURABLE);
+}
+
+/* writes the log: descriptor blocks, each with its copies, then (after a flush) the commit block */
 static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t tid) {
     struct e4_jwriter *jw = fs->jw;
-    uint32_t bs = fs->block_size, per = tags_per_desc(fs);
-    uint32_t ndesc = (n + per - 1) / per;
-    uint32_t max_run = e4_max(1u, (256u << 10) >> fs->block_bits);
-    uint8_t *desc = jw->desc, *data = jw->data, *run = NULL;
+    uint32_t per = tags_per_desc(fs), need = n + (n + per - 1) / per + 1;
     int err = 0;
 
-    uint32_t need = n + ndesc + 1;
     if (need > jw->last - jw->first)
         return e4_write_failed(fs, E4_ERR_NOSPC, "a transaction larger than the journal");
-    /* best-effort contiguous staging buffer; falls back to per-block writes under low memory */
-    run = e4_os_alloc((size_t)max_run * bs);
     /* after the last transaction (still the one replayed until the superblock moves past
      * it, so it must stay intact); at the start when it doesn't fit */
     uint32_t pos = jw->live ? jw->tend : jw->first;
@@ -536,125 +679,30 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
          * journal is marked empty first */
         err = jsb_write(fs, 0, tid, E4_IO_DURABLE);
         if (err)
-            goto out;
+            return err;
     }
     uint32_t tstart = pos;
-    for (uint32_t i = 0; i < n;) {
+    uint8_t *run = e4_os_alloc((size_t)longest_run(fs) * fs->block_size); /* (block by block without it) */
+    for (uint32_t i = 0; i < n && !err;) {
         uint32_t cnt = e4_min(per, n - i);
-        e4_memset(desc, 0, bs);
-        struct jbd2_header *h = (struct jbd2_header *)desc;
-        h->h_magic = be32(JBD2_MAGIC);
-        h->h_blocktype = be32(JBD2_DESCRIPTOR_BLOCK);
-        h->h_sequence = be32(tid);
-        uint32_t off = sizeof(*h);
-        uint32_t desc_pos = pos;
-        for (uint32_t k = 0; k < cnt; k++) {
-            struct frozen *f = &fr[i + k];
-            const uint8_t *src = f->data;
-            uint32_t flags = 0;
-            if (be32(e4_le32(src)) == JBD2_MAGIC) {
-                /* escaped: the copy in the log starts with zeros */
-                e4_memcpy(data, src, bs);
-                e4_memset(data, 0, 4);
-                src = data;
-                flags |= JBD2_FLAG_ESCAPE;
-            }
-            if (k > 0)
-                flags |= JBD2_FLAG_SAME_UUID;
-            if (k == cnt - 1)
-                flags |= JBD2_FLAG_LAST_TAG;
-            uint32_t c = 0;
-            if (jw->csum2 || jw->csum3) {
-                uint32_t bseq = be32(tid);
-                c = e4_crc32c(jw->csum_seed, &bseq, 4);
-                c = e4_crc32c(c, src, bs);
-            }
-            if (jw->csum3) {
-                struct jbd2_block_tag3 *t = (void *)(desc + off);
-                t->t_blocknr = be32((uint32_t)f->blk);
-                t->t_blocknr_high = jw->is64 ? be32((uint32_t)(f->blk >> 32)) : 0;
-                t->t_flags = be32(flags);
-                t->t_checksum = be32(c);
-            } else {
-                struct jbd2_block_tag *t = (void *)(desc + off);
-                t->t_blocknr = be32((uint32_t)f->blk);
-                t->t_flags = be16((uint16_t)flags);
-                t->t_checksum = (jw->csum2) ? be16((uint16_t)c) : 0;
-                if (jw->is64)
-                    t->t_blocknr_high = be32((uint32_t)(f->blk >> 32));
-            }
-            off += jw->tag_bytes;
-            if (k == 0) {
-                e4_memcpy(desc + off, ((struct jbd2_super *)jw->sb)->s_uuid, 16);
-                off += 16;
-            }
-        }
-        if (jw->csum2 || jw->csum3) {
-            struct jbd2_block_tail *t = (void *)(desc + bs - sizeof(*t));
-            t->t_checksum = 0;
-            t->t_checksum = be32(e4_crc32c(jw->csum_seed, desc, bs));
-        }
-        /* Write descriptor + cnt data blocks in contiguous physical runs. */
-        uint32_t total = 1 + cnt;
-        for (uint32_t j = 0; j < total;) {
-            uint64_t pblk = jw->map[desc_pos + j];
-            uint32_t r = 1;
-            while (run && j + r < total && r < max_run && jw->map[desc_pos + j + r] == pblk + r)
-                r++;
-            if (r == 1) {
-                const uint8_t *src = j == 0 ? desc : fr[i + j - 1].data;
-                if (j > 0 && be32(e4_le32(src)) == JBD2_MAGIC) {
-                    e4_memcpy(data, src, bs);
-                    e4_memset(data, 0, 4);
-                    src = data;
-                }
-                err = e4_dev_write(fs, pblk, 1, src, 0);
-            } else {
-                for (uint32_t m = 0; m < r; m++) {
-                    uint8_t *dst = run + (size_t)m * bs;
-                    const uint8_t *src = (j + m) == 0 ? desc : fr[i + j + m - 1].data;
-                    e4_memcpy(dst, src, bs);
-                    if ((j + m) > 0 && be32(e4_le32(src)) == JBD2_MAGIC)
-                        e4_memset(dst, 0, 4);
-                }
-                err = e4_dev_write(fs, pblk, r, run, 0);
-            }
-            if (err)
-                goto out;
-            j += r;
-        }
-        pos += total;
+        fill_descriptor(fs, fr + i, cnt, tid);
+        err = write_copies(fs, pos, fr + i, cnt, run);
+        pos += 1 + cnt;
         i += cnt;
     }
+    e4_os_free(run);
     /* the journal superblock points at the transaction; everything before the commit
      * block must be on the medium first */
-    err = jsb_write(fs, tstart, tid, 0);  /* made durable by the flush below */
+    if (!err)
+        err = jsb_write(fs, tstart, tid, 0);
     if (!err)
         err = e4_os_flush(fs->dev);
-    if (err)
-        goto out;
-    e4_memset(desc, 0, bs);
-    struct jbd2_commit_header *c = (struct jbd2_commit_header *)desc;
-    c->h_magic = be32(JBD2_MAGIC);
-    c->h_blocktype = be32(JBD2_COMMIT_BLOCK);
-    c->h_sequence = be32(tid);
-    int64_t sec;
-    uint32_t nsec;
-    e4_os_now(&sec, &nsec);
-    c->h_commit_sec = be64((uint64_t)sec);
-    c->h_commit_nsec = be32(nsec);
-    if (jw->csum2 || jw->csum3) {
-        c->h_chksum_type = JBD2_CRC32C_CHKSUM;
-        c->h_chksum_size = 4;
-        c->h_chksum[0] = be32(e4_crc32c(jw->csum_seed, desc, bs));
-    }
-    err = e4_dev_write(fs, jw->map[pos], 1, desc, E4_IO_DURABLE);
+    if (!err)
+        err = write_commit_block(fs, pos, tid);
     if (!err) {
         jw->tstart = tstart;
         jw->tend = pos + 1;
     }
-out:
-    e4_os_free(run);
     return err;
 }
 
@@ -689,7 +737,7 @@ static void sort_frozen(struct frozen *a, uint32_t n) {
 
 /* writes the copies home, contiguous runs together */
 static int write_home(struct e4_fs *fs, struct frozen *fr, uint32_t n, bool flush) {
-    uint32_t bs = fs->block_size, max_run = e4_max(1u, (256u << 10) >> fs->block_bits);
+    uint32_t bs = fs->block_size, max_run = longest_run(fs);
     uint8_t *run = e4_os_alloc((size_t)max_run * bs);
     int err = 0;
 
@@ -732,59 +780,55 @@ static int super_to_buffer(struct e4_fs *fs, struct e4_tx *h) {
     return err;
 }
 
-static int commit(struct e4_fs *fs, bool *wrote) {
-    struct e4_txn *t, *next;
-    struct frozen *fr = NULL;
-    uint8_t *slab = NULL;
-    uint32_t n = 0;
+/* the buffers of a closing transaction, as they are then */
+struct copies {
+    struct frozen *fr;
+    uint32_t n;
+    uint8_t *slab;      /* all in one piece, if there was the memory for it */
+};
+
+static void free_copies(struct copies *c) {
+    for (uint32_t i = 0; i < c->n && !c->slab; i++)
+        e4_os_free(c->fr[i].data);
+    e4_os_free(c->slab);
+    e4_os_free(c->fr);
+}
+
+static int take_copies(struct e4_fs *fs, struct e4_txn *t, struct copies *c) {
+    c->fr = e4_os_zalloc((size_t)t->nbufs * sizeof(*c->fr));
+    if (!c->fr)
+        return E4_ERR_NOMEM;
+    c->slab = e4_os_alloc((size_t)t->nbufs * fs->block_size);
+    for (struct e4_buf *b = t->head; b; b = b->tx_next) {
+        struct frozen *f = &c->fr[c->n];
+        f->data = c->slab ? c->slab + (size_t)c->n * fs->block_size : e4_os_alloc(fs->block_size);
+        if (!f->data)
+            return E4_ERR_NOMEM;
+        e4_memcpy(f->data, b->data, fs->block_size);
+        f->blk = b->blk;
+        f->buf = b;
+        c->n++;
+    }
+    return 0;
+}
+
+/* The running transaction closes, and next runs from now on. *closed stays NULL if there's nothing to commit; after an
+ * error, the transaction stays open. commit_lock is held. */
+static int close_running(struct e4_fs *fs, struct e4_txn *next, struct e4_txn **closed, struct copies *c) {
+    struct e4_txn *t;
     int err = 0;
 
-    if (fs->readonly)
-        return 0;
-    if (fs->write_error)
-        return E4_ERR_IO;
-    if (e4_quota_has_pending(fs)) {
-        /* quota slots for ids that had none, in the transaction about to close (a
-         * handle that ignores the size limit: this may run from e4_tx_begin) */
-        e4_os_lock_shared(fs->tx_lock);
-        struct e4_tx ph = {fs, 64, fs->running->tid, 0};
-        err = e4_quota_prepare_pending(&ph);
-        e4_os_unlock(fs->tx_lock);
-        if (err == E4_ERR_NOMEM)
-            return err; /* still pending: the next commit tries again */
-        if (err)
-            return e4_write_failed(fs, err, "quota file update");
-    }
-    e4_os_lock_excl(fs->commit_lock);
-    if (fs->readonly) {
-        /* shut down meanwhile */
-        e4_os_unlock(fs->commit_lock);
-        return 0;
-    }
-    next = txn_new(0, (uint8_t)((fs->running->pidx + 1) % 3));
-    if (!next) {
-        e4_os_unlock(fs->commit_lock);
-        return E4_ERR_NOMEM;
-    }
     e4_os_lock_excl(fs->tx_lock);
     /* (before the running transaction and sb_dirty change: see e4_commit_pending) */
     __atomic_store_n(&fs->committing, true, __ATOMIC_RELEASE);
     t = fs->running;
     if (fs->write_error) {
-        /* a handle that ended meanwhile left a half-done change in it (e4_tx_end_err) */
-        __atomic_store_n(&fs->committing, false, __ATOMIC_RELEASE);
-        e4_os_unlock(fs->tx_lock);
-        e4_os_unlock(fs->commit_lock);
-        e4_os_free(next);
-        return E4_ERR_IO;
+        err = E4_ERR_IO; /* a handle that ended meanwhile left a half-done change in it (e4_tx_end_err) */
+        goto out;
     }
     if (t->nbufs == 0 && !__atomic_load_n(&fs->sb_dirty, __ATOMIC_RELAXED)) {
         __atomic_store_n(&fs->last_commit_ms, e4_os_ticks_ms(), __ATOMIC_RELAXED);
-        __atomic_store_n(&fs->committing, false, __ATOMIC_RELEASE);
-        e4_os_unlock(fs->tx_lock);
-        e4_os_unlock(fs->commit_lock);
-        e4_os_free(next);
-        return 0;
+        goto out;
     }
     struct e4_tx h = {fs, 1, t->tid, 0};
     err = e4_quota_sync(&h);
@@ -792,83 +836,59 @@ static int commit(struct e4_fs *fs, bool *wrote) {
      * written, a power cut can leave half of it, and only mend_super helps then. */
     if (!err && __atomic_load_n(&fs->sb_dirty, __ATOMIC_ACQUIRE))
         err = super_to_buffer(fs, &h);
-    if (!err) {
-        fr = e4_os_zalloc((size_t)t->nbufs * sizeof(*fr));
-        if (!fr)
-            err = E4_ERR_NOMEM;
-    }
-    if (!err) {
-        slab = e4_os_alloc((size_t)t->nbufs * fs->block_size);
-        for (struct e4_buf *b = t->head; b; b = b->tx_next) {
-            fr[n].data = slab ? (slab + (size_t)n * fs->block_size) : e4_os_alloc(fs->block_size);
-            if (!fr[n].data) {
-                err = E4_ERR_NOMEM;
-                break;
-            }
-            e4_memcpy(fr[n].data, b->data, fs->block_size);
-            fr[n].blk = b->blk;
-            fr[n].buf = b;
-            n++;
-        }
-    }
-    if (err) {
-        /* nothing was written: the transaction stays open */
-        __atomic_store_n(&fs->committing, false, __ATOMIC_RELEASE);
-        e4_os_unlock(fs->tx_lock);
-        e4_os_unlock(fs->commit_lock);
-        if (slab)
-            e4_os_free(slab);
-        else
-            for (uint32_t i = 0; i < n; i++)
-                e4_os_free(fr[i].data);
-        e4_os_free(fr);
-        e4_os_free(next);
-        return err;
-    }
-    /* close it: the buffers leave the running list (they stay dirty until home) */
+    if (!err)
+        err = take_copies(fs, t, c);
+    if (err)
+        goto out;
+    /* the buffers leave the running list (they stay dirty until home) */
     e4_os_lock_excl(fs->txlist_lock);
-    for (uint32_t i = 0; i < n; i++) {
-        struct e4_buf *b = fr[i].buf;
+    for (uint32_t i = 0; i < c->n; i++) {
+        struct e4_buf *b = c->fr[i].buf;
         b->tx_tid = 0;
         b->tx_next = NULL;
         b->commits++;
     }
-    next->tid = t->tid + 1 ? t->tid + 1 : 1;
-    if (fs->jw && fs->jw->seq != t->tid) {
-        /* transaction ids follow the journal's sequence */
-        t->tid = fs->jw->seq;
-        next->tid = t->tid + 1 ? t->tid + 1 : 1; /* (0: on no list) */
-    }
+    if (fs->jw)
+        t->tid = fs->jw->seq;   /* transaction ids follow the journal's sequence */
+    next->tid = t->tid + 1 ? t->tid + 1 : 1; /* (0: on no list) */
     __atomic_store_n(&fs->running, next, __ATOMIC_RELEASE);
     e4_os_unlock(fs->txlist_lock);
+    *closed = t;
+out:
     e4_os_unlock(fs->tx_lock);
+    return err;
+}
 
-    sort_frozen(fr, n);
+/* to the log, then home; frees t */
+static int write_transaction(struct e4_fs *fs, struct e4_txn *t, struct copies *c) {
     uint64_t t0 = e4_os_ticks_ms();
+    int err = 0;
+
+    sort_frozen(c->fr, c->n);
     if (fs->jw) {
         /* the last transaction's home writes are durable before its log is overwritten */
         if (fs->jw->live)
             err = e4_os_flush(fs->dev);
         if (!err)
-            err = write_log(fs, fr, n, t->tid);
+            err = write_log(fs, c->fr, c->n, t->tid);
         if (err)
             e4_write_failed(fs, err, "writing the journal");
         else
             fs->jw->seq = t->tid + 1;
     }
     if (!err) {
-        err = write_home(fs, fr, n, !fs->jw);
+        err = write_home(fs, c->fr, c->n, !fs->jw);
         if (err)
             e4_write_failed(fs, err, "writing metadata");
     }
-    fs->kbytes_written += ((uint64_t)n << fs->block_bits) >> 10;
-    E4_DBG("commit %u: %u blocks in %llu ms", t->tid, n, (unsigned long long)(e4_os_ticks_ms() - t0));
+    fs->kbytes_written += ((uint64_t)c->n << fs->block_bits) >> 10;
+    E4_DBG("commit %u: %u blocks in %llu ms", t->tid, c->n, (unsigned long long)(e4_os_ticks_ms() - t0));
 
     if (!err)
         discard_pending(fs, fs->jw ? fs->jw->held : t);
     e4_os_lock_excl(fs->txlist_lock);
-    for (uint32_t i = 0; i < n; i++) {
-        struct e4_buf *b = fr[i].buf;
+    for (uint32_t i = 0; i < c->n; i++) {
+        struct e4_buf *b = c->fr[i].buf;
         if (--b->commits == 0 && b->tx_tid == 0 && !err)
             __atomic_and_fetch(&b->flags, ~E4_BUF_DIRTY, __ATOMIC_RELEASE);
     }
@@ -883,21 +903,53 @@ static int commit(struct e4_fs *fs, bool *wrote) {
     if (done)
         release_pending(fs, done);
     e4_os_unlock(fs->txlist_lock);
-    for (uint32_t i = 0; i < n; i++) {
-        if (!slab)
-            e4_os_free(fr[i].data);
-        e4_brelse(fr[i].buf);
-    }
-    e4_os_free(slab);
-    e4_os_free(fr);
+    for (uint32_t i = 0; i < c->n; i++)
+        e4_brelse(c->fr[i].buf);
     if (done) {
         e4_os_free(done->pend_groups);
         e4_os_free(done);
     }
     __atomic_store_n(&fs->last_commit_ms, e4_os_ticks_ms(), __ATOMIC_RELAXED);
+    return err;
+}
+
+/* quota slots for ids that had none, in the transaction about to close (a handle that ignores
+ * the size limit: this may run from e4_tx_begin) */
+static int prepare_quota(struct e4_fs *fs) {
+    e4_os_lock_shared(fs->tx_lock);
+    struct e4_tx h = {fs, 64, fs->running->tid, 0};
+    int err = e4_quota_prepare_pending(&h);
+    e4_os_unlock(fs->tx_lock);
+    /* (without memory: still pending, the next commit tries again) */
+    return err && err != E4_ERR_NOMEM ? e4_write_failed(fs, err, "quota file update") : err;
+}
+
+static int commit(struct e4_fs *fs, bool *wrote) {
+    struct e4_txn *next = NULL, *closed = NULL;
+    struct copies c = {0};
+    int err = 0;
+
+    if (fs->readonly)
+        return 0;
+    if (fs->write_error)
+        return E4_ERR_IO;
+    if (e4_quota_has_pending(fs))
+        err = prepare_quota(fs);
+    if (err)
+        return err;
+    e4_os_lock_excl(fs->commit_lock);
+    if (!fs->readonly) { /* (it can have been shut down meanwhile) */
+        next = txn_new(0, (uint8_t)((fs->running->pidx + 1) % 3));
+        err = next ? close_running(fs, next, &closed, &c) : E4_ERR_NOMEM;
+    }
+    if (closed) {
+        err = write_transaction(fs, closed, &c);
+        *wrote = !err;
+    } else
+        e4_os_free(next);
+    free_copies(&c);
     __atomic_store_n(&fs->committing, false, __ATOMIC_RELEASE);
     e4_os_unlock(fs->commit_lock);
-    *wrote = !err;
     return err;
 }
 

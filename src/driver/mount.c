@@ -108,6 +108,12 @@ static NTSTATUS read_super(e4_kdev* kd, ULONG sector, uint8_t** out, ULONG* outl
 
 static USHORT label_utf16(const char* label, WCHAR* out, USHORT max_chars);
 
+/* the VPB's label; its spin lock is held */
+static void copy_label(e4_vcb* vcb) {
+    vcb->vpb->VolumeLabelLength = min(vcb->label_len, (USHORT)MAXIMUM_VOLUME_LABEL_LENGTH);
+    RtlCopyMemory(vcb->vpb->VolumeLabel, vcb->label, vcb->vpb->VolumeLabelLength);
+}
+
 /* after the label changed on disk: the VCB's and the VPB's copies */
 void e4_vcb_label_changed(e4_vcb* vcb) {
     struct e4_statfs st;
@@ -116,8 +122,7 @@ void e4_vcb_label_changed(e4_vcb* vcb) {
     e4_statfs(vcb->fs, &st);
     vcb->label_len = label_utf16(st.label, vcb->label, 32);
     IoAcquireVpbSpinLock(&irql);
-    vcb->vpb->VolumeLabelLength = vcb->label_len > MAXIMUM_VOLUME_LABEL_LENGTH ? MAXIMUM_VOLUME_LABEL_LENGTH : vcb->label_len;
-    RtlCopyMemory(vcb->vpb->VolumeLabel, vcb->label, vcb->vpb->VolumeLabelLength);
+    copy_label(vcb);
     IoReleaseVpbSpinLock(irql);
 }
 
@@ -153,56 +158,44 @@ static void free_vcb(e4_vcb* vcb) {
     IoDeleteDevice(vcb->vdo);
 }
 
-static NTSTATUS mount_volume(PIRP Irp) {
-    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    PDEVICE_OBJECT target = sl->Parameters.MountVolume.DeviceObject;
-    PVPB vpb = sl->Parameters.MountVolume.Vpb;
-    PDEVICE_OBJECT real = vpb->RealDevice;
-    PDEVICE_OBJECT vdo = NULL;
-    e4_vcb* vcb = NULL;
-    struct e4_probe probe;
-    struct e4_mount_opts opts;
-    struct e4_statfs st;
-    e4_kdev probe_dev;
-    uint8_t* sb = NULL;
-    ULONG sblen, sector;
+typedef struct {
     uint64_t length;
+    ULONG sector;
     bool writable, removable;
-    char why[128];
-    NTSTATUS Status;
-    KIRQL irql;
-    int err;
+    struct e4_probe probe;
+} device_info;
 
+/* whether a file system of ours may be on real at all, before anything is read from it */
+static NTSTATUS check_device(PDEVICE_OBJECT real, PVPB vpb) {
     /* our own volume devices are mounted on; the devices under them never are (the
      * provider holds them, RAW is mounted there) */
-    if (real->DriverObject == g_e4.drvobj && (!real->DeviceExtension || *(ULONG*)real->DeviceExtension != E4_NODE_VOLDEV))
-        return STATUS_UNRECOGNIZED_VOLUME;
-    if (e4_is_lower_of_voldev(real))
-        return STATUS_UNRECOGNIZED_VOLUME;
-    if (real->DriverObject == g_e4.drvobj && ((e4_voldev*)real->DeviceExtension)->state != VD_ACTIVE)
-        return STATUS_UNRECOGNIZED_VOLUME;  /* being torn down */
-    if (g_e4.shutting_down)
-        return STATUS_UNRECOGNIZED_VOLUME;
-    if (vpb->Flags & VPB_LOCKED)
-        return STATUS_ACCESS_DENIED;
+    if (real->DriverObject == g_e4.drvobj) {
+        e4_voldev* vd = real->DeviceExtension;
 
-    Status = query_device(target, &length, &sector, &writable, &removable);
-    if (!NT_SUCCESS(Status))
+        if (!vd || *(ULONG*)vd != E4_NODE_VOLDEV || vd->state != VD_ACTIVE) /* (or it's being torn down) */
+            return STATUS_UNRECOGNIZED_VOLUME;
+    }
+    if (e4_is_lower_of_voldev(real) || g_e4.shutting_down)
         return STATUS_UNRECOGNIZED_VOLUME;
-    if (length < 2048 || sector > 65536)
-        return STATUS_UNRECOGNIZED_VOLUME;
+    return (vpb->Flags & VPB_LOCKED) ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+}
 
-    RtlZeroMemory(&probe_dev, sizeof(probe_dev));
-    probe_dev.target = target;
-    probe_dev.sector = sector;
-    probe_dev.override_verify = TRUE;
-    err = e4_probe_dev(&probe_dev, length, sector, &probe);
+/* whether there's an ext4 on it that we mount */
+static NTSTATUS look_for_ext4(PDEVICE_OBJECT target, PDEVICE_OBJECT real, device_info* d) {
+    e4_kdev kd = { .target = target, .override_verify = TRUE };
+    int err;
+
+    if (!NT_SUCCESS(query_device(target, &d->length, &d->sector, &d->writable, &d->removable)) || d->length < 2048 ||
+        d->sector > 65536)
+        return STATUS_UNRECOGNIZED_VOLUME;
+    kd.sector = d->sector;
+    err = e4_probe_dev(&kd, d->length, d->sector, &d->probe);
     if (err)
         return err == E4_ERR_NOMEM ? STATUS_INSUFFICIENT_RESOURCES : STATUS_UNRECOGNIZED_VOLUME;
-    if (probe.verdict == E4_NOT_EXT4)
+    if (d->probe.verdict == E4_NOT_EXT4)
         return STATUS_UNRECOGNIZED_VOLUME;
-    if (probe.verdict == E4_REFUSE) {
-        WARN("not mounting an ext4 volume: %s\n", probe.why);
+    if (d->probe.verdict == E4_REFUSE) {
+        WARN("not mounting an ext4 volume: %s\n", d->probe.why);
         return STATUS_UNRECOGNIZED_VOLUME;
     }
     /* (our own volume devices are only made for disks that passed this) */
@@ -210,23 +203,30 @@ static NTSTATUS mount_volume(PIRP Irp) {
         WARN("not mounting an ext4 volume on a removable disk (AllowRemovable is 0)\n");
         return STATUS_UNRECOGNIZED_VOLUME;
     }
+    return STATUS_SUCCESS;
+}
 
-    if (!e4_power_mount_begin())
-        return STATUS_DEVICE_NOT_READY;     /* the system is going to sleep */
-    Status = IoCreateDevice(g_e4.drvobj, sizeof(e4_vcb), NULL, FILE_DEVICE_DISK_FILE_SYSTEM, 0, FALSE, &vdo);
-    if (!NT_SUCCESS(Status)) {
-        e4_power_mount_end();
+static NTSTATUS create_vcb(PDEVICE_OBJECT target, PVPB vpb, const device_info* d, e4_vcb** out) {
+    PDEVICE_OBJECT vdo;
+    e4_vcb* vcb;
+    NTSTATUS Status = IoCreateDevice(g_e4.drvobj, sizeof(e4_vcb), NULL, FILE_DEVICE_DISK_FILE_SYSTEM, 0, FALSE, &vdo);
+
+    if (!NT_SUCCESS(Status))
         return Status;
-    }
+    vdo->StackSize = (CCHAR)(target->StackSize + 1);
+    vdo->SectorSize = (USHORT)d->sector;
+    vdo->AlignmentRequirement = target->AlignmentRequirement;
+    vdo->Flags |= DO_DIRECT_IO;
+
     vcb = vdo->DeviceExtension;
     RtlZeroMemory(vcb, sizeof(*vcb));
     vcb->type = E4_NODE_VCB;
     vcb->vdo = vdo;
     vcb->target = target;
-    vcb->real = real;
+    vcb->real = vpb->RealDevice;
     vcb->vpb = vpb;
     vcb->kdev.target = target;
-    vcb->kdev.sector = sector;
+    vcb->kdev.sector = d->sector;
     vcb->kdev.override_verify = TRUE;
     KeInitializeEvent(&vcb->kdev.verify_gate, SynchronizationEvent, TRUE);
     KeInitializeEvent(&vcb->gate, SynchronizationEvent, TRUE);
@@ -243,77 +243,95 @@ static NTSTATUS mount_volume(PIRP Irp) {
     InitializeListHead(&vcb->ccbs);
     InitializeListHead(&vcb->notify_list);
     FsRtlNotifyInitializeSync(&vcb->notify_sync);
-    if (removable)
+    if (d->removable)
         e4_vcb_set(vcb, VCB_REMOVABLE);
-    vcb->quick_removal = quick_removal(target, removable);
-
+    vcb->quick_removal = quick_removal(target, d->removable);
     /* dismounting can't fail for want of memory */
     vcb->spare_vpb = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(VPB), E4_TAG);
     if (!vcb->spare_vpb) {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto fail;
+        free_vcb(vcb);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    *out = vcb;
+    return STATUS_SUCCESS;
+}
 
-    RtlZeroMemory(&opts, sizeof(opts));
-    opts.readonly = !writable || (real->Characteristics & FILE_READ_ONLY_DEVICE) != 0 || g_e4.force_readonly;
+/* the core's part. st: what it says of the volume; why: why it's read-only or can't be mounted */
+static NTSTATUS open_fs(e4_vcb* vcb, const device_info* d, struct e4_statfs* st, char* why, size_t why_len) {
+    struct e4_mount_opts opts = { .nodiscard = !g_e4.discard };
+    int err;
+
+    opts.readonly = !d->writable || (vcb->real->Characteristics & FILE_READ_ONLY_DEVICE) || g_e4.force_readonly;
     if (!opts.readonly && e4_hibernation_on()) {
         WARN("hibernation (or fast startup) is on: mounting read-only; \"powercfg /hibernate off\" allows writing\n");
         opts.readonly = true;
     }
-    opts.nodiscard = !g_e4.discard;
     why[0] = 0;
-    err = e4_mount(&vcb->kdev, length, sector, &opts, &vcb->fs, why, sizeof(why));
+    err = e4_mount(&vcb->kdev, d->length, d->sector, &opts, &vcb->fs, why, why_len);
     if (err) {
-        ERR("mounting ext4 %02x%02x%02x%02x failed: %s%s%s\n", probe.uuid[0], probe.uuid[1], probe.uuid[2], probe.uuid[3],
-            e4_strerror(err), why[0] ? ": " : "", why);
-        vcb->fs = NULL;
-        Status = err == E4_ERR_UNSUPP ? STATUS_UNRECOGNIZED_VOLUME :
-                 err == E4_ERR_CORRUPT ? STATUS_DISK_CORRUPT_ERROR : e4_status(err);
-        goto fail;
-    }
+        const uint8_t* id = d->probe.uuid;
 
-    e4_statfs(vcb->fs, &st);
-    vcb->block_size = st.block_size;
-    RtlCopyMemory(vcb->uuid, st.uuid, 16);
-    vcb->label_len = label_utf16(st.label, vcb->label, 32);
+        ERR("mounting ext4 %02x%02x%02x%02x failed: %s%s%s\n", id[0], id[1], id[2], id[3], e4_strerror(err),
+            why[0] ? ": " : "", why);
+        vcb->fs = NULL;
+        return err == E4_ERR_UNSUPP    ? STATUS_UNRECOGNIZED_VOLUME
+               : err == E4_ERR_CORRUPT ? STATUS_DISK_CORRUPT_ERROR
+                                       : e4_status(err);
+    }
+    e4_statfs(vcb->fs, st);
+    vcb->block_size = st->block_size;
+    RtlCopyMemory(vcb->uuid, st->uuid, 16);
+    vcb->label_len = label_utf16(st->label, vcb->label, 32);
     if (e4_readonly(vcb->fs))
         e4_vcb_set(vcb, VCB_READONLY);
+    return STATUS_SUCCESS;
+}
 
-    vdo->StackSize = (CCHAR)(target->StackSize + 1);
-    vdo->SectorSize = (USHORT)sector;
-    vdo->AlignmentRequirement = target->AlignmentRequirement;
-    vdo->Flags |= DO_DIRECT_IO;
+/* the FCBs that every volume has */
+static NTSTATUS open_first_fcbs(e4_vcb* vcb, uint64_t length) {
+    NTSTATUS Status = e4_fcb_get(vcb, E4_ROOT_INO, &vcb->root_fcb);
 
-    Status = e4_fcb_get(vcb, E4_ROOT_INO, &vcb->root_fcb);
     if (NT_SUCCESS(Status))
         Status = e4_fcb_volume(vcb, &vcb->volume_fcb);
     if (!NT_SUCCESS(Status))
-        goto fail;
+        return Status;
     vcb->volume_fcb->header.FileSize.QuadPart = (LONGLONG)length;
     vcb->volume_fcb->header.AllocationSize.QuadPart = (LONGLONG)length;
     vcb->volume_fcb->header.ValidDataLength.QuadPart = (LONGLONG)length;
+    return STATUS_SUCCESS;
+}
 
-    if (removable) {
-        /* what tells it from another medium: as the mount left it */
-        Status = read_super(&probe_dev, sector, &sb, &sblen);
-        if (!NT_SUCCESS(Status))
-            goto fail;
-        vcb->kdev.ident = e4_super_ident(sb + 1024);
-        e4_free(sb);
-        vcb->kdev.verify_dev[0] = real;
-        if (real->DriverObject == g_e4.drvobj)
-            vcb->kdev.verify_dev[1] = ((e4_voldev*)real->DeviceExtension)->lower_base;
-        for (int i = 0; i < 2; i++)
-            if (vcb->kdev.verify_dev[i])
-                ObReferenceObject(vcb->kdev.verify_dev[i]);
-    }
+/* what tells a medium that can be changed from another one: its superblock as the mount left it */
+static NTSTATUS remember_medium(e4_vcb* vcb) {
+    e4_kdev kd = { .target = vcb->target, .sector = vcb->kdev.sector, .override_verify = TRUE };
+    PDEVICE_OBJECT real = vcb->real;
+    uint8_t* sb;
+    ULONG len;
+    NTSTATUS Status = read_super(&kd, kd.sector, &sb, &len);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+    vcb->kdev.ident = e4_super_ident(sb + 1024);
+    e4_free(sb);
+    vcb->kdev.verify_dev[0] = real;
+    if (real->DriverObject == g_e4.drvobj)
+        vcb->kdev.verify_dev[1] = ((e4_voldev*)real->DeviceExtension)->lower_base;
+    for (int i = 0; i < 2; i++)
+        if (vcb->kdev.verify_dev[i])
+            ObReferenceObject(vcb->kdev.verify_dev[i]);
+    return STATUS_SUCCESS;
+}
+
+/* from here on the volume is used */
+static void publish(e4_vcb* vcb) {
+    const uint8_t* id = vcb->uuid;
+    KIRQL irql;
 
     IoAcquireVpbSpinLock(&irql);
-    vpb->DeviceObject = vdo;
-    vpb->SerialNumber = (ULONG)vcb->uuid[0] << 24 | (ULONG)vcb->uuid[1] << 16 | (ULONG)vcb->uuid[2] << 8 | vcb->uuid[3];
-    vpb->VolumeLabelLength = vcb->label_len > MAXIMUM_VOLUME_LABEL_LENGTH ? MAXIMUM_VOLUME_LABEL_LENGTH : vcb->label_len;
-    RtlCopyMemory(vpb->VolumeLabel, vcb->label, vpb->VolumeLabelLength);
-    vpb->ReferenceCount++;      /* the VCB's */
+    vcb->vpb->DeviceObject = vcb->vdo;
+    vcb->vpb->SerialNumber = (ULONG)id[0] << 24 | (ULONG)id[1] << 16 | (ULONG)id[2] << 8 | id[3];
+    copy_label(vcb);
+    vcb->vpb->ReferenceCount++;     /* the VCB's */
     IoReleaseVpbSpinLock(irql);
 
     e4_lock_global_excl();
@@ -322,25 +340,56 @@ static NTSTATUS mount_volume(PIRP Irp) {
     e4_unlock_global();
     InterlockedIncrement(&g_e4.mounted);
 
-    vdo->Flags &= ~DO_DEVICE_INITIALIZING;
-    real->Flags &= ~DO_VERIFY_VOLUME;
-    vcb->kdev.override_verify = !removable;
+    vcb->vdo->Flags &= ~DO_DEVICE_INITIALIZING;
+    vcb->real->Flags &= ~DO_VERIFY_VOLUME;
+    vcb->kdev.override_verify = !(vcb->flags & VCB_REMOVABLE);
+}
 
+static NTSTATUS mount_ext4(PDEVICE_OBJECT target, PVPB vpb, const device_info* d) {
+    struct e4_statfs st;
+    e4_vcb* vcb;
+    char why[128];
+    NTSTATUS Status = create_vcb(target, vpb, d, &vcb);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = open_fs(vcb, d, &st, why, sizeof(why));
+    if (NT_SUCCESS(Status))
+        Status = open_first_fcbs(vcb, d->length);
+    if (NT_SUCCESS(Status) && d->removable)
+        Status = remember_medium(vcb);
+    if (!NT_SUCCESS(Status)) {
+        if (vcb->root_fcb)
+            e4_fcb_put(vcb->root_fcb);
+        if (vcb->volume_fcb)
+            e4_fcb_put(vcb->volume_fcb);
+        if (vcb->fs)
+            e4_unmount(vcb->fs);
+        free_vcb(vcb);
+        return Status;
+    }
+    publish(vcb);
     LOG("mounted ext4 \"%s\" %02x%02x%02x%02x-...: %llu blocks of %lu%s%s%s%s\n", st.label, st.uuid[0], st.uuid[1],
         st.uuid[2], st.uuid[3], (unsigned long long)st.blocks, st.block_size,
         (vcb->flags & VCB_READONLY) ? ", read-only" : "", vcb->quick_removal ? ", quick removal" : "", why[0] ? ": " : "",
         why);
-    e4_power_mount_end();
     return STATUS_SUCCESS;
+}
 
-fail:
-    if (vcb->root_fcb)
-        e4_fcb_put(vcb->root_fcb);
-    if (vcb->volume_fcb)
-        e4_fcb_put(vcb->volume_fcb);
-    if (vcb->fs)
-        e4_unmount(vcb->fs);
-    free_vcb(vcb);
+static NTSTATUS mount_volume(PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PDEVICE_OBJECT target = sl->Parameters.MountVolume.DeviceObject;
+    PVPB vpb = sl->Parameters.MountVolume.Vpb;
+    device_info d;
+    NTSTATUS Status = check_device(vpb->RealDevice, vpb);
+
+    if (NT_SUCCESS(Status))
+        Status = look_for_ext4(target, vpb->RealDevice, &d);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (!e4_power_mount_begin())
+        return STATUS_DEVICE_NOT_READY;     /* the system is going to sleep */
+    Status = mount_ext4(target, vpb, &d);
     e4_power_mount_end();
     return Status;
 }

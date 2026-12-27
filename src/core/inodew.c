@@ -207,7 +207,7 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     in->ino = ino;
     in->refs = 1;
     in->orph_slot = -1;
-    in->open_size = -1;
+    in->open.size = -1;
     in->mode = mode;
     struct e4_inode_raw *r = e4_raw(in);
     r->i_mode = mode;

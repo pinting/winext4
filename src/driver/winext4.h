@@ -332,12 +332,10 @@ typedef struct e4_fcb {
     KSPIN_LOCK async_lock;              /* protects async_io + async_done */
     LONG async_io;                      /* in-flight async direct/paging I/Os */
     KEVENT async_done;                  /* signaled whenever async_io == 0 */
-    bool delete_pending;                /* the name below goes with the last handle */
-    bool deleted;                       /* the name is gone */
+    bool delete_pending;                /* a stream's: it goes with its last handle. (A file's names: names.c) */
+    bool deleted;                       /* the last name is gone */
     bool walk_mark;                     /* e4_fcb_each has been here (walk_lock) */
-    uint32_t del_parent;
-    UCHAR del_len;
-    char del_name[256];
+    ULONG names_going;                  /* a file's: how many of its names are to go */
     uint32_t seen_in[4];                /* directories with a name of the file, as far as known (links.c) */
     struct e4_fcb* base;                /* a named stream's: its file's, referenced (inode is NULL then) */
     e4_stream_name stream;              /* and what it is there (vcb resource; size: when it was opened) */
@@ -362,7 +360,8 @@ typedef struct e4_ccb {
     bool closed;                        /* its handle is: only the cache or a view still refers to it */
     bool looked_for_name;               /* and links.c has looked for one */
     bool delete_on_close;               /* FILE_DELETE_ON_CLOSE */
-    bool posix_delete;                  /* unlink at this handle's cleanup */
+    bool name_going;                    /* the name goes with the last handle by it (vcb resource) */
+    bool posix_delete;                  /* or with this handle, whoever else has one */
     bool user_mtime, user_atime, user_ctime; /* times set explicitly: not touched at cleanup */
     bool user_attributes;               /* and attributes: a write doesn't make "archive" of them */
     uint64_t cookie;                    /* directory enumeration */
@@ -414,7 +413,7 @@ NTSTATUS e4_keep_attributes(e4_fcb* fcb, bool dot, ULONG want);
 ULONG e4_new_attributes(const struct e4_attr* dir, bool is_dir, bool dot, ULONG asked);
 void e4_keep_archive(e4_fcb* fcb, bool dot);
 NTSTATUS e4_keep_sparse(e4_fcb* fcb, bool dot, bool sparse);
-uint64_t e4_shown_space(const e4_vcb* vcb, const struct e4_attr* a, uint64_t size);
+uint64_t e4_shown_space(const e4_vcb* vcb, const struct e4_attr* a, uint64_t size, uint64_t reserved);
 uint64_t e4_fcb_shown_space(e4_fcb* fcb);
 uint64_t e4_fcb_shown_size(e4_fcb* fcb);
 
@@ -457,10 +456,14 @@ static inline void e4_fcb_async_drain(e4_fcb* fcb) {
         KeWaitForSingleObject(&fcb->async_done, Executive, KernelMode, FALSE, NULL);
 }
 
-/* the link count Windows sees: 1 for directories (theirs count subdirectories, and
+/* the names on the disk, one for directories (theirs count subdirectories, and
  * Windows tools take NumberOfLinks > 1 for a hard-linked file) */
+static inline ULONG e4_fcb_names(const e4_fcb* fcb) { return fcb->deleted ? 0 : fcb->is_dir ? 1 : fcb->attr.links; }
+/* the link count Windows sees: as on NTFS, names that are to go don't count */
 static inline ULONG e4_fcb_links(const e4_fcb* fcb) {
-    return fcb->is_dir || !fcb->attr.links ? 1 : fcb->attr.links;
+    ULONG names = e4_fcb_names(fcb);
+
+    return names > fcb->names_going ? names - fcb->names_going : 0;
 }
 e4_ccb* e4_ccb_new(void);
 void e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb);   /* onto the VCB's list */
@@ -477,6 +480,7 @@ uint64_t e4_fcb_alloc_size(e4_fcb* fcb);     /* the blocks it has: Windows is to
 NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir);
 e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino);
 bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size, LONG* handles);
+void e4_fcb_reserve(e4_fcb* fcb, uint64_t end);
 /* dirci.c: case-insensitive lookup + bounded per-directory hash cache */
 int e4_ci_lookup(e4_vcb* vcb, struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, unsigned* type, WCHAR* found);
 void e4_ci_cache_add(e4_vcb* vcb, uint32_t dir_ino, const WCHAR* name, USHORT chars);
@@ -522,6 +526,15 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
 #define MAPPED_TRIES 10
 NTSTATUS e4_alloc_grown(e4_fcb* fcb);
 void e4_undo_prealloc(e4_fcb* fcb, uint64_t off, uint64_t end);
+/* names.c */
+void e4_name_goes(e4_fcb* file, const e4_ccb* ccb);
+void e4_name_stays(e4_fcb* file, const e4_ccb* ccb);
+void e4_name_gone(e4_fcb* file, const e4_ccb* ccb);
+bool e4_name_is_going(e4_fcb* file, uint32_t parent, const char* name, unsigned len);
+bool e4_name_let_go(e4_fcb* file, e4_ccb* ccb);
+bool e4_is_going(const e4_fcb* fcb, const e4_ccb* ccb);
+
+bool e4_let_go(e4_vcb* vcb, e4_fcb* file, PFILE_OBJECT fo, e4_ccb* ccb);
 NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* name, unsigned len);
 NTSTATUS e4_flush_file(e4_fcb* fcb);
 NTSTATUS e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len);
