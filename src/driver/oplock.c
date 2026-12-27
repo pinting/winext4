@@ -30,12 +30,21 @@ void e4_fast_io_update(e4_fcb* fcb) {
 typedef NTSTATUS(__stdcall* ask_fn)(POPLOCK oplock, PIRP Irp, ULONG flags, PVOID ctx, POPLOCK_WAIT_COMPLETE_ROUTINE done,
                                     POPLOCK_FS_PREPOST_IRP prepost);
 
+/* What FsRtlCheckOplockEx doesn't look at: an open's options, whether it waits (FILE_COMPLETE_IF_OPLOCKED) and whether it
+ * may break an oplock at all (FILE_OPEN_REQUIRING_OPLOCK) */
+static NTSTATUS __stdcall check_by_options(POPLOCK oplock, PIRP Irp, ULONG flags, PVOID ctx,
+                                           POPLOCK_WAIT_COMPLETE_ROUTINE done, POPLOCK_FS_PREPOST_IRP prepost) {
+    UNREFERENCED_PARAMETER(flags);
+    return FsRtlCheckOplock(oplock, Irp, ctx, done, prepost);
+}
+
 static VOID __stdcall holder_done(PVOID ctx, PIRP Irp) {
     UNREFERENCED_PARAMETER(Irp);
     KeSetEvent(ctx, IO_NO_INCREMENT, FALSE);
 }
 
-/* FsRtlCheckOplockEx or FsRtlOplockBreakH, until there's nobody left to wait for. With no lock held. */
+/* Asks FsRtl (check_by_options, FsRtlCheckOplockEx, FsRtlOplockBreakH) until there's nobody left to wait for.
+ * With no lock held. */
 static NTSTATUS ask_and_wait(ask_fn ask, POPLOCK oplock, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     KEVENT done;
@@ -58,7 +67,7 @@ static NTSTATUS ask_and_wait(ask_fn ask, POPLOCK oplock, PIRP Irp) {
 }
 
 /* An open, with no lock held: FsRtl does what its options say (FILE_COMPLETE_IF_OPLOCKED, FILE_OPEN_REQUIRING_OPLOCK) */
-NTSTATUS e4_oplock_open(e4_fcb* fcb, PIRP Irp) { return ask_and_wait(FsRtlCheckOplockEx, &fcb->oplock, Irp); }
+NTSTATUS e4_oplock_open(e4_fcb* fcb, PIRP Irp) { return ask_and_wait(check_by_options, &fcb->oplock, Irp); }
 
 /* Before Irp gets at the file, with no lock held: who must know of it is told, and waited for if it may have
  * changes of its own. Fails if the request is cancelled meanwhile. */
@@ -67,7 +76,7 @@ NTSTATUS e4_oplock_wait(e4_fcb* fcb, PIRP Irp) {
 
     if (!has_oplocks(fcb))
         return STATUS_SUCCESS;
-    Status = ask_and_wait(FsRtlCheckOplockEx, &fcb->oplock, Irp);
+    Status = ask_and_wait(check_by_options, &fcb->oplock, Irp);
     if (NT_SUCCESS(Status) && (fcb->vcb->flags & VCB_DISMOUNTED))
         Status = STATUS_VOLUME_DISMOUNTED;      /* it can have been long */
     return NT_SUCCESS(Status) ? STATUS_SUCCESS : Status;
