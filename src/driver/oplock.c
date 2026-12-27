@@ -55,11 +55,15 @@ static NTSTATUS ask_and_wait(ask_fn ask, POPLOCK oplock, PIRP Irp) {
         Status = ask(oplock, Irp, 0, &done, holder_done, NULL);
         if (Status != STATUS_PENDING)
             return Status;
-        /* the program ends, or has cancelled the request: FsRtl gives the IRP back at once then */
+        /* The program ends, or has cancelled the request: FsRtl gives the IRP back at once then. CancelSynchronousIo
+         * does that by an APC to this thread and waits for it, so APCs must get through: no lock is held that they would
+         * have to be kept off for. (For reads and writes the filter manager keeps them off all the same.) */
+        FsRtlExitFileSystem();
         if (!NT_SUCCESS(FsRtlCancellableWaitForSingleObject(&done, NULL, Irp))) {
             IoCancelIrp(Irp);
             KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
         }
+        FsRtlEnterFileSystem();
         sl->Control &= ~SL_PENDING_RETURNED;    /* FsRtl marked it, but it's still ours, and answered as usual */
         if (!NT_SUCCESS(Irp->IoStatus.Status))
             return Irp->IoStatus.Status;
