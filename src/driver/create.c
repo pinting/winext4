@@ -151,7 +151,7 @@ static NTSTATUS attach_file(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS
      * oplock of its own fails if there's one, and leaves that one alone. */
     if (!fcb->is_dir && !fcb->is_volume &&
         (FsRtlCurrentBatchOplock(&fcb->oplock) || (r->options & FILE_OPEN_REQUIRING_OPLOCK))) {
-        Status = FsRtlCheckOplock(&fcb->oplock, r->Irp, NULL, NULL, NULL);
+        Status = e4_oplock_open(fcb, r->Irp);
         if (Status == STATUS_OPLOCK_BREAK_IN_PROGRESS)
             r->underway = true;
         else if (Status != STATUS_SUCCESS)

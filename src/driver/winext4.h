@@ -592,6 +592,7 @@ NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp);
 #define STATUS_CANNOT_GRANT_REQUESTED_OPLOCK ((NTSTATUS)0x8000002E)
 #endif
 void e4_fast_io_update(e4_fcb* fcb);
+NTSTATUS e4_oplock_open(e4_fcb* fcb, PIRP Irp);
 NTSTATUS e4_oplock_wait(e4_fcb* fcb, PIRP Irp);
 void e4_oplock_news(e4_fcb* fcb, PIRP Irp);
 bool e4_oplock_break_handle(e4_fcb* fcb, PIRP Irp, bool wait, bool* underway);

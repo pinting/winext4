@@ -10,6 +10,10 @@
  * - Oplocks are granted with the file's lock held exclusively. A cache that only reads gets no
  *   say, just the news: changes are announced with the lock held (e4_oplock_news), so one
  *   granted since the operation's first look (e4_oplock_wait) can't keep what it read before.
+ * - The waiting is done here, not by FsRtl. If FsRtl waits for the holder of a level 1, batch or filter oplock, it goes on
+ *   without its own lock, and if another oplock has been granted meanwhile, it changes that one without the lock and
+ *   releases what it doesn't hold: Windows crashes (seen in Windows 11 24H2). With a routine to call it gives up instead,
+ *   and is asked again.
  * - Directories have none: a client refreshes their listings by itself. */
 
 #include "winext4.h"
@@ -23,6 +27,39 @@ void e4_fast_io_update(e4_fcb* fcb) {
                                                                                : FastIoIsPossible;
 }
 
+typedef NTSTATUS(__stdcall* ask_fn)(POPLOCK oplock, PIRP Irp, ULONG flags, PVOID ctx, POPLOCK_WAIT_COMPLETE_ROUTINE done,
+                                    POPLOCK_FS_PREPOST_IRP prepost);
+
+static VOID __stdcall holder_done(PVOID ctx, PIRP Irp) {
+    UNREFERENCED_PARAMETER(Irp);
+    KeSetEvent(ctx, IO_NO_INCREMENT, FALSE);
+}
+
+/* FsRtlCheckOplockEx or FsRtlOplockBreakH, until there's nobody left to wait for. With no lock held. */
+static NTSTATUS ask_and_wait(ask_fn ask, POPLOCK oplock, PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    KEVENT done;
+    NTSTATUS Status;
+
+    for (;;) {
+        KeInitializeEvent(&done, NotificationEvent, FALSE);
+        Status = ask(oplock, Irp, 0, &done, holder_done, NULL);
+        if (Status != STATUS_PENDING)
+            return Status;
+        /* the program ends, or has cancelled the request: FsRtl gives the IRP back at once then */
+        if (!NT_SUCCESS(FsRtlCancellableWaitForSingleObject(&done, NULL, Irp))) {
+            IoCancelIrp(Irp);
+            KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
+        }
+        sl->Control &= ~SL_PENDING_RETURNED;    /* FsRtl marked it, but it's still ours, and answered as usual */
+        if (!NT_SUCCESS(Irp->IoStatus.Status))
+            return Irp->IoStatus.Status;
+    }
+}
+
+/* An open, with no lock held: FsRtl does what its options say (FILE_COMPLETE_IF_OPLOCKED, FILE_OPEN_REQUIRING_OPLOCK) */
+NTSTATUS e4_oplock_open(e4_fcb* fcb, PIRP Irp) { return ask_and_wait(FsRtlCheckOplockEx, &fcb->oplock, Irp); }
+
 /* Before Irp gets at the file, with no lock held: who must know of it is told, and waited for if it may have
  * changes of its own. Fails if the request is cancelled meanwhile. */
 NTSTATUS e4_oplock_wait(e4_fcb* fcb, PIRP Irp) {
@@ -30,7 +67,7 @@ NTSTATUS e4_oplock_wait(e4_fcb* fcb, PIRP Irp) {
 
     if (!has_oplocks(fcb))
         return STATUS_SUCCESS;
-    Status = FsRtlCheckOplock(&fcb->oplock, Irp, NULL, NULL, NULL);
+    Status = ask_and_wait(FsRtlCheckOplockEx, &fcb->oplock, Irp);
     if (NT_SUCCESS(Status) && (fcb->vcb->flags & VCB_DISMOUNTED))
         Status = STATUS_VOLUME_DISMOUNTED;      /* it can have been long */
     return NT_SUCCESS(Status) ? STATUS_SUCCESS : Status;
@@ -45,16 +82,19 @@ void e4_oplock_news(e4_fcb* fcb, PIRP Irp) {
 /* An open that found the file in use, or a rename onto it: a holder that only keeps its handle open for later
  * use may close it now. TRUE if it's worth another try. No lock is held. */
 bool e4_oplock_break_handle(e4_fcb* fcb, PIRP Irp, bool wait, bool* underway) {
+    ask_fn ask;
     NTSTATUS Status;
 
     if (!has_oplocks(fcb))
         return false;
     if (FsRtlCurrentBatchOplock(&fcb->oplock))
-        Status = FsRtlCheckOplockEx(&fcb->oplock, Irp, wait ? 0 : OPLOCK_FLAG_COMPLETE_IF_OPLOCKED, NULL, NULL, NULL);
+        ask = FsRtlCheckOplockEx;
     else if (FsRtlCurrentOplockH(&fcb->oplock))
-        Status = FsRtlOplockBreakH(&fcb->oplock, Irp, wait ? 0 : OPLOCK_FLAG_COMPLETE_IF_OPLOCKED, NULL, NULL, NULL);
+        ask = FsRtlOplockBreakH;
     else
         return false;
+    Status = wait ? ask_and_wait(ask, &fcb->oplock, Irp)
+                  : ask(&fcb->oplock, Irp, OPLOCK_FLAG_COMPLETE_IF_OPLOCKED, NULL, NULL, NULL);
     if (Status == STATUS_OPLOCK_BREAK_IN_PROGRESS)
         *underway = true;
     /* a holder that closed its handle: e4_cleanup says so with the lock held, before the handle is counted out */
