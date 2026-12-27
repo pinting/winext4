@@ -974,7 +974,7 @@ bool e4_checkpoint_due(struct e4_fs *fs) {
 
 /* clusters freed but not reusable yet: by the running transaction, by one that is being committed, and by
  * the one left in the log */
-static uint64_t frees_pending(struct e4_fs *fs) {
+uint64_t e4_frees_pending(struct e4_fs *fs) {
     e4_os_lock_shared(fs->txlist_lock);
     uint64_t n = fs->pend_clusters;
     e4_os_unlock(fs->txlist_lock);
@@ -993,14 +993,14 @@ bool e4_retry_nospc(struct e4_fs *fs, int err, bool *tried) {
         return false;
     *tried = true;
     /* (nothing waits: another thread may have released it since) */
-    return !frees_pending(fs) || !e4_release_frees(fs);
+    return !e4_frees_pending(fs) || !e4_release_frees(fs);
 }
 
 int e4_have_clusters(struct e4_fs *fs, uint64_t n) {
     e4_os_lock_shared(fs->alloc_lock);
     uint64_t free = fs->free_clusters;
     e4_os_unlock(fs->alloc_lock);
-    uint64_t wait = frees_pending(fs);
+    uint64_t wait = e4_frees_pending(fs);
     return !wait || free >= wait + n + e4_held_back(fs) ? 0 : e4_release_frees(fs);
 }
 

@@ -490,6 +490,104 @@ int e4_ext_insert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint64_t 
     return 0;
 }
 
+/* a root with a single child that fits into it takes the child's entries */
+static int collapse_root(struct e4_tx *h, struct e4_inode *in) {
+    struct e4_extent_header *root = (void *)e4_raw(in)->i_block;
+    while (root->eh_depth > 0 && root->eh_entries == 1) {
+        struct e4_extent_idx *x = (void *)(root + 1);
+        uint64_t blk = idx_pblk(x);
+        struct e4_buf *b;
+        int err = e4_bread(in->fs, blk, &b);
+        if (err)
+            return err;
+        struct e4_extent_header *ch = (void *)b->data;
+        if (ch->eh_magic != E4_EXT_MAGIC || ch->eh_entries > root->eh_max || ch->eh_depth != root->eh_depth - 1) {
+            e4_brelse(b);
+            return 0;
+        }
+        e4_memcpy(root + 1, ch + 1, (size_t)ch->eh_entries * 12);
+        root->eh_entries = ch->eh_entries;
+        root->eh_depth = ch->eh_depth;
+        e4_brelse(b);
+        err = e4_free_blocks(h, in, blk, 1);
+        if (!err)
+            err = e4_inode_write(h, in);
+        if (err)
+            return err;
+    }
+    return 0;
+}
+
+/* The first *done of the len blocks at lblk, which are unwritten and have been given their data, become data: as many as
+ * the extent there holds. Nothing is taken out on the way, and each step leaves a tree that says the same as before, so
+ * that any of them may fail (no space for a tree block). */
+int e4_ext_convert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, uint32_t *done) {
+    struct xpath p;
+    bool grown = false;
+
+    for (;;) {
+        int err = xpath_find(in, lblk, &p);
+        if (err)
+            return err;
+        struct xnode *leaf = &p.n[p.depth];
+        struct e4_extent *e = (void *)(leaf->eh + 1), *x = &e[leaf->pos], data;
+        int pos = leaf->pos, cnt = leaf->eh->eh_entries;
+        if (pos < 0 || !ext_unwritten(x) || lblk - x->ee_block >= ext_len(x)) {
+            xpath_release(&p);
+            return e4_corrupt(in->fs, "converting blocks that aren't unwritten", in->ino);
+        }
+        uint32_t from = x->ee_block, to = from + ext_len(x), n = e4_min(len, to - lblk), end = lblk + n;
+        uint64_t pblk = ext_pblk(x) + (lblk - from);
+        bool whole_step = true;
+
+        ext_set(&data, lblk, pblk, n, false);
+        if (lblk == from && end == to) {
+            *x = data;
+            if (pos + 1 < cnt && can_merge(x, x + 1)) {
+                ext_set(x, lblk, pblk, n + ext_len(x + 1), false);
+                node_delete(leaf->eh, pos + 1);
+            }
+            if (pos > 0 && can_merge(x - 1, x)) {
+                ext_set(x - 1, x[-1].ee_block, ext_pblk(x - 1), ext_len(x - 1) + ext_len(x), false);
+                node_delete(leaf->eh, pos);
+            }
+        } else if (lblk == from && pos > 0 && can_merge(x - 1, &data)) {
+            ext_set(x - 1, x[-1].ee_block, ext_pblk(x - 1), ext_len(x - 1) + n, false);
+            ext_set(x, end, pblk + n, to - end, true);
+        } else if (end == to && pos + 1 < cnt && can_merge(&data, x + 1)) {
+            ext_set(x + 1, lblk, pblk, n + ext_len(x + 1), false);
+            ext_set(x, from, pblk - (lblk - from), lblk - from, true);
+        } else if (cnt >= leaf->eh->eh_max) {
+            err = make_room(h, in, &p);
+            xpath_release(&p);
+            if (err < 0) {
+                /* (what the tree has grown by so far is the inode's) */
+                int e1 = grown ? e4_inode_write(h, in) : 0;
+                return e1 ? e1 : err;
+            }
+            grown = true;
+            continue;
+        } else if (lblk == from) {
+            ext_set(x, end, pblk + n, to - end, true);
+            node_insert(leaf->eh, pos, &data);
+        } else {
+            /* cut in two before the data; behind it, too, the next time round */
+            whole_step = end == to;
+            ext_set(&data, lblk, pblk, to - lblk, !whole_step);
+            ext_set(x, from, pblk - (lblk - from), lblk - from, true);
+            node_insert(leaf->eh, pos + 1, &data);
+        }
+        err = node_dirty(h, in, leaf);
+        xpath_release(&p);
+        if (err)
+            return err;
+        if (whole_step) {
+            *done = n;
+            return collapse_root(h, in);
+        }
+    }
+}
+
 /* bigalloc: clusters partially freed by a removal, freed at its end if the file no longer
  * maps any block of them */
 struct partial {
@@ -588,35 +686,7 @@ static int drop_empty(struct e4_tx *h, struct e4_inode *in, struct xpath *p, int
     return err;
 }
 
-/* a root with a single child that fits into it takes the child's entries */
-static int collapse_root(struct e4_tx *h, struct e4_inode *in) {
-    struct e4_extent_header *root = (void *)e4_raw(in)->i_block;
-    while (root->eh_depth > 0 && root->eh_entries == 1) {
-        struct e4_extent_idx *x = (void *)(root + 1);
-        uint64_t blk = idx_pblk(x);
-        struct e4_buf *b;
-        int err = e4_bread(in->fs, blk, &b);
-        if (err)
-            return err;
-        struct e4_extent_header *ch = (void *)b->data;
-        if (ch->eh_magic != E4_EXT_MAGIC || ch->eh_entries > root->eh_max || ch->eh_depth != root->eh_depth - 1) {
-            e4_brelse(b);
-            return 0;
-        }
-        e4_memcpy(root + 1, ch + 1, (size_t)ch->eh_entries * 12);
-        root->eh_entries = ch->eh_entries;
-        root->eh_depth = ch->eh_depth;
-        e4_brelse(b);
-        err = e4_free_blocks(h, in, blk, 1);
-        if (!err)
-            err = e4_inode_write(h, in);
-        if (err)
-            return err;
-    }
-    return 0;
-}
-
-int e4_ext_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t to, bool keep, uint32_t *budget) {
+int e4_ext_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t to, uint32_t *budget) {
     struct partial pc = {0};
     struct xpath p;
     int err = 0, more = 0;
@@ -693,7 +763,7 @@ int e4_ext_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t 
             xpath_release(&p);
             if (!err)
                 err = e4_ext_insert(h, in, t, ep + (t - es), ee - t, unw);
-            if (!err && !keep)
+            if (!err)
                 err = free_piece(h, in, s, ep + (s - es), t - s, &pc);
             if (err)
                 break;
@@ -704,7 +774,7 @@ int e4_ext_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t 
             continue;
         }
         xpath_release(&p);
-        if (!err && !keep)
+        if (!err)
             err = free_piece(h, in, s, ep + (s - es), t - s, &pc);
         if (err)
             break;

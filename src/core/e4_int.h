@@ -441,6 +441,8 @@ int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t
 /* makes sure that n more clusters can be had at once, not only when the frees that wait are
  * released: for an operation that can't be undone. No handle held */
 int e4_have_clusters(struct e4_fs *fs, uint64_t n);
+/* how many of the free clusters can't be used before a commit */
+uint64_t e4_frees_pending(struct e4_fs *fs);
 bool e4_tx_unclean(struct e4_fs *fs);
 bool e4_tx_is_pending(struct e4_fs *fs, uint32_t group, uint32_t cluster);
 int e4_tx_init(struct e4_fs *fs);
@@ -510,9 +512,11 @@ int e4_writable(struct e4_fs *fs);
 
 void e4_ext_init_root(struct e4_inode *in);
 int e4_ext_insert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint64_t pblk, uint32_t len, bool unwritten);
-/* removes the mapping of [from, to): frees the blocks unless keep; *budget limits the extents
+/* the first *done of the len unwritten blocks at lblk become data */
+int e4_ext_convert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, uint32_t *done);
+/* removes the mapping of [from, to) and frees the blocks; *budget limits the extents
  * handled (0 left: call again in a new handle); returns 1 when more remains */
-int e4_ext_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t to, bool keep, uint32_t *budget);
+int e4_ext_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t to, uint32_t *budget);
 /* allocates blocks for the hole at lblk (at most len, within the hole) */
 int e4_ext_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, bool unwritten, struct e4_map *m);
 int e4_ind_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, struct e4_map *m);

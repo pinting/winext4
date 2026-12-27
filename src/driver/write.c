@@ -1142,8 +1142,9 @@ static void tick_all(void) {
         if (!err) /* always: while files are being copied, every tick finds a commit to make */
             err = e4_tick(vcb->fs);
         FsRtlExitFileSystem();
-        if (err && e4_readonly(vcb->fs)) {
-            ERR("the volume went read-only: %s\n", e4_strerror(err));
+        /* (an operation's failure does it as well: then there's nothing to commit, and no error here) */
+        if (e4_readonly(vcb->fs)) {
+            ERR("the volume went read-only%s%s\n", err ? ": " : "", err ? e4_strerror(err) : "");
             e4_vcb_set(vcb, VCB_READONLY);
         }
     }

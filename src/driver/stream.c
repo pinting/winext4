@@ -899,7 +899,7 @@ void e4_stream_cleanup(e4_fcb* fcb, PIRP Irp, e4_ccb* ccb) {
         if (NT_SUCCESS(Status)) {
             fcb->deleted = true;
             e4_notify(fcb->vcb, &ccb->name, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM);
-        } else
+        } else if (Status != STATUS_MEDIA_WRITE_PROTECTED)
             WARN("deleting a stream of inode %u failed: %08lx\n", file->ino, Status);
     }
     if (!fcb->handles)

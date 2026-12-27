@@ -322,7 +322,7 @@ void e4_iput(struct e4_inode *in) {
         fs->evicting++;
         e4_os_mutex_unlock(fs->icache_lock);
         int err = e4_inode_evict(in);
-        if (err)
+        if (err && err != E4_ERR_ROFS)     /* (the volume went read-only: that was said) */
             E4_WARN("inode %u: can't free it (%s); it stays an orphan", in->ino, e4_strerror(err));
         e4_os_mutex_lock(fs->icache_lock);
         fs->evicting--;

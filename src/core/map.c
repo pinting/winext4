@@ -155,22 +155,9 @@ int e4_map_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
         return 0;
     if (m->kind == E4_MAP_UNWRITTEN) {
         /* the caller has written (or zeroed) these blocks: they become data */
-        uint32_t n = e4_min(m->len, len), budget = 4;
-        uint64_t p = m->pblk;
-        err = e4_ext_remove(h, in, lblk, lblk + n, true, &budget);
-        if (err > 0)
-            err = E4_ERR_CORRUPT;
-        if (!err) {
-            err = e4_ext_insert(h, in, lblk, p, n, false);
-            /* (no room for the new extent: no space for a tree block, or no memory) the
-             * blocks go back as they were, into the place the removal left, or else this
-             * operation's changes must not be committed */
-            if (err && e4_ext_insert(h, in, lblk, p, n, true))
-                e4_write_failed(in->fs, err, "converting unwritten blocks");
-        }
+        err = e4_ext_convert(h, in, lblk, e4_min(m->len, len), &m->len);
         if (err)
             return err;
-        m->len = n;
         m->kind = E4_MAP_DATA;
         return 0;
     }
@@ -192,7 +179,7 @@ int e4_free_range(struct e4_inode *in, uint32_t from, uint32_t to) {
         if (block_mapped_only(in))
             rc = e4_ind_remove(&h, in, from, to, &budget);
         else
-            rc = e4_ext_remove(&h, in, from, to, false, &budget);
+            rc = e4_ext_remove(&h, in, from, to, &budget);
         err = e4_tx_end_err(&h, rc < 0 ? rc : e4_inode_write(&h, in));
         if (err)
             return err;

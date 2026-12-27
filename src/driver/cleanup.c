@@ -66,7 +66,8 @@ static void delete_now(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, u
         purge_deleted(fcb, fo);
     Status = e4_unlink_name(vcb, fcb, parent, name, len);
     if (!NT_SUCCESS(Status)) {
-        WARN("deleting inode %u at close failed: %08lx\n", fcb->ino, Status);
+        if (Status != STATUS_MEDIA_WRITE_PROTECTED)
+            WARN("deleting inode %u at close failed: %08lx\n", fcb->ino, Status);
         return;
     }
     if (fcb->is_dir || fcb->attr.links == 0)

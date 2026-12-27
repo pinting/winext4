@@ -245,9 +245,10 @@ uint64_t e4_held_back(struct e4_fs *fs) {
 }
 
 /* clusters an allocation may still use: minus those held back and those promised to cached data,
- * unless it's for a tree; alloc_lock held */
-static uint64_t usable_clusters(struct e4_fs *fs, bool tree) {
-    uint64_t used = tree ? 0 : e4_held_back(fs) + fs->reserved_clusters;
+ * unless it's for a tree; alloc_lock held. at_once: also minus those that wait for a commit, or the free ones that
+ * are left for the trees would be just these, and be of no use to them */
+static uint64_t usable_clusters(struct e4_fs *fs, bool tree, bool at_once) {
+    uint64_t used = tree ? 0 : e4_held_back(fs) + fs->reserved_clusters + (at_once ? e4_frees_pending(fs) : 0);
     return fs->free_clusters > used ? fs->free_clusters - used : 0;
 }
 
@@ -256,7 +257,7 @@ int e4_reserve_clusters(struct e4_fs *fs, uint64_t n) {
     if (fs->readonly || fs->write_error)
         return E4_ERR_ROFS;
     e4_os_lock_excl(fs->alloc_lock);
-    if (usable_clusters(fs, false) < n)
+    if (usable_clusters(fs, false, false) < n)
         err = E4_ERR_NOSPC;
     else
         fs->reserved_clusters += n;
@@ -427,12 +428,12 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
         }
     }
     e4_os_lock_excl(fs->alloc_lock);
-    if (usable_clusters(fs, tree) == 0) {
+    uint64_t usable = usable_clusters(fs, tree, true);
+    if (usable == 0) {
         e4_os_unlock(fs->alloc_lock);
         return E4_ERR_NOSPC;
     }
-    if (want_c > usable_clusters(fs, tree))
-        want_c = (uint32_t)usable_clusters(fs, tree);
+    want_c = (uint32_t)e4_min((uint64_t)want_c, usable);
     uint32_t g0 = block_group(fs, goal);
     for (uint32_t k = 0; k < fs->groups; k++) {
         uint32_t g = (g0 + k) % fs->groups;

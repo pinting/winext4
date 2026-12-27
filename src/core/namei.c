@@ -617,7 +617,7 @@ retry_symlink:
     if (was_dir) {
         uint32_t budget = 1u << 20;
         if (in->flags & E4_EXTENTS_FL)
-            err = e4_ext_remove(&h, in, 0, UINT32_MAX, false, &budget);
+            err = e4_ext_remove(&h, in, 0, UINT32_MAX, &budget);
         else
             err = e4_ind_remove(&h, in, 0, UINT32_MAX, &budget);
         if (err > 0)

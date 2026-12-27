@@ -269,7 +269,7 @@ void e4_inode_discard(struct e4_tx *h, struct e4_inode *in) {
     uint32_t budget = 1u << 20;
     int err = 0;
     if ((in->flags & E4_EXTENTS_FL) && !(in->flags & E4_INLINE_DATA_FL) && !e4_fast_symlink(in))
-        err = e4_ext_remove(h, in, 0, UINT32_MAX, false, &budget);
+        err = e4_ext_remove(h, in, 0, UINT32_MAX, &budget);
     else if (e4_is_reg(in) || e4_is_dir(in))
         err = e4_ind_remove(h, in, 0, UINT32_MAX, &budget);
     int e = e4_xattr_delete_inode(h, in);

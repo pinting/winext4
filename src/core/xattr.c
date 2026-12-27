@@ -442,7 +442,7 @@ static int ea_inode_put(struct e4_tx *h, struct e4_inode *parent, uint32_t ino) 
     /* the last reference: free its blocks and number now (small values: one handle) */
     uint32_t budget = 1u << 20;
     if (ea->flags & E4_EXTENTS_FL)
-        err = e4_ext_remove(h, ea, 0, UINT32_MAX, false, &budget);
+        err = e4_ext_remove(h, ea, 0, UINT32_MAX, &budget);
     else
         err = e4_ind_remove(h, ea, 0, UINT32_MAX, &budget);
     if (err > 0)
