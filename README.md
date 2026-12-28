@@ -11,7 +11,7 @@
 > Everything is provided as is with no warranty of any kind!
 > It may corrupt your file system! Use at your own risk!
 >
-> **Work in progress!**
+> **Under development!**
 
 WinExt4 reads and writes Linux ext2, ext3 and ext4 file systems on Windows 10 and 11 (x64). Plug in
 a disk with an ext4 partition and it gets a drive letter like any other volume. There is no helper
