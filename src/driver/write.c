@@ -1110,6 +1110,11 @@ NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
     NTSTATUS Status;
     int err;
 
+    /* The volume is locked, and a program such as a format utility has written to it, see e4_volume_io. */
+    if ((vcb->flags & VCB_RAW) && fcb && fcb->type == E4_NODE_FCB && fcb->is_volume) {
+        err = e4_os_flush(&vcb->kdev);
+        return e4_complete(Irp, err ? core_status(err) : STATUS_SUCCESS, 0);
+    }
     if (vcb->flags & VCB_READONLY)
         return e4_complete(Irp, STATUS_SUCCESS, 0);
     if (!fcb || fcb->type != E4_NODE_FCB)

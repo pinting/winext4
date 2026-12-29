@@ -534,6 +534,9 @@ int e4_os_read(void* dev, uint64_t off, void* buf, size_t len) {
     return io(dev, IRP_MJ_READ, off, buf, len);
 }
 
+/* We flush the disk's cache, because writes with SL_WRITE_THROUGH (FUA) aren't safe. For NVMe disks,
+ * Windows 11 claims to support these, but then sends normal writes, so a power cut can lose data that
+ * a program was told is on the disk. */
 int e4_os_write(void* dev, uint64_t off, const void* buf, size_t len, unsigned flags) {
     int err = io(dev, IRP_MJ_WRITE, off, (void*)buf, len);
 
