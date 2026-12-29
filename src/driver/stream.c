@@ -771,7 +771,9 @@ NTSTATUS e4_stream_zero(e4_fcb* fcb, PIRP Irp, uint64_t from, uint64_t to) {
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     e4_oplock_news(fcb, Irp);
     to = min(to, (uint64_t)fcb->header.FileSize.QuadPart);
-    if (from < to) {
+    if (from < to && !e4_may_change_range(fcb, fo, from, to)) {
+        Status = STATUS_FILE_LOCK_CONFLICT;
+    } else if (from < to) {
         Status = change(fcb, fo, from, NULL, (ULONG)(to - from));
         if (NT_SUCCESS(Status))
             e4_note_write(fcb->base, fo);

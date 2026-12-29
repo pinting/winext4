@@ -538,6 +538,7 @@ NTSTATUS e4_stream_resize(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
 NTSTATUS e4_stream_read(e4_fcb* fcb, PIRP Irp);
 NTSTATUS e4_stream_write(e4_fcb* fcb, PIRP Irp);
 NTSTATUS e4_stream_zero(e4_fcb* fcb, PIRP Irp, uint64_t from, uint64_t to);
+bool e4_may_change_range(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t start, uint64_t end);
 void e4_cut_stream(const UNICODE_STRING* path, USHORT* file_len, UNICODE_STRING* stream);
 UNICODE_STRING e4_file_path(const e4_ccb* ccb);
 NTSTATUS e4_stream_append(e4_ccb* ccb, const e4_stream_name* stream);

@@ -204,6 +204,13 @@ static NTSTATUS retrieval_pointers(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR
     return Status;
 }
 
+/* Whether nobody else has locked any of the range, for changes that aren't IRP_MJ_WRITE */
+bool e4_may_change_range(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t start, uint64_t end) {
+    LARGE_INTEGER off = { .QuadPart = (LONGLONG)start }, len = { .QuadPart = (LONGLONG)(end - start) };
+
+    return FsRtlFastCheckLockForWrite(&fcb->lock, &off, &len, 0, fo, PsGetCurrentProcess());
+}
+
 /* FSCTL_SET_ZERO_DATA. Frees whole blocks in the range, and zeroes the rest. */
 static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
@@ -233,7 +240,9 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
     size = (uint64_t)fcb->header.FileSize.QuadPart;
     start = (uint64_t)z->FileOffset.QuadPart;
     end = min((uint64_t)z->BeyondFinalZero.QuadPart, size);
-    if (start < end) {
+    if (start < end && !e4_may_change_range(fcb, sl->FileObject, start, end)) {
+        Status = STATUS_FILE_LOCK_CONFLICT;
+    } else if (start < end) {
         /* First write out the cached data in the range and purge it. */
         if (fcb->sop.DataSectionObject) {
             CcFlushCache(&fcb->sop, NULL, 0, &iosb);
