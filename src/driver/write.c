@@ -654,19 +654,24 @@ static NTSTATUS overwrite_direct(write_req* w, bool may_post) {
     return Status;
 }
 
-/* Extends the file to at least end. Called with main held exclusively. */
+/* Extends the file to at least end. Called with main held exclusively. This doesn't take the paging
+ * lock, as the lazy writer holds it all the while it's writing, and a program that writes a large
+ * file spent almost half its time waiting for that. A paging write only reads the size once, and
+ * it doesn't matter whether it sees the old or the new one. If we fail, it might have written with a
+ * size that isn't valid any more, so wait for it before cutting the file. */
 static NTSTATUS grow_to(write_req* w, uint64_t end) {
     NTSTATUS Status;
 
     if (end <= (uint64_t)w->fcb->header.FileSize.QuadPart)
         return STATUS_SUCCESS;
-    ExAcquireResourceExclusiveLite(&w->fcb->paging, TRUE);
     Status = e4_fcb_set_size(w->fcb, w->fo, end);
-    ExReleaseResourceLite(&w->fcb->paging);
     if (NT_SUCCESS(Status))
         w->grew = true;
-    else
+    else {
+        ExAcquireResourceExclusiveLite(&w->fcb->paging, TRUE);
         cut_to_size(w->fcb);
+        ExReleaseResourceLite(&w->fcb->paging);
+    }
     return Status;
 }
 
