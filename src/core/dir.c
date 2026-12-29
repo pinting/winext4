@@ -223,13 +223,12 @@ static int linear_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill
             const struct e4_dirent *dot = (const void *)b->data;
             if (e4_dirent_ok(fs, b->data, 0, fs->block_size) && e4_rec_len(dot->rec_len, fs->block_size) == 12) {
                 const struct e4_dirent *dd = (const void *)(b->data + 12);
-                if (pos <= 0 && fill(ctx, ".", 1, dot->inode, E4_FT_DIR, 12) != 0) {
+                int r = pos <= 0 ? fill(ctx, ".", 1, dot->inode, E4_FT_DIR, 12) : 0;
+                if (!r && pos <= 12)
+                    r = fill(ctx, "..", 2, dd->inode, E4_FT_DIR, fs->block_size);
+                if (r) {
                     e4_brelse(b);
-                    return 0;
-                }
-                if (pos <= 12 && fill(ctx, "..", 2, dd->inode, E4_FT_DIR, fs->block_size) != 0) {
-                    e4_brelse(b);
-                    return 0;
+                    return r < 0 ? r : 0;
                 }
             }
         }
@@ -281,10 +280,14 @@ static int list(struct e4_inode *dir, bool scan, uint64_t cookie, e4_filldir fil
             err = e4_dx_list_inline(dir, data, size, cookie, fill, ctx);
             goto out;
         }
-        if (cookie == 0 && fill(ctx, ".", 1, dir->ino, E4_FT_DIR, 1) != 0)
+        if (cookie == 0)
+            err = fill(ctx, ".", 1, dir->ino, E4_FT_DIR, 1);
+        if (!err && cookie <= 1)
+            err = fill(ctx, "..", 2, e4_le32(data), E4_FT_DIR, 4 + 2);
+        if (err) {
+            err = err < 0 ? err : 0;
             goto out;
-        if (cookie <= 1 && fill(ctx, "..", 2, e4_le32(data), E4_FT_DIR, 4 + 2) != 0)
-            goto out;
+        }
         err = inline_iter(dir, data, size, 4, cookie < 6 ? 6 : cookie, fill, ctx, NULL, NULL, NULL);
     out:
         e4_os_free(data);
