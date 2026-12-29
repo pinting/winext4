@@ -138,7 +138,8 @@ static uint64_t max_blocks(struct e4_inode *in) {
     if (in->flags & E4_EXTENTS_FL)
         return 0xFFFFFFFFull; /* the last block is reserved, see EXT_MAX_BLOCKS in Linux */
     uint64_t per = fs->block_size / 4;
-    return E4_NDIR_BLOCKS + per + per * per + per * per * per;
+    /* with blocks of 8 KiB or more that's more than the block numbers can express */
+    return e4_min(E4_NDIR_BLOCKS + per + per * per + per * per * per, (uint64_t)0xFFFFFFFF);
 }
 
 int e4_map_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, bool unwritten, struct e4_map *m) {
