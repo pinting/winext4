@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The superblock and the group descriptors: probing, feature policy,
- * mounting and unmounting. The checks follow Linux's ext4_fill_super() and
- * ext4_check_descriptors() (fs/ext4/super.c). */
+ * The superblock and group descriptors: probing, deciding which features are supported, mounting
+ * and unmounting. The checks follow Linux's ext4_fill_super() and ext4_check_descriptors()
+ * (fs/ext4/super.c). */
 
 #include "e4_int.h"
 
-/* a build can still be made read-only */
+/* define this to build a read-only version */
 #ifndef E4_WRITE_SUPPORT
 #define E4_WRITE_SUPPORT 1
 #endif
@@ -90,7 +90,7 @@ GD_FIELD64(e4_gd_inode_table, bg_inode_table_lo, bg_inode_table_hi)
 GD_FIELD32(e4_gd_free_blocks, bg_free_blocks_count_lo, bg_free_blocks_count_hi)
 GD_FIELD32(e4_gd_free_inodes, bg_free_inodes_count_lo, bg_free_inodes_count_hi)
 GD_FIELD32(e4_gd_used_dirs, bg_used_dirs_count_lo, bg_used_dirs_count_hi)
-/* (without a lock: see gd_set_itable_unused) */
+/* called without a lock, see gd_set_itable_unused */
 uint32_t e4_gd_itable_unused(struct e4_fs *fs, const struct e4_group_desc *gd) {
     uint32_t v = __atomic_load_n((uint16_t *)(void *)&gd->bg_itable_unused_lo, __ATOMIC_ACQUIRE);
     if (fs->desc_size >= E4_DESC_SIZE_64)
@@ -98,9 +98,10 @@ uint32_t e4_gd_itable_unused(struct e4_fs *fs, const struct e4_group_desc *gd) {
     return v;
 }
 
-/* where descriptor block nr lives (Linux: descriptor_loc) */
+/* Returns the location of descriptor block nr, like descriptor_loc in Linux. */
 static uint64_t desc_loc(struct e4_fs *fs, uint32_t nr) {
-    /* the block holding the primary superblock (not first_data_block: that is 0 with bigalloc) */
+    /* The block containing the primary superblock. This isn't first_data_block, which is 0 with
+     * bigalloc. */
     uint64_t sb_block = fs->block_size == 1024 ? 1 : 0;
     uint32_t group = fs->desc_per_block * nr;
     unsigned has_super = 0;
@@ -118,7 +119,7 @@ static void gdt_release(struct e4_fs *fs) {
     if (fs->gdt) {
         for (uint32_t i = 0; i < fs->gdt_blocks; i++)
             if (fs->gdt[i]) {
-                /* a block replayed into memory stays pinned until the cache goes */
+                /* blocks replayed into memory stay pinned until the cache is freed */
                 if (!(fs->gdt[i]->flags & E4_BUF_OVERLAY))
                     __atomic_and_fetch(&fs->gdt[i]->flags, ~E4_BUF_PINNED, __ATOMIC_RELAXED);
                 e4_brelse(fs->gdt[i]);
@@ -147,7 +148,7 @@ static int gdt_load(struct e4_fs *fs, char *why, size_t why_len) {
         __atomic_or_fetch(&fs->gdt[i]->flags, E4_BUF_PINNED, __ATOMIC_RELAXED);
     }
 
-    /* Linux's ext4_check_descriptors */
+    /* as in Linux's ext4_check_descriptors */
     bool flex = fs->incompat & E4_INCOMPAT_FLEX_BG;
     uint64_t first = fs->first_data_block;
     for (uint32_t g = 0; g < fs->groups; g++) {
@@ -177,21 +178,21 @@ int e4_corrupt(struct e4_fs *fs, const char *what, uint64_t where) {
     E4_ERR("corruption: %s (%llu)", what, (unsigned long long)where);
     e4_os_corrupt(fs->dev, what, where);
     if (!fs->readonly) {
-        /* recorded in the superblock with the next commit (Linux: __ext4_error) */
+        /* gets recorded in the superblock by the next commit, like __ext4_error in Linux */
         fs->err_what = what;
         fs->err_where = where;
         __atomic_store_n(&fs->err_pending, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELEASE);
-        /* what is freed from now on may not be free: don't let the device forget it */
+        /* The free space information might be wrong from now on, so don't discard anything. */
         __atomic_store_n(&fs->discard, false, __ATOMIC_RELAXED);
-        /* tune2fs -e remount-ro (or panic): stop writing */
+        /* errors=remount-ro or panic, as set by tune2fs -e: stop writing */
         if (fs->running && (fs->sb.s_errors == E4_ERRORS_RO || fs->sb.s_errors == E4_ERRORS_PANIC))
             e4_write_failed(fs, E4_ERR_CORRUPT, "reading damaged metadata (errors=remount-ro)");
     }
     return E4_ERR_CORRUPT;
 }
 
-/* the counters and error records into the in-memory superblock; sb_lock held */
+/* Copies the counters and error records into the superblock in memory. Called with sb_lock held. */
 void e4_super_update(struct e4_fs *fs) {
     int64_t sec;
     uint32_t nsec;
@@ -215,7 +216,7 @@ void e4_super_update(struct e4_fs *fs) {
             sb->s_first_error_block = fs->err_where;
             e4_memset(sb->s_first_error_func, 0, sizeof(sb->s_first_error_func));
             e4_strlcpy((char *)sb->s_first_error_func, fs->err_what ? fs->err_what : "?", sizeof(sb->s_first_error_func));
-            sb->s_first_error_errcode = 117; /* EUCLEAN, as Linux records corruption */
+            sb->s_first_error_errcode = 117; /* EUCLEAN, which is what Linux records for corruption */
         }
         sb->s_last_error_time = (uint32_t)sec;
         sb->s_last_error_time_hi = (uint8_t)(sec >> 32);
@@ -235,7 +236,7 @@ void e4_super_update(struct e4_fs *fs) {
  * ------------------------------------------------------------------------ */
 
 static void verdict(struct e4_probe *p, enum e4_verdict v, const char *why) {
-    /* keep the strongest verdict: REFUSE > RO */
+    /* Keep the strictest verdict, REFUSE being stricter than RO. */
     if (p->verdict == E4_REFUSE || (p->verdict == E4_MOUNT_RO && v == E4_MOUNT_RO))
         return;
     p->verdict = v;
@@ -260,7 +261,7 @@ void e4_probe_super(const void *raw, uint64_t dev_size, struct e4_probe *p) {
         blocks <= sb->s_first_data_block || sb->s_first_data_block > (bs == 1024 ? 1u : 0u) ||
         sb->s_inodes_count == 0)
         return;
-    /* (the group of a block and the group of its cluster must be one) */
+    /* A block's group and its cluster's group have to be the same. */
     if ((sb->s_feature_ro_compat & E4_RO_COMPAT_BIGALLOC) &&
         (sb->s_clusters_per_group == 0 || sb->s_clusters_per_group > bs * 8 ||
          sb->s_blocks_per_group != (uint64_t)sb->s_clusters_per_group << cbits))
@@ -271,7 +272,7 @@ void e4_probe_super(const void *raw, uint64_t dev_size, struct e4_probe *p) {
             return;
         p->bad_csum = sb->s_checksum != e4_csum_super(sb);
         if (p->bad_csum)
-            return; /* damaged: not ours to touch, unless mend_super knows better */
+            return; /* Damaged, so leave it alone, unless mend_super can repair it. */
     }
 
     p->verdict = E4_MOUNT_RW;
@@ -362,7 +363,7 @@ int e4_super_write(struct e4_fs *fs) {
     return err;
 }
 
-/* fills the geometry from fs->sb (already probed) */
+/* Fills in the geometry from fs->sb, which has been probed already. */
 static void geometry(struct e4_fs *fs) {
     const struct e4_super *sb = &fs->sb;
 
@@ -398,14 +399,16 @@ static void geometry(struct e4_fs *fs) {
     fs->want_extra_isize = sb->s_want_extra_isize;
 }
 
-/* A power cut in the middle of writing the superblock can leave one of its sectors old and the other new: the
- * counters are in the first half, the checksum is at the end of the second. Neither half is wrong then, only the
- * checksum isn't theirs. The journal has a whole copy, but it's the superblock that says where the journal is.
+/* A power cut while writing the superblock can leave one of its sectors old and the other one
+ * new. The counters are in the first half and the checksum is at the end of the second. Both
+ * halves are then valid, but the checksum doesn't match them. The journal has a complete copy,
+ * but we need the superblock to find the journal.
  *
- * As e2fsck does, this goes by the backup: a valid one that has the same in every field that a mounted volume never
- * changes. A volume without backups (one group) has the checksum of its first descriptor, which lies within one
- * sector and depends on the volume's checksum seed; the geometry is checked for sense by e4_probe_super. The
- * checksum is put right in *sb, not on the disk: the replay or the mount writes the superblock. */
+ * So do what e2fsck does and compare it with a backup. The backup has to be valid and match in
+ * all fields that never change while a volume is mounted. If the volume has only one group, and
+ * so no backups, use the checksum of its first descriptor. That one lies within a single sector
+ * and depends on the volume's checksum seed. e4_probe_super checks that the geometry makes
+ * sense. The checksum is only corrected in *sb. The replay or the mount writes it to disk. */
 static bool same_volume(const struct e4_super *a, const struct e4_super *b) {
     const uint32_t ro_changes = E4_RO_COMPAT_LARGE_FILE | E4_RO_COMPAT_ORPHAN_PRESENT | E4_RO_COMPAT_DIR_NLINK | E4_RO_COMPAT_EXTRA_ISIZE;
 
@@ -426,7 +429,7 @@ static bool same_volume(const struct e4_super *a, const struct e4_super *b) {
 }
 
 static int mend_super(void *dev, uint32_t sector_size, uint64_t dev_size, struct e4_super *sb) {
-    struct e4_fs *fs = e4_os_zalloc(sizeof(*fs)); /* (for the geometry alone) */
+    struct e4_fs *fs = e4_os_zalloc(sizeof(*fs)); /* only used for its geometry */
     uint8_t *buf = NULL;
     uint32_t len = 0;
     int err = E4_ERR_CORRUPT;
@@ -434,7 +437,7 @@ static int mend_super(void *dev, uint32_t sector_size, uint64_t dev_size, struct
     if (!fs)
         return E4_ERR_NOMEM;
     e4_memcpy(&fs->sb, sb, sizeof(*sb));
-    /* (what geometry() divides by, e4_probe_super has looked at) */
+    /* e4_probe_super has already checked everything that geometry() divides by */
     if (((sb->s_feature_incompat & E4_INCOMPAT_64BIT) && (sb->s_desc_size < E4_DESC_SIZE_64 || sb->s_desc_size > E4_MAX_DESC_SIZE)) ||
         e4_sb_blocks(sb) > dev_size >> (10 + sb->s_log_block_size))
         goto out;
@@ -474,7 +477,7 @@ out:
 
 static const char damaged[] = "the superblock is damaged, and nothing vouches for the rest of it (e2fsck may repair it)";
 
-/* the superblock (bytes 1024-2047, read in device sectors), mended if it can be */
+/* Reads the superblock (bytes 1024 to 2047) in whole device sectors, and repairs it if possible. */
 static int load_super(void *dev, uint32_t sector_size, uint64_t dev_size, struct e4_super *out, struct e4_probe *p, bool *mended) {
     uint32_t len = e4_max(sector_size, 4096u);
     uint8_t *buf = e4_os_alloc(len);
@@ -534,8 +537,8 @@ static void fs_free(struct e4_fs *fs) {
     e4_tx_free(fs);
     e4_alloc_free(fs);
     gdt_release(fs);
-    /* the inodes left in the table: cached ones without references (and any a failed
-     * mount or an unmount with open files left behind) */
+    /* Free the inodes left in the table. These are cached inodes without references, plus any
+     * left behind by a failed mount or by an unmount with open files. */
     for (uint32_t i = 0; fs->ihash && i <= fs->ihash_mask; i++) {
         struct e4_inode *in = fs->ihash[i];
         while (in) {
@@ -561,7 +564,7 @@ static void fs_free(struct e4_fs *fs) {
     e4_os_free(fs);
 }
 
-/* gives up writing for the rest of the mount */
+/* Stops writing for the rest of the mount. */
 static void go_readonly(struct e4_fs *fs, const char *why) {
     e4_mmp_stop(fs);
     e4_jw_free(fs);
@@ -570,8 +573,8 @@ static void go_readonly(struct e4_fs *fs, const char *why) {
     E4_WARN("read-only: %s", why);
 }
 
-/* Multiple-mount protection, before anything is written: a volume that another system has
- * mounted looks like one with a journal to replay. */
+/* Multiple mount protection. This has to happen before anything is written, as a volume mounted
+ * by another system looks like one whose journal needs replaying. */
 static int mount_mmp(struct e4_fs *fs) {
     struct e4_probe p;
     int err = e4_mmp_start(fs, fs->ro_reason, sizeof(fs->ro_reason));
@@ -584,7 +587,8 @@ static int mount_mmp(struct e4_fs *fs) {
     }
     if (err || !fs->mmp_block)
         return err;
-    /* another system may have been finishing with it when the superblock was read */
+    /* Read the superblock again, as another system might still have been using the volume the
+     * first time. */
     err = read_super(fs, &p);
     if (err)
         return err;
@@ -594,7 +598,7 @@ static int mount_mmp(struct e4_fs *fs) {
     return 0;
 }
 
-/* the read-write part of mounting: journal writer, allocator, orphans, mount state */
+/* The read-write part of mounting: journal writer, allocator, orphans and mount state. */
 static int mount_rw(struct e4_fs *fs, const struct e4_mount_opts *opts) {
     char reason[96] = "";
     int err;
@@ -621,7 +625,7 @@ static int mount_rw(struct e4_fs *fs, const struct e4_mount_opts *opts) {
         return 0;
     }
 
-    /* Linux's ext4_setup_super */
+    /* as in Linux's ext4_setup_super */
     int64_t sec;
     uint32_t nsec;
     e4_os_now(&sec, &nsec);
@@ -656,7 +660,7 @@ static int mount_rw(struct e4_fs *fs, const struct e4_mount_opts *opts) {
         err = e4_commit(fs);
     if (err && err != E4_ERR_NOMEM) {
         E4_WARN("finishing orphans failed (%s)", e4_strerror(err));
-        err = 0; /* the volume stays mounted; a write error already made it read-only */
+        err = 0; /* The volume stays mounted, and a write error has already made it read-only. */
     }
     return err;
 }
@@ -733,9 +737,9 @@ int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4
         err = e4_journal_recover(fs, why, why_len);
         if (err)
             goto fail;
-        if (fs->readonly) /* since then, because of fast commits */
+        if (fs->readonly) /* it became read-only in the meantime because of fast commits */
             e4_mmp_stop(fs);
-        /* the superblock and descriptors may have been replayed */
+        /* The replay might have changed the superblock and descriptors. */
         struct e4_buf *sbb = NULL;
         uint64_t sbblk = E4_SUPER_OFFSET >> fs->block_bits;
         uint32_t sboff = E4_SUPER_OFFSET & (fs->block_size - 1);
@@ -825,13 +829,13 @@ static bool orphan_file_used(struct e4_fs *fs) {
     return false;
 }
 
-/* commits and leaves the volume clean (the state from before the mount, no recovery
- * needed); open-unlinked inodes stay on the orphan list for the next mount */
+/* Commits and marks the volume as clean, with the state it had before the mount and no recovery
+ * needed. Unlinked inodes that are still open stay on the orphan list for the next mount. */
 static int write_clean(struct e4_fs *fs) {
     int err = E4_ERR_BUSY;
 
-    /* (commit_lock is held once nothing is left to commit: a volume marked clean with a
-     * transaction in its log would lose it) */
+    /* Repeat until there's nothing left to commit, and hold commit_lock from then on. If the
+     * volume were marked clean with a transaction in its log, that transaction would be lost. */
     for (int i = 0; i < 16; i++) {
         err = e4_commit(fs);
         if (!err)
@@ -862,14 +866,14 @@ static int write_clean(struct e4_fs *fs) {
         e4_os_unlock(fs->sb_lock);
     }
     e4_mmp_stop(fs);
-    /* nothing is written after this: every later change fails as on a read-only volume */
+    /* Nothing gets written after this. Any further change fails, as on a read-only volume. */
     fs->readonly = true;
     e4_os_unlock(fs->commit_lock);
     return err;
 }
 
-/* Shutting down: what was deleted while still open goes now, so that the volume is left
- * without orphans. Its users keep an empty inode that can't change any more. */
+/* Called on shutdown to delete files that were deleted while still open, so that the volume has
+ * no orphans. Anybody still using one is left with an empty inode that can't be changed. */
 static void evict_deleted(struct e4_fs *fs) {
     for (;;) {
         struct e4_inode *in = NULL;
@@ -880,7 +884,7 @@ static void evict_deleted(struct e4_fs *fs) {
                     break;
         if (in) {
             in->refs++;
-            in->dying = true; /* it's freed here, not by the last iput */
+            in->dying = true; /* freed here rather than by the last iput */
         }
         e4_os_mutex_unlock(fs->icache_lock);
         if (!in)
@@ -899,7 +903,7 @@ static void evict_deleted(struct e4_fs *fs) {
 int e4_shutdown(struct e4_fs *fs) {
     if (fs->readonly || !fs->tx_lock)
         return 0;
-    /* the inodes being freed are done, the others left to us */
+    /* Wait for the inodes that are already being freed. The rest are up to us. */
     e4_os_mutex_lock(fs->icache_lock);
     fs->parking = true;
     while (fs->evicting) {
@@ -908,7 +912,7 @@ int e4_shutdown(struct e4_fs *fs) {
         e4_os_mutex_lock(fs->icache_lock);
     }
     e4_os_mutex_unlock(fs->icache_lock);
-    /* the open handles end, new ones are refused */
+    /* Wait for open handles to finish. New ones are refused. */
     e4_os_lock_excl(fs->tx_lock);
     fs->closing = true;
     fs->closer = e4_os_self();
@@ -939,7 +943,7 @@ void e4_abandon(struct e4_fs *fs, const char *why) {
     e4_os_lock_excl(fs->tx_lock);
     fs->closing = true;
     e4_os_unlock(fs->tx_lock);
-    /* a commit under way ends first */
+    /* wait for any commit that's in progress */
     e4_os_lock_excl(fs->commit_lock);
     fs->readonly = true;
     e4_os_unlock(fs->commit_lock);
@@ -973,7 +977,7 @@ int e4_set_label(struct e4_fs *fs, const char *label, unsigned len) {
     err = e4_commit(fs);
     if (err)
         return err;
-    /* the backup copies too (Linux updates them when the label changes) */
+    /* Also update the backups, as Linux does when changing the label. */
     uint8_t *blk = e4_os_alloc(fs->block_size);
     if (!blk)
         return E4_ERR_NOMEM;
@@ -986,7 +990,7 @@ int e4_set_label(struct e4_fs *fs, const char *label, unsigned len) {
             break;
         struct e4_super *bs = (struct e4_super *)blk;
         if (bs->s_magic != E4_SUPER_MAGIC)
-            continue; /* not a backup we know: leave it */
+            continue; /* not a backup that we recognize, so leave it alone */
         e4_memcpy(bs->s_volume_name, fs->sb.s_volume_name, sizeof(bs->s_volume_name));
         if (fs->csum)
             bs->s_checksum = e4_csum_super(bs);
@@ -1004,7 +1008,7 @@ void e4_statfs(struct e4_fs *fs, struct e4_statfs *st) {
     uint64_t free_clusters = 0, free_inodes = 0;
 
     e4_memset(st, 0, sizeof(*st));
-    /* (a writable mount counts them, under alloc_lock) */
+    /* a writable mount counts them under alloc_lock */
     for (uint32_t g = 0; !fs->alloc_lock && g < fs->groups; g++) {
         struct e4_group_desc *gd = e4_gd(fs, g);
         free_clusters += e4_gd_free_blocks(fs, gd);

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The ext4 core's API, used by the FSD and the host tests.
+ * The API of the ext4 core, used by the driver and by the tests that run on the host.
  *
- * Objects: an e4_fs is a mounted volume; an e4_inode is a referenced in-memory inode
- * (e4_iget/e4_iput). Every function returns 0 or a negative E4_ERR_*. Locking: callers
- * hold an inode's lock (e4_ilock_*) shared for reads of its contents and exclusive for
- * changes; the core locks everything else itself. */
+ * An e4_fs is a mounted volume. An e4_inode is an in-memory inode with a reference (e4_iget and
+ * e4_iput). All functions returning an int return 0 or a negative E4_ERR_*, unless noted
+ * otherwise. Callers have to hold an inode's lock (e4_ilock_*), shared for reading its contents
+ * and exclusively for changing them. The core takes care of all other locks. */
 #ifndef E4_H
 #define E4_H
 
@@ -30,10 +30,10 @@ enum {
     E4_ERR_FBIG = -13,
     E4_ERR_PERM = -14,
     E4_ERR_UNSUPP = -15,
-    E4_ERR_RANGE = -16,     /* buffer too small */
-    E4_ERR_NODATA = -17,    /* no such xattr */
+    E4_ERR_RANGE = -16,     /* buffer is too small */
+    E4_ERR_NODATA = -17,    /* the xattr doesn't exist */
     E4_ERR_MLINK = -18,
-    E4_ERR_ACCESS = -19,    /* encrypted, no key */
+    E4_ERR_ACCESS = -19,    /* encrypted, and we don't have the key */
     E4_ERR_BUSY = -20,
     E4_ERR_DQUOT = -21,
     E4_ERR_LOOP = -22,
@@ -49,10 +49,10 @@ struct e4_inode;
  * ------------------------------------------------------------------------ */
 
 enum e4_verdict {
-    E4_NOT_EXT4 = 0,    /* no (valid) superblock */
+    E4_NOT_EXT4 = 0,    /* no superblock, or an invalid one */
     E4_MOUNT_RW,
-    E4_MOUNT_RO,        /* features or state allow read-only only */
-    E4_REFUSE,          /* ext4, but can't be mounted */
+    E4_MOUNT_RO,        /* its features or state only allow it to be mounted read-only */
+    E4_REFUSE,          /* this is ext4, but we can't mount it */
 };
 
 struct e4_probe {
@@ -63,87 +63,92 @@ struct e4_probe {
     uint64_t blocks;
     uint32_t incompat, ro_compat, compat;
     bool needs_recovery;
-    bool bad_csum;      /* it looks like a superblock, but its checksum is wrong (uuid is set) */
-    char why[96];       /* reason for RO/REFUSE */
+    bool bad_csum;      /* looks like a superblock, but the checksum is wrong (uuid is still set) */
+    char why[96];       /* the reason for RO or REFUSE */
 };
 
-/* Looks at the 1024 bytes at byte 1024 of a device of dev_size bytes. No I/O. */
+/* Checks the 1024 bytes found at offset 1024 of a device of dev_size bytes. This doesn't do any
+ * I/O. */
 void e4_probe_super(const void *sb, uint64_t dev_size, struct e4_probe *out);
-/* The same for a device, which is read (dev and sector_size as for e4_mount). A superblock that a power cut has left
- * half written counts as a whole one, if a backup vouches for it; the mount puts it right. Returns an E4_ERR_*. */
+/* Does the same for a device, by reading from it. dev and sector_size are the same as for
+ * e4_mount. If a power cut has left the superblock half written, it still counts as valid as
+ * long as it matches a backup, and mounting repairs it. Returns an E4_ERR_*. */
 int e4_probe_dev(void *dev, uint64_t dev_size, uint32_t sector_size, struct e4_probe *out);
 
 struct e4_mount_opts {
-    bool readonly;          /* the device or the user asks for read-only */
-    uint32_t cache_mb;      /* metadata cache size; 0: default */
-    uint32_t commit_sec;    /* commit interval; 0: default (5 s) */
+    bool readonly;          /* set if the device is read-only or the user wants it to be */
+    uint32_t cache_mb;      /* size of the metadata cache, or 0 for the default */
+    uint32_t commit_sec;    /* commit interval, or 0 for the default of 5 seconds */
     bool nodiscard;         /* don't tell the device about freed clusters (TRIM) */
 };
 
-/* dev is passed to e4_os_read/write. why gets a reason on failure or read-only mounts. */
+/* dev gets passed to e4_os_read and e4_os_write. If mounting fails or the mount is read-only,
+ * why is set to the reason. */
 int e4_mount(void *dev, uint64_t dev_size, uint32_t sector_size, const struct e4_mount_opts *opts,
              struct e4_fs **out, char *why, size_t why_len);
-/* System shutdown: commits, leaves the volume clean and refuses writes from then on
- * (files may still be open; those deleted meanwhile are emptied and freed; e4_unmount still
- * frees the fs). */
+/* Called on system shutdown. Commits, marks the volume as clean and refuses any writes from then
+ * on. Files can still be open at this point, and ones that have been deleted are emptied and
+ * freed. e4_unmount still has to be called to free fs. */
 int e4_shutdown(struct e4_fs *fs);
-/* The volume is someone else's now (a formatter's): nothing is written any more, what isn't
- * on disk yet is lost. */
+/* Call this if something else has taken over the volume, such as a format utility. Nothing gets
+ * written from then on, and any changes that aren't on disk yet are lost. */
 void e4_abandon(struct e4_fs *fs, const char *why);
-/* a number that tells the volume whose superblock (raw, 1 KiB) this is from others, and from
- * itself once anything else has mounted or checked it: it doesn't change during a mount of ours */
+/* Returns a number identifying a volume, given its superblock (raw, 1 KiB). It also changes if
+ * something else has mounted or checked the volume, but not while we have it mounted. */
 uint32_t e4_super_ident(const void *raw);
-/* Writes everything back and frees the fs; every inode must have been put. */
+/* Writes everything back and frees fs. There can't be any references to inodes left. */
 int e4_unmount(struct e4_fs *fs);
 
 struct e4_statfs {
     uint32_t block_size;
     uint32_t cluster_size;
     uint64_t blocks;
-    uint64_t free_blocks;       /* for everyone */
-    uint64_t avail_blocks;      /* minus the reserved blocks */
+    uint64_t free_blocks;       /* includes the reserved blocks */
+    uint64_t avail_blocks;      /* excludes the reserved blocks */
     uint64_t inodes;
     uint64_t free_inodes;
     uint8_t uuid[16];
     char label[17];
     uint32_t incompat, ro_compat, compat;
     bool readonly;
-    bool casefold;              /* the volume has the casefold feature */
-    uint32_t max_name;          /* 255 */
+    bool casefold;              /* whether the volume has the casefold feature */
+    uint32_t max_name;          /* always 255 */
 };
 void e4_statfs(struct e4_fs *fs, struct e4_statfs *st);
 bool e4_readonly(struct e4_fs *fs);
 
-/* ------------------------------------------------------------------------
- * Writing. Callers hold the locks of every inode an operation changes exclusively: the
- * directories and the inodes named (a rename: both directories, the source and the
- * replaced inode). Inside the core every change is part of a transaction; e4_commit makes
- * everything before it durable.
- * ------------------------------------------------------------------------ */
+/* Writing. For any change, the caller has to exclusively lock the directories and all inodes
+ * involved. For a rename these are both directories, the source and the inode being replaced.
+ * Inside the core, all changes are part of a transaction. When e4_commit returns, everything
+ * done before it is on disk. */
 
 int e4_commit(struct e4_fs *fs);
-/* the same, and file data written before the call is on the medium too (write-through) */
+/* Like e4_commit, but also for file data written before the call. Used for write-through. */
 int e4_sync(struct e4_fs *fs);
-/* whether the commit interval passed with changes pending */
+/* Whether there are changes, and the commit interval has passed. */
 bool e4_commit_due(struct e4_fs *fs);
-/* whether changes wait for a commit, or for one that another thread is making */
+/* Whether there are changes waiting for a commit, including one that another thread is doing
+ * now. */
 bool e4_commit_pending(struct e4_fs *fs);
-/* empties the journal (the last transaction's home writes made durable) and releases the
- * clusters its transaction freed */
+/* Empties the journal, by making sure that the last transaction's home writes are on disk. This
+ * also releases the clusters freed by that transaction. */
 int e4_checkpoint(struct e4_fs *fs);
 bool e4_checkpoint_due(struct e4_fs *fs);
-/* freed clusters wait until their transaction can't be replayed; short of space, commit
- * and checkpoint (e4_release_frees) and try again */
+/* Freed clusters can't be reused while their transaction might be replayed. If there isn't
+ * enough space, this does a commit and a checkpoint, after which the caller can try again. */
 int e4_release_frees(struct e4_fs *fs);
-/* after an operation that ended with err: true if it ran out of space, and is to be tried again, once
- * (*tried), now that the freed clusters that waited can be had */
+/* Call this after an operation that returned err. Returns true if it ran out of space but there
+ * were freed clusters waiting, which can now be used. The caller should then try again. This
+ * only happens once, for which it uses *tried. */
 bool e4_retry_nospc(struct e4_fs *fs, int err, bool *tried);
-/* periodic work, about once a second: commits when due, MMP updates */
+/* Periodic work, to be called about once a second. Commits if it's time to, and updates the MMP
+ * block. */
 int e4_tick(struct e4_fs *fs);
-/* space promised to cached data that isn't allocated yet (delayed allocation), in clusters */
+/* Reserves space for cached data that hasn't been allocated yet (delayed allocation), in
+ * clusters. */
 int e4_reserve_clusters(struct e4_fs *fs, uint64_t clusters);
 void e4_unreserve_clusters(struct e4_fs *fs, uint64_t clusters);
-/* the volume label (up to 16 bytes), written to every superblock copy */
+/* Sets the volume label (up to 16 bytes) in all copies of the superblock. */
 int e4_set_label(struct e4_fs *fs, const char *label, unsigned len);
 
 /* ------------------------------------------------------------------------
@@ -155,10 +160,10 @@ struct e4_time {
     uint32_t nsec;
 };
 
-/* A snapshot of an inode's attributes (e4_getattr). */
+/* An inode's attributes at the time of the call (e4_getattr). */
 struct e4_attr {
     uint32_t ino;
-    uint16_t mode;          /* E4_S_IF* | permissions */
+    uint16_t mode;          /* E4_S_IF* and permissions */
     uint32_t uid, gid;
     uint32_t links;
     uint64_t size;
@@ -168,16 +173,17 @@ struct e4_attr {
     uint32_t projid;
     struct e4_time atime, mtime, ctime, crtime;
     bool has_crtime;
-    uint32_t rdev_major, rdev_minor;    /* character and block devices */
-    bool encrypted;         /* no access to contents or names */
-    uint32_t dos;           /* E4_DOS_KEPT and Windows' attributes, if the file has some of its own */
-    uint32_t reparse;       /* the tag of the reparse point that is kept in E4_XATTR_REPARSE, or 0 */
-    bool acl;               /* it may have a security descriptor in E4_XATTR_ACL */
+    uint32_t rdev_major, rdev_minor;    /* for character and block devices */
+    bool encrypted;         /* its contents and names can't be accessed */
+    uint32_t dos;           /* E4_DOS_KEPT plus the Windows attributes, if the file has any stored */
+    uint32_t reparse;       /* tag of the reparse point stored in E4_XATTR_REPARSE, or 0 */
+    bool acl;               /* might have a security descriptor in E4_XATTR_ACL */
 };
 
 int e4_iget(struct e4_fs *fs, uint32_t ino, struct e4_inode **out);
-/* the same for a number that somebody made up or remembers (opening by ID), not one that the file
- * system refers to: E4_ERR_NOENT if there's no such inode, which isn't corruption */
+/* Like e4_iget, but for a number that didn't come from the filesystem itself, such as when
+ * opening by ID. If there's no such inode this returns E4_ERR_NOENT, rather than treating it as
+ * corruption. */
 int e4_iget_id(struct e4_fs *fs, uint32_t ino, struct e4_inode **out);
 void e4_iref(struct e4_inode *inode);
 void e4_iput(struct e4_inode *inode);
@@ -197,82 +203,88 @@ enum { E4_MAP_HOLE = 0, E4_MAP_DATA = 1, E4_MAP_UNWRITTEN = 2 };
 
 struct e4_map {
     uint32_t lblk;      /* first logical block */
-    uint32_t len;       /* blocks */
-    uint64_t pblk;      /* first physical block (DATA, UNWRITTEN) */
+    uint32_t len;       /* length in blocks */
+    uint64_t pblk;      /* first physical block, for DATA and UNWRITTEN */
     int kind;
 };
 
-/* The mapping of lblk: the run of up to max blocks starting there with the same kind
- * (physically contiguous for DATA/UNWRITTEN). Holes extend to the next mapped block. */
+/* Returns the mapping of lblk, which covers up to max blocks of the same kind. For DATA and
+ * UNWRITTEN these are contiguous on disk. A hole extends up to the next mapped block. */
 int e4_bmap(struct e4_inode *inode, uint32_t lblk, uint32_t max, struct e4_map *out);
 
-/* Reads [off, off+len) clamped at the file size; holes and unwritten extents read as
- * zeros. *done gets the bytes read. Inline data is supported. */
+/* Reads [off, off + len), but not beyond the file's size. Holes and unwritten extents read as
+ * zeroes. *done is set to the number of bytes read. This also works for inline data. */
 int e4_read(struct e4_inode *inode, uint64_t off, void *buf, size_t len, size_t *done);
 
-/* Whether the file's data must be read through e4_read (inline data, or blocks replayed
- * from the journal only into memory) instead of mapping it with e4_bmap. */
+/* Returns true if the file has to be read using e4_read rather than by mapping it with e4_bmap.
+ * This is the case for inline data, and for blocks that were replayed from the journal in memory
+ * only. */
 bool e4_read_needs_core(struct e4_inode *inode);
 
-/* a new inode named name in dir: mode gives the type (regular, directory, symlink with
- * target, device with rdev, FIFO, socket) and permissions */
+/* Creates an inode called name in dir. mode gives its type and permissions. The type can be a
+ * regular file, directory, symlink (with target), device (with rdev), FIFO or socket. */
 struct e4_create_args {
     uint16_t mode;
     uint32_t uid, gid;
     uint32_t rdev_major, rdev_minor;
-    const char *target;     /* symlinks */
+    const char *target;     /* for symlinks */
     unsigned target_len;
 };
 int e4_create(struct e4_inode *dir, const char *name, unsigned len, const struct e4_create_args *a,
               struct e4_inode **out);
-/* another name for in (not a directory), replacing victim (NULL: none; not a directory) */
+/* Adds another name for in, which can't be a directory. This replaces victim, which can't be one
+ * either. victim is NULL if the name doesn't exist yet. */
 int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in, struct e4_inode *victim);
-/* removes the name of in from dir (an empty directory is removed); in is deleted with its
- * last name and reference */
+/* Removes the name of in from dir. Directories have to be empty. The inode is deleted once it
+ * has neither names nor references. */
 int e4_unlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in);
-/* moves oname of odir (the inode src) to nname of ndir, replacing victim (NULL: none;
- * a directory only by an empty directory) */
+/* Moves oname in odir, which is inode src, to nname in ndir. This replaces victim, or NULL if
+ * there's nothing to replace. A directory can only replace an empty directory. */
 #define E4_RENAME_NOREPLACE 1
 int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4_inode *src, struct e4_inode *ndir,
               const char *nname, unsigned nlen, struct e4_inode *victim, unsigned flags);
-/* turns the empty regular file in (named name in dir) into a symlink */
+/* Turns in, an empty regular file called name in dir, into a symlink. */
 int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in, const char *target,
                     unsigned tlen);
-/* writes data, allocating and growing the file; *done bytes written */
+/* Writes data, allocating blocks and extending the file as needed. *done is set to the number of
+ * bytes written. */
 int e4_write(struct e4_inode *inode, uint64_t off, const void *buf, size_t len, size_t *done);
 int e4_truncate(struct e4_inode *inode, uint64_t size);
-#define E4_FALLOC_KEEP_SIZE 1   /* allocate without growing the size */
-#define E4_FALLOC_PUNCH     2   /* free the range (keeps the size) */
-#define E4_FALLOC_ZERO      4   /* the range reads as zeros afterwards */
-#define E4_FALLOC_MAPPED    8   /* also in a block map, up to the file's size: zeros are written there. (Without
-                                 * KEEP_SIZE the size grows with them) */
+#define E4_FALLOC_KEEP_SIZE 1   /* allocate without changing the size */
+#define E4_FALLOC_PUNCH     2   /* free the range, without changing the size */
+#define E4_FALLOC_ZERO      4   /* make the range read as zeroes */
+/* Also allow this for block maps, by writing zeroes. This works up to the file's size, or without
+ * KEEP_SIZE also beyond it, in which case the file is extended. */
+#define E4_FALLOC_MAPPED    8
 int e4_fallocate(struct e4_inode *inode, uint64_t off, uint64_t len, unsigned mode);
-/* After a direct write into unwritten extents (which fallocate made, and which read as
- * zeros meanwhile) has reached the disk: [off, off+len) holds data now. Blocks of the
- * range that are holes or data already stay as they are. */
+/* Call this once a direct write to unwritten extents has reached the disk. These come from
+ * fallocate, and read as zeroes until then. This marks [off, off + len) as containing data. Any
+ * blocks in the range that are holes or data already stay as they are. */
 int e4_mark_written(struct e4_inode *inode, uint64_t off, uint64_t len);
 
-/* What the OS layer shows for an inode it has open, kept here for listings, which find it through the
- * inode they hold without looking up the open file. Plain stores and loads, no lock. */
+/* The sizes that the OS layer reports for an open inode. They're here so that directory listings
+ * can find them from the inode, without having to look up the open file. These are plain loads
+ * and stores without a lock. */
 struct e4_open_sizes {
-    int64_t size;       /* its cache may be ahead of the inode's own size; -1: nothing has it open */
-    uint64_t space;     /* where the space ends that is reserved for the file, 0: none is */
+    int64_t size;       /* can be larger than the inode's own size because of the cache, or -1 if it isn't open */
+    uint64_t space;     /* end of the space reserved for the file, or 0 if there isn't any */
 };
 
 void e4_set_open_size(struct e4_inode *inode, int64_t size);
 void e4_set_open_space(struct e4_inode *inode, uint64_t end);
 struct e4_open_sizes e4_open_sizes(struct e4_inode *inode);
 
-/* The attributes, the open sizes (as e4_open_sizes) and whether there may be xattrs of inode ino if
- * it is in the inode cache, under one lock and without a reference: false if it isn't there
- * (or is bad or being deleted), and the caller takes the e4_iget way. For listings. */
+/* For directory listings. If inode ino is in the cache, returns its attributes, its open sizes
+ * (see e4_open_sizes) and whether it might have xattrs. This takes a single lock and no
+ * reference. Returns false if the inode isn't cached, is bad or is being deleted, and the caller
+ * then has to use e4_iget. */
 bool e4_cached_attr(struct e4_fs *fs, uint32_t ino, struct e4_attr *a, struct e4_open_sizes *open, bool *xattrs);
 
 struct e4_setattr {
     unsigned mask;
-    uint16_t mode;          /* permission bits only */
+    uint16_t mode;          /* only the permission bits */
     uint32_t uid, gid, projid;
-    uint32_t flags;         /* user-changeable E4_*_FL */
+    uint32_t flags;         /* E4_*_FL that users can change */
     struct e4_time atime, mtime, ctime, crtime;
 };
 #define E4_SET_MODE   0x01
@@ -286,86 +298,96 @@ struct e4_setattr {
 #define E4_SET_PROJID 0x100
 int e4_setattr(struct e4_inode *inode, const struct e4_setattr *sa);
 
-/* symlink target (not NUL-terminated); E4_ERR_RANGE with *len set if size is too small */
+/* Returns the target of a symlink, which isn't null-terminated. If size is too small this
+ * returns E4_ERR_RANGE and sets *len. */
 int e4_readlink(struct e4_inode *inode, char *buf, size_t size, size_t *len);
 
 /* ------------------------------------------------------------------------
  * Directories
  * ------------------------------------------------------------------------ */
 
-/* Called for each entry: return 0 to go on, 1 to stop before this entry (it's returned
- * again when resuming from the last cookie), or a negative error. next is the cookie that
- * resumes after this entry. "." and ".." are included. */
+/* Called for each entry, including "." and "..". Returns 0 to continue, a negative error, or 1
+ * to stop before this entry. In the last case, the entry is returned again when resuming from
+ * the last cookie. next is the cookie for resuming after this entry. */
 typedef int (*e4_filldir)(void *ctx, const char *name, unsigned len, uint32_t ino, unsigned type,
                           uint64_t next);
 
-/* cookie 0 starts at the beginning; E4_COOKIE_EOF is returned as the next cookie of no
- * entry, it means the end */
+/* Use cookie 0 to start at the beginning. E4_COOKIE_EOF means the end, and is never the cookie
+ * of an entry. */
 #define E4_COOKIE_EOF UINT64_MAX
 int e4_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx);
-/* all entries, in the order that is the quickest (next means nothing); 1 if some of the directory
- * can't be read, after the entries that can */
+/* Returns all entries in whatever order is fastest, so next isn't meaningful. If part of the
+ * directory can't be read, this returns 1 after the entries that can be. */
 int e4_dir_scan(struct e4_inode *dir, e4_filldir fill, void *ctx);
 
-/* links.c: the names a file has, and the directories they are in. found is called under the directory's lock, and
- * returns 1 to end the search; so does cancelled (may be NULL), which is called between the directories */
+/* For finding a file's names and the directories they're in (links.c). found is called with the
+ * directory locked, and returns 1 to end the search. cancelled, which can be NULL, is called
+ * between directories and also returns 1 to end it. */
 struct e4_name_search {
     int (*found)(void *ctx, uint32_t dir, const char *name, unsigned len);
     bool (*cancelled)(void *ctx);
     void *ctx;
 };
-/* Looks in the hints first (inode numbers of directories; 0 is none), and in the whole volume only if names are
- * missing then. E4_ERR_NOENT: it has none; E4_ERR_BUSY: cancelled, after those that were found */
+/* Finds the names of a file. hints are the inode numbers of directories to search first, or 0
+ * for none. The rest of the volume is only searched if there are names missing after that.
+ * Returns E4_ERR_NOENT if the file has none, or E4_ERR_BUSY if the search was cancelled, in
+ * which case some names might have been found. */
 int e4_find_names(struct e4_inode *file, const uint32_t *hints, unsigned nhints, const struct e4_name_search *s);
-/* changes when a name is added to the directory: one that wasn't there still isn't if it's the same (dir
- * locked, and referenced in between) */
+/* Returns a number that changes whenever a name is added to the directory. If it's still the
+ * same, a name that didn't exist before still doesn't. The directory has to be locked, and there
+ * has to be a reference to it in between. */
 uint32_t e4_dir_names_added(struct e4_inode *dir);
 
-/* exact lookup (casefolded directories: by the casefolded name, like Linux) */
+/* Finds an exact name or, as on Linux, the casefolded name if the directory is casefolded. */
 int e4_lookup(struct e4_inode *dir, const char *name, unsigned len, uint32_t *ino, unsigned *type);
 
-/* whether the directory is casefolded (+F) */
+/* Whether the directory is casefolded (+F). */
 bool e4_dir_casefolded(struct e4_inode *dir);
 
 /* ------------------------------------------------------------------------
  * Extended attributes
  * ------------------------------------------------------------------------ */
 
-/* index: E4_XATTR_INDEX_*; name without the prefix */
+/* index is an E4_XATTR_INDEX_*, and name doesn't include the prefix. */
 typedef int (*e4_xattr_cb)(void *ctx, int index, const char *name, unsigned len, uint32_t value_size);
 bool e4_xattr_none(struct e4_inode *in);
 int e4_xattr_list(struct e4_inode *inode, e4_xattr_cb cb, void *ctx);
-/* E4_ERR_NODATA if missing; E4_ERR_RANGE (with *vlen) if size is too small; buf may be
- * NULL with size 0 to ask the size */
-/* sets (value != NULL) or removes an xattr */
+/* Returns E4_ERR_NODATA if the xattr doesn't exist, and E4_ERR_RANGE with *vlen set if size is
+ * too small. To find out the size, use a buf of NULL and a size of 0. */
+/* Sets an xattr, or removes it if value is NULL. */
 #define E4_XATTR_CREATE  1      /* fail if it exists */
-#define E4_XATTR_REPLACE 2      /* fail if it doesn't */
+#define E4_XATTR_REPLACE 2      /* fail if it doesn't exist */
 int e4_xattr_set(struct e4_inode *inode, int index, const char *name, unsigned len, const void *value, size_t vlen,
                  unsigned flags);
-/* gives an xattr another name, in one transaction. One that has that name already goes if it's empty or a single
- * byte (a stream without data), else: E4_ERR_EXIST */
+/* Renames an xattr in a single transaction. If one with the new name exists, it gets replaced if
+ * it's empty or only a single byte, i.e. a stream without data. Otherwise this returns
+ * E4_ERR_EXIST. */
 int e4_xattr_rename(struct e4_inode *inode, int index, const char *name, unsigned len, const char *to, unsigned to_len);
 int e4_xattr_get(struct e4_inode *inode, int index, const char *name, unsigned len, void *buf, size_t size,
                  size_t *vlen);
 
-/* Windows' attributes (hidden, system, ...), which ext4 has no place for: Samba's extended attribute
- * user.DOSATTRIB keeps them, as text ("0x22"), or trusted.DOSATTRIB for links, which can't have the other for Linux. Changing them needs the inode's lock exclusively;
- * dos without E4_DOS_KEPT: the file has none of its own any more. */
+/* For Windows attributes that ext4 has no equivalent for, such as hidden and system. We store
+ * them as Samba does, as text ("0x22") in the xattr user.DOSATTRIB. For symlinks we use
+ * trusted.DOSATTRIB, as Linux doesn't allow user xattrs on those. To change them you need to
+ * hold the inode's lock exclusively. Setting dos without E4_DOS_KEPT removes them from the file. */
 #define E4_DOS_KEPT 0x80000000u
 int e4_dos_set(struct e4_inode *inode, uint32_t dos);
 
-/* A file's or directory's reparse point (junctions, ...), whole and as Windows has it, is in this attribute of
- * E4_XATTR_INDEX_USER, as Samba keeps it: use e4_xattr_get and e4_xattr_set. (What Linux has an inode type for is
- * one of that type.) */
+/* A file or directory's reparse point (junctions etc.) in Windows' format is stored in this
+ * xattr, with an index of E4_XATTR_INDEX_USER. This is the same as Samba. Use e4_xattr_get and
+ * e4_xattr_set for it. If Linux has an inode type for something, such as symlinks, we use that
+ * instead. */
 #define E4_XATTR_REPARSE "SmbReparse"
 #define E4_REPARSE_MAX 16384
 
-/* A file's object ID for Windows, 64 bytes as FSCTL_GET_OBJECT_ID gives them. Nobody else has a name for this. */
+/* A file's object ID on Windows, i.e. the 64 bytes returned by FSCTL_GET_OBJECT_ID. There's no
+ * established name for this. */
 #define E4_XATTR_OBJECT_ID "WindowsObjectId"
 
-/* Windows' security descriptor, in this attribute of E4_XATTR_INDEX_SECURITY, as Samba keeps it. In front of the
- * descriptor is what NDR has there for version 1 of Samba's format: the version, the union's tag (the version again)
- * and a pointer that isn't NULL. */
+/* The Windows security descriptor is stored in this xattr, with an index of
+ * E4_XATTR_INDEX_SECURITY. This is the same as Samba. The descriptor is preceded by the NDR
+ * header of version 1 of Samba's format: the version, the union's tag (again the version) and a
+ * pointer that isn't null. */
 #define E4_XATTR_ACL "NTACL"
 #define E4_ACL_HEADER { 1, 0, 1, 0, 0, 0, 2, 0 }
 
@@ -373,13 +395,15 @@ int e4_dos_set(struct e4_inode *inode, uint32_t dos);
  * Names (name.c): the name policy shared with the FSD
  * ------------------------------------------------------------------------ */
 
-/* Converts an ext4 name to UTF-16 (invalid bytes → U+DC80+b, forbidden characters →
- * U+F000+c). Returns the number of UTF-16 units, or E4_ERR_RANGE if out is too small. */
+/* Converts an ext4 name to UTF-16. Invalid bytes become U+DC80+b, and forbidden characters
+ * U+F000+c. Returns the length in UTF-16 units, or E4_ERR_RANGE if out is too small. */
 int e4_name_to_utf16(const char *name, unsigned len, uint16_t *out, unsigned out_len);
-/* The reverse; E4_ERR_INVAL for names ext4 can't store ("." / ".." / '/' / NUL / bad
- * surrogates), E4_ERR_NAMETOOLONG over 255 bytes. Returns the length in bytes. */
+/* Does the opposite. Returns the length in bytes, E4_ERR_NAMETOOLONG for more than 255 bytes, or
+ * E4_ERR_INVAL if ext4 can't store the name. This is the case for ".", "..", slashes, nulls and
+ * invalid surrogates. */
 int e4_name_from_utf16(const uint16_t *name, unsigned len, char *out, unsigned out_len);
-/* whether no character of the name is one that Windows forbids in names (as itself: as U+F0xx they're fine) */
+/* Returns true if the name has none of the characters forbidden by Windows. Their U+F0xx
+ * equivalents are okay. */
 bool e4_name_allowed(const uint16_t *name, unsigned len);
 
 #endif

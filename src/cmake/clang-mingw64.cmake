@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Dénes Tornyi
 #
-# Clang targeting MinGW-w64 (x86-64), with MinGW-w64's headers, import libraries and linker.
-# Clang, unlike GCC, compiles structured exception handling (__try/__except/__finally),
-# which a file system driver needs.
+# Uses Clang to target MinGW-w64 (x86-64), with the headers, import libraries and linker of
+# MinGW-w64. A filesystem driver needs structured exception handling (__try, __except and
+# __finally), which Clang supports and GCC doesn't.
 
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
@@ -22,7 +22,8 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 
-# The driver links without a C library (-nostdlib); only libgcc's helpers, from MinGW's GCC.
+# The driver doesn't use a C library (-nostdlib), only the helper functions in libgcc from MinGW's
+# GCC.
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 execute_process(COMMAND ${MINGW_TRIPLE}-gcc -print-libgcc-file-name OUTPUT_VARIABLE MINGW_LIBGCC OUTPUT_STRIP_TRAILING_WHITESPACE)
 get_filename_component(MINGW_LIBGCC_DIR "${MINGW_LIBGCC}" DIRECTORY)

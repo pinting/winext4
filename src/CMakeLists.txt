@@ -12,7 +12,8 @@ endif()
 set(CMAKE_C_STANDARD 11)
 
 # --------------------------------------
-# The ext4 core (portable; also built on the host by volume-drivers's unit tests and fuzzers)
+# The ext4 core. This is portable, and the unit tests and fuzzers in volume-drivers also build it on
+# the host.
 
 set(CORE_SRC
     core/crc.c core/csum.c core/util.c core/bcache.c core/super.c core/inode.c core/extents.c
@@ -57,7 +58,7 @@ add_library(winext4 SHARED
 
 set_target_properties(winext4 PROPERTIES PREFIX "" SUFFIX ".sys")
 
-# imports MinGW's ntoskrnl import library lacks
+# imports that are missing from MinGW's ntoskrnl import library
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/libntoskrnl_extra.a
     COMMAND x86_64-w64-mingw32-dlltool -d ${CMAKE_CURRENT_SOURCE_DIR}/driver/ntoskrnl_extra.def
             -l ${CMAKE_CURRENT_BINARY_DIR}/libntoskrnl_extra.a
@@ -67,11 +68,12 @@ add_dependencies(winext4 ntoskrnl_extra)
 target_include_directories(winext4 PRIVATE core driver include ${CMAKE_SYSROOT}/include/ddk)
 target_compile_definitions(winext4 PRIVATE _KERNEL_MODE NTDDI_VERSION=0x0A000000 _WIN32_WINNT=0x0A00
     WINEXT4_VERSION="${PROJECT_VERSION}" E4_KERNEL
-    # wdm.h defines these again as static inline functions, which clang then emits globally
+    # wdm.h defines these again as static inline functions, for which clang then emits global
+    # symbols
     __INTRINSIC_DEFINED_InterlockedBitTestAndSet __INTRINSIC_DEFINED_InterlockedBitTestAndReset)
-# -fms-extensions: __try/__except/__finally. -mllvm -trap-unreachable: keeps an __except
-# label after a noreturn call out of the enclosing __finally range. -fasync-exceptions:
-# faults of instructions inside a __try body are caught too.
+# -fms-extensions is for __try, __except and __finally. -mllvm -trap-unreachable prevents an
+# __except label following a noreturn call from ending up in the range of the enclosing __finally.
+# -fasync-exceptions makes sure that faults from any instruction in a __try body are caught.
 target_compile_options(winext4 PRIVATE -fgnu89-inline -fms-extensions -mllvm -trap-unreachable -Xclang -fasync-exceptions
     -Wall -Wextra -Werror=implicit-function-declaration -Werror=incompatible-pointer-types
     -Werror=int-conversion -Werror=return-type

@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Extended attributes (Linux fs/ext4/xattr.c, Andreas Gruenbacher's format): in the
- * inode after i_extra_isize, in one xattr block (possibly shared), and values in EA
- * inodes (ea_inode). Reading. */
+ * Extended attributes, in the format of Linux fs/ext4/xattr.c by Andreas Gruenbacher. They can
+ * be in the inode after i_extra_isize, in a separate block that may be shared by several inodes,
+ * and large values can be in inodes of their own (ea_inode). This part is for reading them. */
 
 #include "e4_int.h"
 
@@ -11,10 +11,10 @@ struct xregion {
     const uint8_t *first;   /* first entry */
     const uint8_t *end;     /* end of the region */
     const uint8_t *vbase;   /* value offsets are relative to this */
-    const uint8_t *vmin;    /* values start no earlier (after the entries) */
+    const uint8_t *vmin;    /* the lowest possible value offset, i.e. the end of the entries */
 };
 
-/* checks the entries of a region; sets vmin past the terminator */
+/* Checks the entries of a region, and sets vmin to the end of the terminator. */
 static int check_region(struct e4_inode *in, struct xregion *r) {
     const uint8_t *p = r->first;
     while (p + 4 <= r->end && e4_le32(p) != 0) {
@@ -41,7 +41,7 @@ static int check_region(struct e4_inode *in, struct xregion *r) {
     return 0;
 }
 
-/* the in-inode region; false if the inode has none */
+/* Returns the region inside the inode, or false if it doesn't have one. */
 static bool ibody(struct e4_inode *in, struct xregion *r) {
     struct e4_fs *fs = in->fs;
     uint32_t start = E4_GOOD_OLD_INODE_SIZE + in->extra_isize;
@@ -55,7 +55,7 @@ static bool ibody(struct e4_inode *in, struct xregion *r) {
     return true;
 }
 
-/* reads and checks the xattr block; *bp referenced on success */
+/* Reads and checks the xattr block. On success the caller holds a reference to *bp. */
 static int xblock(struct e4_inode *in, struct e4_buf **bp, struct xregion *r) {
     struct e4_fs *fs = in->fs;
     struct e4_buf *b;
@@ -64,7 +64,7 @@ static int xblock(struct e4_inode *in, struct e4_buf **bp, struct xregion *r) {
         return err;
     const struct e4_xattr_header *h = (const void *)b->data;
     if (!(e4_buf_flags(b) & E4_BUF_VERIFIED)) {
-        /* (another inode's release_block may be changing the count and the checksum) */
+        /* release_block might be changing the count and checksum for another inode */
         e4_os_mutex_lock(fs->xattr_lock);
         if (h->h_magic != E4_XATTR_MAGIC || h->h_blocks != 1)
             err = e4_corrupt(fs, "xattr block header", in->file_acl);
@@ -137,9 +137,9 @@ static int list_one(void *ctx, struct e4_inode *in, const struct xregion *r, con
     return lc->cb(lc->ctx, e->e_name_index, e->e_name, e->e_name_len, e->e_value_size);
 }
 
-/* true if the inode certainly has no extended attributes: no xattr block and no entry in
- * the inode body. Needs no lock (a racing setxattr may or may not be seen, as with any
- * query that ran a moment earlier): listings use it to skip the locked walk. */
+/* Returns true if the inode definitely has no xattrs, i.e. it has no xattr block and no entries
+ * in the inode itself. This doesn't need a lock. We might or might not see a change made at the
+ * same time, but that's true of any query. Directory listings use this to avoid taking the lock. */
 bool e4_xattr_none(struct e4_inode *in) {
     struct xregion r;
     return !in->file_acl && (!ibody(in, &r) || r.first + 4 > r.end || e4_le32(r.first) == 0);
@@ -161,7 +161,7 @@ struct get_ctx {
     int result;
 };
 
-/* reads an EA inode's value */
+/* Reads the value stored in an EA inode. */
 static int ea_inode_read(struct e4_inode *parent, uint32_t ino, uint32_t size, void *buf) {
     struct e4_inode *ea;
     size_t done;
@@ -196,7 +196,7 @@ static int get_one(void *ctx, struct e4_inode *in, const struct xregion *r, cons
         e4_memcpy(g->buf, r->vbase + e->e_value_offs, e->e_value_size);
         g->result = 0;
     }
-    return 1; /* found: stop */
+    return 1; /* found it, so stop */
 }
 
 int e4_xattr_get_int(struct e4_inode *in, int index, const char *name, unsigned len, void *buf, size_t size,
@@ -215,7 +215,7 @@ int e4_xattr_get(struct e4_inode *in, int index, const char *name, unsigned len,
 }
 
 /* ------------------------------------------------------------------------
- * Inline data: the first 60 bytes in i_block, the rest in the system.data xattr
+ * Inline data: the first 60 bytes are in i_block, and the rest is in the system.data xattr
  * ------------------------------------------------------------------------ */
 
 static int find_inline(struct e4_inode *in, const uint8_t **val, uint32_t *vsize) {
@@ -273,22 +273,24 @@ int e4_inline_read(struct e4_inode *in, uint32_t off, void *buf, uint32_t len) {
 }
 
 /* ------------------------------------------------------------------------
- * Writing. An inode's xattrs are read into a list, changed, and laid out again: in the
- * inode first (system.data always there), the rest in an xattr block sorted like Linux
- * sorts them, values too large for a block in EA inodes (ea_inode). A block shared with
- * other inodes (h_refcount > 1) is never changed: the inode gets a new one. Hashes as
- * Linux's ext4_xattr_hash_entry and ext4_xattr_rehash.
+ * Writing
+ *
+ * To change an inode's xattrs, we read them into a list, modify the list and lay them out again.
+ * As many as possible go into the inode, always including system.data. The rest goes into an
+ * xattr block, sorted the same way as on Linux, and values too large for that go into EA inodes.
+ * We never change a block shared with other inodes (h_refcount > 1), but give the inode a new
+ * one instead. The hashes are those of ext4_xattr_hash_entry and ext4_xattr_rehash in Linux.
  * ------------------------------------------------------------------------ */
 
 struct xa {
     uint8_t index, nlen;
     char name[255];
     uint32_t vsize;
-    uint8_t *value;     /* NULL: in an EA inode */
+    uint8_t *value;     /* NULL if it's in an EA inode */
     uint32_t inum;
-    uint32_t hash;      /* e_hash as read (EA inode entries keep theirs) */
+    uint32_t hash;      /* e_hash as read from disk, which entries with EA inodes keep */
     bool from_block;
-    bool fresh;         /* this write took a reference to inum: given back if it fails */
+    bool fresh;         /* this write took a reference to inum, which has to be dropped if it fails */
 };
 
 struct xlist {
@@ -369,7 +371,7 @@ static uint32_t entry_bytes(const struct xa *x) {
     return E4_XATTR_ENTRY_SIZE(x->nlen) + (x->inum ? 0 : E4_XATTR_PAD(x->vsize));
 }
 
-/* Linux's block entry order: index, name length, name */
+/* Compares in the order that Linux uses for entries in a block: index, name length, name. */
 static int xa_cmp(const struct xa *a, const struct xa *b) {
     if (a->index != b->index)
         return a->index - b->index;
@@ -378,8 +380,8 @@ static int xa_cmp(const struct xa *a, const struct xa *b) {
     return e4_memcmp(a->name, b->name, a->nlen);
 }
 
-/* writes entries into a region: entries from first, values from end down (offsets from
- * vbase); returns the bytes left or -1 */
+/* Writes entries to a region. Entries start at first, and values are added from end downwards,
+ * with offsets relative to vbase. Returns the number of bytes left, or -1 if they don't fit. */
 static void lay_out(struct e4_fs *fs, uint8_t *first, uint8_t *end, uint8_t *vbase, struct xa **v, unsigned n,
                     bool block) {
     (void)fs;
@@ -413,7 +415,7 @@ static void lay_out(struct e4_fs *fs, uint8_t *first, uint8_t *end, uint8_t *vba
 
 static uint32_t ea_ref_get(struct e4_inode *ea) {
     struct e4_inode_raw *r = e4_raw(ea);
-    return r->i_version_lo; /* the high half (i_ctime) is 0 below 2^32 references */
+    return r->i_version_lo; /* The high half (i_ctime) is 0 for less than 2^32 references. */
 }
 
 static void ea_ref_set(struct e4_inode *ea, uint64_t ref) {
@@ -422,7 +424,8 @@ static void ea_ref_set(struct e4_inode *ea, uint64_t ref) {
     r->i_version_lo = (uint32_t)ref;
 }
 
-/* drops one reference to an EA inode; frees it at zero (inside the handle); xattr_lock held */
+/* Drops a reference to an EA inode, and frees it if this was the last one. Called with an open
+ * handle and xattr_lock held. */
 static int ea_inode_put(struct e4_tx *h, struct e4_inode *parent, uint32_t ino) {
     struct e4_inode *ea;
     int err = e4_iget(parent->fs, ino, &ea);
@@ -439,7 +442,8 @@ static int ea_inode_put(struct e4_tx *h, struct e4_inode *parent, uint32_t ino) 
         e4_iput(ea);
         return err;
     }
-    /* the last reference: free its blocks and number now (small values: one handle) */
+    /* This was the last reference, so free its blocks and number now. Values are small, so one
+     * handle is enough. */
     uint32_t budget = 1u << 20;
     if (ea->flags & E4_EXTENTS_FL)
         err = e4_ext_remove(h, ea, 0, UINT32_MAX, &budget);
@@ -454,7 +458,7 @@ static int ea_inode_put(struct e4_tx *h, struct e4_inode *parent, uint32_t ino) 
         e4_os_now(&s, &ns);
         e4_raw(ea)->i_dtime = (uint32_t)s;
         ea->size = 0;
-        ea->dying = true; /* iput must not evict it again */
+        ea->dying = true; /* stops iput from freeing it again */
         err = e4_inode_write(h, ea);
     }
     if (!err) {
@@ -487,7 +491,7 @@ static int ea_inode_get(struct e4_tx *h, struct e4_inode *parent, uint32_t ino) 
     return err;
 }
 
-/* a new EA inode holding value (Linux: ext4_xattr_inode_create) */
+/* Creates an EA inode containing value, like ext4_xattr_inode_create in Linux. */
 static int ea_inode_new(struct e4_tx *h, struct e4_inode *parent, const uint8_t *value, uint32_t vsize, uint32_t *ino,
                         uint32_t *hash) {
     struct e4_fs *fs = parent->fs;
@@ -495,7 +499,7 @@ static int ea_inode_new(struct e4_tx *h, struct e4_inode *parent, const uint8_t 
     int err = e4_inode_new(h, NULL, E4_S_IFREG | 0600, e4_inode_uid(parent), e4_inode_gid(parent), NULL, &ea);
     if (err)
         return err;
-    e4_quota_charge(ea, 0, -1); /* EA inodes are charged to their users instead */
+    e4_quota_charge(ea, 0, -1); /* EA inodes count towards the quota of the inodes using them */
     ea->flags = (ea->flags & E4_EXTENTS_FL) | E4_EA_INODE_FL;
     e4_raw(ea)->i_links_count = 1;
     uint32_t bs = fs->block_size;
@@ -530,7 +534,8 @@ static int ea_inode_new(struct e4_tx *h, struct e4_inode *parent, const uint8_t 
     return 0;
 }
 
-/* the block's reference: decrement a shared one, free one of ours */
+/* Drops the inode's reference to its xattr block, which frees the block if nobody else is using
+ * it. */
 static int release_block_locked(struct e4_tx *h, struct e4_inode *in, uint64_t blk) {
     struct e4_fs *fs = in->fs;
     struct e4_buf *b;
@@ -548,14 +553,14 @@ static int release_block_locked(struct e4_tx *h, struct e4_inode *in, uint64_t b
             xh->h_checksum = e4_csum_xattr_block(fs, blk, b->data);
         err = e4_tx_dirty(h, b);
         e4_brelse(b);
-        /* this inode no longer pays for it */
+        /* the block no longer counts towards this inode's size */
         uint64_t sect = (uint64_t)fs->block_size << fs->cluster_bits >> 9;
         uint64_t cur = e4_inode_iblocks(in);
         e4_inode_set_iblocks(in, cur > sect ? cur - sect : 0);
         e4_quota_charge(in, -(int64_t)(sect << 9), 0);
         return err;
     }
-    /* EA inodes referenced only from this block */
+    /* Drop the references to EA inodes that only this block had. */
     struct xregion r = {b->data + sizeof(*xh), b->data + fs->block_size, b->data, NULL};
     err = check_region(in, &r);
     for (const uint8_t *p = r.first; !err && e4_le32(p) != 0;) {
@@ -577,20 +582,20 @@ static int release_block(struct e4_tx *h, struct e4_inode *in, uint64_t blk) {
     return err;
 }
 
-/* iv, bv: room for l->n + 1 pointers each */
+/* iv and bv need room for l->n + 1 pointers each. */
 static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uint64_t old_block, bool old_shared,
                       struct xa **iv, struct xa **bv) {
     struct e4_fs *fs = in->fs;
     uint32_t istart = E4_GOOD_OLD_INODE_SIZE + in->extra_isize;
     bool has_ibody = fs->inode_size > E4_GOOD_OLD_INODE_SIZE && istart + 8 <= fs->inode_size;
-    uint32_t iroom = has_ibody ? fs->inode_size - istart - 4 - 4 : 0; /* magic, terminator */
+    uint32_t iroom = has_ibody ? fs->inode_size - istart - 4 - 4 : 0; /* minus the magic number and terminator */
     uint32_t broom = fs->block_size - sizeof(struct e4_xattr_header) - 4;
     struct e4_buf *b = NULL;
     uint64_t blk = 0;
     unsigned ni = 0, nb = 0;
     int err = 0;
 
-    /* system.data first, into the inode */
+    /* system.data goes into the inode first */
     uint32_t iused = 0, bused = 0;
     for (int pass = 0; pass < 2; pass++)
         for (unsigned i = 0; i < l->n; i++) {
@@ -609,7 +614,7 @@ static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uin
         }
     for (unsigned i = 0; i < nb; i++)
         bused += entry_bytes(bv[i]);
-    /* too much for the block: the largest values move to EA inodes */
+    /* If it doesn't fit in the block, move the largest values to EA inodes. */
     while (bused > broom) {
         struct xa *big = NULL;
         for (unsigned i = 0; i < nb; i++)
@@ -630,7 +635,7 @@ static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uin
         e4_os_free(big->value);
         big->value = NULL;
     }
-    /* sort the block's entries */
+    /* sort the entries in the block */
     for (unsigned i = 1; i < nb; i++) {
         struct xa *t = bv[i];
         unsigned j = i;
@@ -641,7 +646,8 @@ static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uin
         bv[j] = t;
     }
 
-    /* the block, before anything changes: what can't be written is refused whole */
+    /* Check the block before changing anything, so that a list we can't write is refused as a
+     * whole. */
     if (nb) {
         if (old_block && !old_shared) {
             blk = old_block;
@@ -663,7 +669,7 @@ static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uin
         }
     }
 
-    /* the inode's region */
+    /* write the region in the inode */
     if (has_ibody) {
         uint8_t *start = in->raw + istart;
         e4_memset(start, 0, fs->inode_size - istart);
@@ -673,7 +679,7 @@ static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uin
             lay_out(fs, start + 4, in->raw + fs->inode_size, start + 4, iv, ni, false);
         }
     }
-    /* the block */
+    /* write the block */
     if (nb) {
         e4_memset(b->data, 0, fs->block_size);
         struct e4_xattr_header *xh = (void *)b->data;
@@ -701,7 +707,7 @@ static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uin
             goto out;
     }
     for (unsigned i = 0; i < l->n; i++)
-        l->a[i].fresh = false; /* in use from here on */
+        l->a[i].fresh = false; /* from here on it's in use */
     if (old_block && (old_shared || !nb))
         err = old_shared ? release_block(h, in, old_block) : e4_free_blocks(h, in, old_block, 1);
     if (!err) {
@@ -722,9 +728,9 @@ out:
     return err;
 }
 
-/* what an inode pays for the values of its entries that live in EA inodes, in 512-byte
- * sectors: like Linux (ext4_xattr_inode_alloc_quota) and e2fsck, the value's size in
- * clusters goes into the parent's i_blocks too */
+/* Returns what an inode is charged for values in EA inodes, in 512-byte sectors. As in Linux
+ * (ext4_xattr_inode_alloc_quota) and e2fsck, the size of each value in clusters also counts
+ * towards the parent's i_blocks. */
 static int64_t ea_charge(struct e4_fs *fs, const struct xlist *l, int64_t *refs) {
     int64_t sect = 0;
     uint64_t csize = (uint64_t)fs->block_size << fs->cluster_bits;
@@ -748,14 +754,14 @@ int64_t e4_xattr_ea_inode_refs(struct e4_inode *in) {
     return refs;
 }
 
-/* a change to an inode's attributes, worked out (and its memory got) before a transaction
- * changes anything: e4_xattr_change_new, then e4_xattr_change_apply while the inode's
- * attributes are as they were, then e4_xattr_change_free */
+/* A change to an inode's xattrs. e4_xattr_change_new works it out and allocates all the memory
+ * it needs, before a transaction changes anything. e4_xattr_change_apply then applies it,
+ * provided that the inode's xattrs haven't changed since. e4_xattr_change_free frees it. */
 struct e4_xattr_change {
     struct xlist l;
-    struct xa **iv, **bv; /* write_list's */
+    struct xa **iv, **bv; /* for write_list */
     int64_t old_charge, old_refs;
-    uint32_t drop_inum;   /* the old value's EA inode */
+    uint32_t drop_inum;   /* the EA inode containing the old value */
     bool drop_from_block;
 };
 
@@ -768,7 +774,7 @@ void e4_xattr_change_free(struct e4_xattr_change *c) {
     e4_os_free(c);
 }
 
-/* the attributes as they are, to be changed */
+/* Reads the current xattrs, as the basis for a change. */
 static int change_begin(struct e4_inode *in, struct e4_xattr_change **out) {
     struct e4_xattr_change *c = e4_os_zalloc(sizeof(*c));
     int err;
@@ -783,7 +789,7 @@ static int change_begin(struct e4_inode *in, struct e4_xattr_change **out) {
     return 0;
 }
 
-/* the memory to lay the changed list out with */
+/* Allocates the memory for laying out the changed list. */
 static int change_ready(struct e4_xattr_change *c) {
     c->iv = e4_os_alloc((c->l.n + 1) * sizeof(*c->iv));
     c->bv = e4_os_alloc((c->l.n + 1) * sizeof(*c->bv));
@@ -803,7 +809,8 @@ static void xlist_drop(struct xlist *l, int at) {
     l->n--;
 }
 
-/* the entry gets a value of its own (its EA inode's reference, if it has one, is given back when the change is applied) */
+/* Gives the entry a value of its own. If it was using an EA inode, its reference gets dropped
+ * when the change is applied. */
 static int give_value(struct e4_xattr_change *c, struct xa *x, const void *value, size_t vlen) {
     uint8_t *copy = e4_os_alloc(vlen ? vlen : 1);
 
@@ -869,7 +876,7 @@ int e4_xattr_change_new(struct e4_inode *in, int index, const char *name, unsign
     return err;
 }
 
-/* name becomes to, in place of an attribute without a value of that name if there is one */
+/* Renames an attribute to to. This replaces an attribute with that name if it has no value. */
 static int change_name(struct e4_inode *in, int index, const char *name, unsigned len, const char *to, unsigned to_len,
                        struct e4_xattr_change **out) {
     struct e4_xattr_change *c;
@@ -895,7 +902,8 @@ static int change_name(struct e4_inode *in, int index, const char *name, unsigne
         goto fail;
     x = &c->l.a[at];
     if (x->inum) {
-        /* (an entry's hash has its name in it, and is only worked out for a value that is at hand) */
+        /* The hash of an entry includes its name, and we can only calculate it if we have the
+         * value. */
         uint8_t *value = e4_os_alloc(x->vsize ? x->vsize : 1);
 
         err = value ? ea_inode_read(in, x->inum, x->vsize, value) : E4_ERR_NOMEM;
@@ -934,11 +942,11 @@ int e4_xattr_change_apply(struct e4_tx *h, struct e4_inode *in, struct e4_xattr_
         e4_brelse(b);
     }
     bool drop_ours = !(shared && c->drop_from_block);
-    /* entries copied out of a shared block take their own EA inode references */
+    /* Entries copied out of a shared block need their own references to their EA inodes. */
     for (unsigned i = 0; shared && i < l->n && !err; i++)
         if (l->a[i].inum && l->a[i].from_block) {
             err = ea_inode_get(h, in, l->a[i].inum);
-            l->a[i].fresh = !err; /* given back if the block can't be written */
+            l->a[i].fresh = !err; /* dropped again if the block can't be written */
         }
     bool got_all = !err;
     if (!err)
@@ -946,8 +954,8 @@ int e4_xattr_change_apply(struct e4_tx *h, struct e4_inode *in, struct e4_xattr_
     for (unsigned i = 0; !got_all && i < l->n; i++)
         if (l->a[i].fresh)
             ea_inode_put_locked(h, in, l->a[i].inum);
-    /* the old value's EA inode, if this inode's copy pointed at one (a shared block kept
-     * its own reference) */
+    /* Drop the reference to the old value's EA inode, if this inode's copy had one. If the block
+     * was shared it keeps its own reference. */
     if (!err && c->drop_inum && drop_ours)
         err = ea_inode_put_locked(h, in, c->drop_inum);
     int64_t new_refs, diff = ea_charge(fs, l, &new_refs) - c->old_charge;
@@ -960,7 +968,7 @@ int e4_xattr_change_apply(struct e4_tx *h, struct e4_inode *in, struct e4_xattr_
     return err;
 }
 
-/* a change in a transaction of its own */
+/* Applies a change in its own transaction. */
 static int commit_change(struct e4_inode *in, struct e4_xattr_change *c) {
     struct e4_tx h;
     int err = e4_tx_begin(in->fs, 16, &h);
@@ -985,7 +993,7 @@ static int may_change(struct e4_inode *in, int index, const char *name, unsigned
     if (in->flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
         return E4_ERR_PERM;
     if (index == E4_XATTR_INDEX_SYSTEM && len == 4 && !e4_memcmp(name, "data", 4))
-        return E4_ERR_PERM; /* inline data is the core's */
+        return E4_ERR_PERM; /* inline data is only for the core to change */
     return index == E4_XATTR_INDEX_ENCRYPTION ? E4_ERR_PERM : 0;
 }
 
@@ -1037,8 +1045,8 @@ int e4_xattr_rename(struct e4_inode *in, int index, const char *name, unsigned l
 static const char dos_name[] = "DOSATTRIB";
 #define DOS_NAME_LEN (sizeof(dos_name) - 1)
 
-/* "0x" and up to eight hexadecimal digits, perhaps with a zero at the end; 0 if it's something else (newer
- * versions of Samba have a binary format) */
+/* Parses "0x" followed by up to eight hexadecimal digits, optionally with a terminating null.
+ * Returns 0 for anything else, as newer versions of Samba use a binary format. */
 static uint32_t parse_dos(const uint8_t *text, uint32_t len) {
     uint32_t value = 0;
 
@@ -1061,7 +1069,7 @@ static uint32_t parse_dos(const uint8_t *text, uint32_t len) {
 
 struct windows_values {
     uint32_t dos, reparse;
-    bool elsewhere;             /* the reparse point is in an inode of its own */
+    bool elsewhere;             /* the reparse point is in a separate inode */
     bool acl;
 };
 
@@ -1078,7 +1086,7 @@ static int find_windows(void *ctx, struct e4_inode *in, const struct xregion *r,
     const uint8_t *value = r->vbase + e->e_value_offs;
 
     if (is_called(e, dos_index(in), dos_name, DOS_NAME_LEN)) {
-        if (!e->e_value_inum)   /* (nobody puts ten bytes in an inode of their own) */
+        if (!e->e_value_inum)   /* nobody would use a separate inode for ten bytes */
             v->dos = parse_dos(value, e->e_value_size);
     } else if (is_called(e, E4_XATTR_INDEX_USER, E4_XATTR_REPARSE, sizeof(E4_XATTR_REPARSE) - 1) && e->e_value_size >= 8) {
         if (e->e_value_inum)
@@ -1096,7 +1104,8 @@ static int find_windows(void *ctx, struct e4_inode *in, const struct xregion *r,
 void e4_windows_load(struct e4_inode *in) {
     struct windows_values v = {0};
 
-    /* (what can't be read has none: whoever asks for its xattrs hears of the error) */
+    /* If the xattrs can't be read, treat this as having none. The error is returned to anybody
+     * who asks for them. */
     if (!e4_xattr_none(in))
         walk(in, find_windows, &v);
     if (v.elsewhere) {
@@ -1134,8 +1143,8 @@ int e4_dos_set(struct e4_inode *in, uint32_t dos) {
 int e4_xattr_delete_inode(struct e4_tx *h, struct e4_inode *in) {
     struct xregion r;
     int err = 0;
-    /* the quota in pays for its EA inodes' values (its own blocks go back as they are
-     * freed) */
+    /* Return the quota charged for values in EA inodes. The inode's own blocks are returned as
+     * they're freed. */
     if (in->fs->quota_on && (in->fs->incompat & E4_INCOMPAT_EA_INODE)) {
         struct xlist l = {0};
         int64_t refs = 0, sect = 0;

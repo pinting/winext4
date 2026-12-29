@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Basic types for the core: only freestanding headers (the kernel build has no C library). */
+ * Basic types for the core. This only uses freestanding headers, as there's no C library in the
+ * kernel. */
 #ifndef E4_TYPES_H
 #define E4_TYPES_H
 
@@ -10,7 +11,8 @@
 #include <stdbool.h>
 #include <stdarg.h>
 
-/* the compiler expands these inline or calls the kernel's / C library's exports */
+/* the compiler either inlines these, or calls the versions exported by the kernel or the C
+ * library */
 #define e4_memcpy  __builtin_memcpy
 #define e4_memmove __builtin_memmove
 #define e4_memset  __builtin_memset

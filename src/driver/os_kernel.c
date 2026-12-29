@@ -1,20 +1,20 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The core's OS interface in the kernel: pool memory, ERESOURCE locks, block I/O with
- * IRPs sent to the volume device. The I/O completes through a completion routine and an
- * event, so it doesn't depend on APC delivery (it works with normal kernel APCs
- * disabled, as they are while an ERESOURCE is held). */
+ * The kernel implementation of the core's OS interface: memory from the pool, locks based on
+ * ERESOURCEs, and block I/O using IRPs sent to the volume's device. We wait for I/O using a
+ * completion routine and an event. This doesn't rely on APCs, so it also works while normal
+ * kernel APCs are disabled, as they are when holding an ERESOURCE. */
 
 #include "winext4.h"
 #include "e4.h"
 
-/* Memory the system is short of for a moment doesn't fail a file operation half way, or (in
- * the journal) make the volume read-only: device reads and above all writes are tried
- * again for a while (small allocations: e4_alloc). */
+/* If the system is briefly low on memory, this shouldn't make a file operation fail halfway
+ * through, or for the journal make the volume read-only. So we retry device I/O for a while,
+ * particularly writes. For small allocations see e4_alloc. */
 #define NOMEM_WAIT_MS       10
-#define NOMEM_TRIES         10      /* reads */
-#define NOMEM_TRIES_WRITE   200     /* writes and flushes: 2 s */
+#define NOMEM_TRIES         10      /* for reads */
+#define NOMEM_TRIES_WRITE   200     /* for writes and flushes, i.e. 2 seconds */
 #define VERIFY_WAIT_MS      100
 #define VERIFY_TRIES        10
 
@@ -23,7 +23,7 @@ static bool no_memory(NTSTATUS st) {
            st == STATUS_COMMITMENT_LIMIT;
 }
 
-/* true (after a pause) if a request that failed with st is to be tried again */
+/* Returns true, after a pause, if a request that failed with st should be tried again. */
 static bool nomem_retry(NTSTATUS st, bool write, ULONG* tries) {
     if (!no_memory(st) || KeGetCurrentIrql() > APC_LEVEL ||
         (*tries)++ >= (ULONG)(write ? NOMEM_TRIES_WRITE : NOMEM_TRIES))
@@ -32,7 +32,7 @@ static bool nomem_retry(NTSTATUS st, bool write, ULONG* tries) {
     return true;
 }
 
-/* (e4_alloc tries small allocations again) */
+/* e4_alloc retries small allocations */
 static void* pool_alloc(size_t size, bool zero) {
     if (size == 0)
         size = 1;
@@ -90,8 +90,9 @@ void e4_os_unlock(e4_lock* l) {
     KeLeaveCriticalRegion();
 }
 
-/* push locks: an interlocked operation when uncontended (an ERESOURCE costs several);
- * normal kernel APCs stay off while one is held, as for the resources */
+/* Based on push locks, which only need one interlocked operation if there's no contention, while
+ * an ERESOURCE needs several. Normal kernel APCs are disabled while holding one, as for
+ * ERESOURCEs. */
 struct e4_mutex {
     EX_PUSH_LOCK pl;
 };
@@ -99,7 +100,7 @@ struct e4_mutex {
 e4_mutex* e4_os_mutex_new(void) {
     e4_mutex* m = e4_alloc(NonPagedPoolNx, sizeof(*m));
     if (m)
-        m->pl = 0;  /* ExInitializePushLock */
+        m->pl = 0;  /* the same as ExInitializePushLock */
     return m;
 }
 
@@ -124,7 +125,7 @@ static NTSTATUS __stdcall io_done(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
 
 #define IO_CHUNK E4_IO_CHUNK
 
-/* one synchronous transfer of up to IO_CHUNK bytes */
+/* Does one synchronous transfer of up to IO_CHUNK bytes. */
 static NTSTATUS io_chunk(e4_kdev* d, UCHAR major, uint64_t off, void* buf, ULONG len) {
     PIRP irp;
     PMDL mdl;
@@ -184,15 +185,17 @@ static NTSTATUS io_chunk(e4_kdev* d, UCHAR major, uint64_t off, void* buf, ULONG
     return st;
 }
 
-/* what a device answers that isn't there any more, or has no medium: asking again won't help */
+/* Whether the status means that the device or its medium is gone. In this case there's no point
+ * in trying again. */
 static bool device_gone(NTSTATUS st) {
     return st == STATUS_NO_MEDIA_IN_DEVICE || st == STATUS_NO_SUCH_DEVICE || st == STATUS_DEVICE_DOES_NOT_EXIST ||
            st == STATUS_DEVICE_REMOVED || st == STATUS_DELETE_PENDING || st == STATUS_DEVICE_NOT_CONNECTED;
 }
 
-/* Windows' disk driver wants the medium verified after a change of it, but also when a request
- * to a removable disk (a USB stick) timed out. So is it still the one that was mounted? If not,
- * the volume is gone: nothing of it may reach the new one, and e4_medium_lost dismounts it. */
+/* The Windows disk driver asks us to verify the medium after it has changed, but also after a
+ * request to a removable disk such as a USB stick has timed out. This checks whether it's still
+ * the one that we mounted. If not, we mustn't write anything to the new one, and e4_medium_lost
+ * dismounts the volume. */
 bool e4_kdev_same_medium(e4_kdev* d) {
     e4_kdev probe = { .target = d->target, .fo = d->fo, .sector = d->sector, .override_verify = TRUE };
     ULONG len = d->sector > 4096 ? d->sector : 4096;
@@ -208,7 +211,7 @@ bool e4_kdev_same_medium(e4_kdev* d) {
         return false;
     }
     buf = e4_alloc(NonPagedPoolNx, len);
-    /* after a reset the device may need a moment; one without a medium says so */
+    /* After a reset the device might need some time. If there's no medium, we get told. */
     for (ULONG tries = 0; buf && tries < VERIFY_TRIES; tries++) {
         st = io_chunk(&probe, IRP_MJ_READ, 0, buf, len);
         if (NT_SUCCESS(st) || device_gone(st))
@@ -219,7 +222,8 @@ bool e4_kdev_same_medium(e4_kdev* d) {
         same = e4_super_ident(buf + 1024) == d->ident;
     e4_free(buf);
     if (same) {
-        /* it is: the devices that insist are told, as every file system does */
+        /* It's still the same, so clear the flag on the devices that asked, as every filesystem
+         * does. */
         for (int i = 0; i < 2; i++)
             if (d->verify_dev[i])
                 d->verify_dev[i]->Flags &= ~DO_VERIFY_VOLUME;
@@ -234,7 +238,8 @@ bool e4_kdev_same_medium(e4_kdev* d) {
     return same;
 }
 
-/* true if a request that failed with st is to be sent again: the medium is the same */
+/* Returns true if a request that failed with st should be sent again, because the medium is
+ * still the same. */
 static bool verify_retry(e4_kdev* d, NTSTATUS st, ULONG* tries) {
     if (st != STATUS_VERIFY_REQUIRED || d->override_verify || !e4_kdev_same_medium(d))
         return false;
@@ -245,8 +250,8 @@ static bool verify_retry(e4_kdev* d, NTSTATUS st, ULONG* tries) {
     return true;
 }
 
-/* Zero-relock MDL transfer using a caller-owned locked MDL (IoBuildPartialMdl, no
- * MmProbeAndLockPages / MmUnlockPages / MmGetSystemAddressForMdlSafe). */
+/* Does a transfer using an MDL that the caller has already locked. This uses IoBuildPartialMdl,
+ * and avoids MmProbeAndLockPages, MmUnlockPages and MmGetSystemAddressForMdlSafe. */
 NTSTATUS e4_kdev_mdl_io(e4_kdev* d, UCHAR major, uint64_t off, PMDL orig_mdl, ULONG mdl_off, ULONG len) {
     PUCHAR base = (PUCHAR)MmGetMdlVirtualAddress(orig_mdl);
     bool write = major != IRP_MJ_READ;
@@ -335,7 +340,7 @@ typedef struct e4_async_ctx {
     bool update_pos;
 } e4_async_ctx;
 
-/* completes the request of an asynchronous transfer */
+/* Completes the request that an asynchronous transfer belongs to. */
 static void async_finish(e4_async_ctx* c, NTSTATUS st) {
     ULONG_PTR info = NT_SUCCESS(st) ? c->success_info : 0;
 
@@ -380,11 +385,11 @@ static NTSTATUS __stdcall async_io_done(PDEVICE_OBJECT dev, PIRP sub_irp, PVOID 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-/* Asynchronous zero-relock MDL transfer across 1..E4_MAX_ASYNC_RUNS runs.
- * Caller must have called e4_fcb_async_begin(fcb) and released FCB/inode locks.
- * Returns STATUS_PENDING on dispatch (orig_irp will be completed asynchronously);
- * on allocation failure returns STATUS_INSUFFICIENT_RESOURCES without touching orig_irp
- * (caller must call e4_fcb_async_end(fcb)). */
+/* Starts an asynchronous transfer of 1 to E4_MAX_ASYNC_RUNS runs, using the caller's MDL. Before
+ * this, the caller has to call e4_fcb_async_begin(fcb) and release the FCB and inode locks.
+ * Returns STATUS_PENDING if it was started, in which case orig_irp gets completed later. If an
+ * allocation fails this returns STATUS_INSUFFICIENT_RESOURCES without touching orig_irp, and the
+ * caller has to call e4_fcb_async_end(fcb). */
 static NTSTATUS mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJECT fo, UCHAR major,
                              const e4_io_run* runs, ULONG nruns, uint64_t file_off, ULONG total_len,
                              ULONG_PTR success_info, bool mark_modified, bool update_pos) {
@@ -472,8 +477,9 @@ NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJE
     ULONG tries = 0;
     NTSTATUS st;
 
-    /* a medium that can be changed: the disk may refuse any request until somebody has looked at
-     * it, which a completion routine can't. (Such disks take one request at a time anyway.) */
+    /* With removable media, the disk can refuse any request until somebody has checked the
+     * medium, which isn't possible in a completion routine. These disks only handle one request
+     * at a time anyway. */
     if (!d->override_verify) {
         e4_async_ctx c = { .fcb = fcb, .orig_irp = orig_irp, .fo = fo, .file_off = file_off, .total_len = total_len,
                            .success_info = success_info, .major = major, .mark_modified = mark_modified,
@@ -567,14 +573,16 @@ again:
     IoFreeIrp(irp);
     if (nomem_retry(st, true, &tries))
         goto again;
-    /* Windows' disk driver answers so for a removable disk (a USB stick) that let a request
-     * time out. Reads and writes can override it (SL_OVERRIDE_VERIFY_VOLUME: the disk driver
-     * then tries again by itself), but a flush can't: it's only to be sent again. */
+    /* The Windows disk driver returns this if a request to a removable disk such as a USB stick
+     * has timed out. For reads and writes we can use SL_OVERRIDE_VERIFY_VOLUME, which makes the
+     * disk driver retry by itself. This doesn't work for flushes, so we have to send those
+     * again. */
     if (verify_retry(d, st, &verify_tries))
         goto again;
     if (st == STATUS_VERIFY_REQUIRED && d->override_verify && verify_tries++ < VERIFY_TRIES) {
-        /* a read, which can override it, tells whether the disk was pulled out: WinLUKS answers
-         * flushes like this then, and its container stays open for as long as we try */
+        /* Find out whether the disk has been pulled out by reading, as reads can override this.
+         * WinLUKS returns the same status for flushes in that case, and its container stays open
+         * for as long as we keep trying. */
         uint8_t* buf = e4_alloc(NonPagedPoolNx, d->sector);
         bool gone = buf && device_gone(io_chunk(d, IRP_MJ_READ, 0, buf, d->sector));
 
@@ -585,7 +593,7 @@ again:
         }
     }
     e4_perf_add(&g_e4.dev_count[2], &g_e4.dev_ticks[2], t0);
-    /* devices without a cache may not implement flushing */
+    /* Devices without a cache don't necessarily support flushing. */
     if (!NT_SUCCESS(st) && st != STATUS_INVALID_DEVICE_REQUEST && st != STATUS_NOT_SUPPORTED) {
         ERR("flush failed: 0x%08lx", st);
         return E4_ERR_IO;
@@ -593,7 +601,8 @@ again:
     return 0;
 }
 
-/* TRIM through the storage stack (partition manager, WinLUKS, the disk), as NTFS sends it */
+/* Sends a TRIM through the storage stack in the same way as NTFS, i.e. to the partition manager,
+ * WinLUKS and the disk. */
 int e4_os_discard(void* dev, const uint64_t* r, unsigned n) {
     e4_kdev* d = dev;
     ULONG off = (sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES) + 7) & ~7UL;
@@ -606,7 +615,7 @@ int e4_os_discard(void* dev, const uint64_t* r, unsigned n) {
     NTSTATUS st;
 
     if (!a)
-        return 0;   /* this time only */
+        return 0;   /* only skip it this time */
     if (d->gone || (e4_kdev_doubt(d) && !e4_kdev_same_medium(d))) {
         e4_free(a);
         return 0;
@@ -614,8 +623,8 @@ int e4_os_discard(void* dev, const uint64_t* r, unsigned n) {
     RtlZeroMemory(a, len);
     a->Size = sizeof(*a);
     a->Action = DeviceDsmAction_Trim;
-    /* freed clusters are never read: they needn't read back as zeros (without this, stacks
-     * that can't promise zeros refuse: STATUS_TRIM_READ_ZERO_NOT_SUPPORTED) */
+    /* Freed clusters never get read, so they don't have to read as zeroes. Without this flag,
+     * devices that can't guarantee zeroes return STATUS_TRIM_READ_ZERO_NOT_SUPPORTED. */
     a->Flags = 0x40000000;  /* DEVICE_DSM_FLAG_TRIM_BYPASS_RZAT */
     a->DataSetRangesOffset = off;
     a->DataSetRangesLength = n * sizeof(DEVICE_DATA_SET_RANGE);
@@ -640,7 +649,8 @@ int e4_os_discard(void* dev, const uint64_t* r, unsigned n) {
     e4_free(a);
     if (!NT_SUCCESS(st)) {
         LOG("TRIM of %u range(s) failed: 0x%08lx\n", n, st);
-        /* the device can't: ask no more. Anything else: only these ranges stay undiscarded */
+        /* these mean that the device doesn't support this, so don't ask again, while for any
+         * other error we only skip these ranges */
         return st == STATUS_NOT_SUPPORTED || st == STATUS_INVALID_DEVICE_REQUEST || st == STATUS_NOT_IMPLEMENTED ||
                        st == (NTSTATUS)0xC0000472L /* STATUS_TRIM_READ_ZERO_NOT_SUPPORTED */
                    ? E4_ERR_UNSUPP
@@ -652,8 +662,8 @@ int e4_os_discard(void* dev, const uint64_t* r, unsigned n) {
 
 void* e4_os_self(void) { return PsGetCurrentThread(); }
 
-/* The clock that programs read, and that the driver's other times come from: by the precise one, which is up to
- * a tick ahead, a new file would be from the future. */
+/* Use the same clock as programs do, which also provides the driver's other timestamps. The
+ * precise clock can be up to a tick ahead, so a new file would appear to be from the future. */
 void e4_os_now(int64_t* sec, uint32_t* nsec) {
     LARGE_INTEGER t;
     KeQuerySystemTime(&t);

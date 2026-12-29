@@ -3,26 +3,28 @@
 
 /* WinExt4: system power transitions.
  *
- * A mounted volume must not end up in the hibernation file: Windows would resume with what
- * it knew of the file system, while Linux on a dual-boot machine may have replayed the
- * journal and changed the volume in between. Writing on top of that corrupts it. Windows'
- * fast startup makes every "shut down" such a hibernation.
+ * A volume mustn't be mounted while the system hibernates. After resuming, Windows would carry
+ * on with what it knew about the filesystem. On a dual-boot machine, Linux could have replayed
+ * the journal and changed the volume in between, and writing to it then causes corruption. With
+ * Windows' fast startup, every shutdown is a hibernation like this.
  *
- * So while hibernation is on, volumes are only mounted read-only (mount.c; refusing them
- * would make Windows offer to format them). That leaves the ones mounted before it was turned
- * on, and what Windows caches of the others. So before the system leaves S0, if it can write a hibernation file at all, every volume is
- * dismounted: everything written back, the journal empty, the volume clean. Files still open
- * fail from then on (as after "fsutil volume dismount"); the volume devices and their drive
- * letters stay, and the first access after the resume mounts what is on the disk then. We
- * aren't told whether the target is S3 or S4, but hybrid sleep writes the hibernation file on
- * the way into S3 too, and S3 can turn into S4 later ("hibernate after"). With hibernation
- * off nothing changes: the volumes stay mounted across sleep.
+ * So while hibernation is enabled, volumes are only mounted read-only, see mount.c. If we
+ * refused to mount them, Windows would offer to format them. This leaves volumes which were
+ * mounted before hibernation was enabled, and anything that Windows has cached from the others.
  *
- * \Callback\PowerState's PO_CB_SYSTEM_STATE_LOCK arrives at PASSIVE_LEVEL, before any device
- * is told about the transition and while the disks are still running. The dismounting runs in
- * a worker thread that the callback waits for, with a time limit: the transition must not
- * hang on us. (WinLUKS does the same with the volumes that ext4 may be mounted on, see
- * luks/src/driver/power.c; the system calls the two one after the other.) */
+ * So if the system can write a hibernation file at all, we dismount every volume before it
+ * leaves S0. This writes everything back, empties the journal and marks the volume as clean. Any
+ * files still open return errors from then on, as after "fsutil volume dismount". The volume
+ * devices and their drive letters stay, and the first access after resuming mounts the volume
+ * again. We don't get told whether the system is entering S3 or S4. However, hybrid sleep also
+ * writes the hibernation file when entering S3, and S3 can turn into S4 later ("hibernate
+ * after"). If hibernation is disabled, volumes stay mounted during sleep.
+ *
+ * We get PO_CB_SYSTEM_STATE_LOCK from \Callback\PowerState. This is at PASSIVE_LEVEL, before any
+ * devices are told about the transition, and with the disks still running. The dismounting is
+ * done by a worker thread. The callback waits for this, but only for a limited time, so that we
+ * can't block the transition. WinLUKS does the same for the volumes that ext4 might be mounted
+ * on, see luks/src/driver/power.c. The system calls these two one after the other. */
 
 #include "winext4.h"
 
@@ -32,22 +34,23 @@
 static PCALLBACK_OBJECT cb_obj;
 static PIO_WORKITEM work;
 static KEVENT done;
-static FAST_MUTEX work_lock;        /* protects the two below and the state of done */
+static FAST_MUTEX work_lock;        /* protects the next two variables and the state of done */
 static bool running;
-static bool again;                  /* another transition began while the dismounting ran */
-static volatile LONG leaving;       /* between PO_CB_SYSTEM_STATE_LOCK FALSE and TRUE */
-static volatile LONG mounting;      /* mounts under way */
+static bool again;                  /* another transition started while we were dismounting */
+static volatile LONG leaving;       /* set between PO_CB_SYSTEM_STATE_LOCK being FALSE and TRUE */
+static volatile LONG mounting;      /* number of mounts in progress */
 
-/* Devices whose VPB we locked, so that nothing (not even RAW) mounts on them before the
- * resume; unlocked then. */
+/* Devices whose VPB we've locked, to prevent anything from being mounted on them before the
+ * system resumes, including RAW. They're unlocked afterwards. */
 typedef struct held_dev {
     LIST_ENTRY list;
     PDEVICE_OBJECT dev;
 } held_dev;
-static LIST_ENTRY held;             /* held_lock */
+static LIST_ENTRY held;             /* protected by held_lock */
 static FAST_MUTEX held_lock;
 
-/* SYSTEM_POWER_CAPABILITIES up to what's looked at here (the kernel headers lack it) */
+/* The start of SYSTEM_POWER_CAPABILITIES, up to the last field that we use. The kernel headers
+ * don't have this. */
 typedef struct {
     BOOLEAN PowerButtonPresent, SleepButtonPresent, LidPresent;
     BOOLEAN SystemS1, SystemS2, SystemS3, SystemS4, SystemS5;
@@ -56,9 +59,10 @@ typedef struct {
 } power_caps;
 C_ASSERT(sizeof(power_caps) == 76);
 
-/* whether Windows can write a hibernation file now; if we can't tell, assume it can. (No
- * allocation: one that fails, under memory pressure or Driver Verifier's low-resources
- * simulation, turned every mount read-only.) */
+/* Whether Windows can currently write a hibernation file. If we can't tell, assume that it can.
+ * This doesn't allocate any memory. When it did, a failed allocation caused volumes to be
+ * mounted read-only, if the system was low on memory or with Driver Verifier's low resources
+ * simulation. */
 bool e4_hibernation_on(void) {
     power_caps caps;
     NTSTATUS Status;
@@ -78,11 +82,12 @@ bool e4_hibernation_on(void) {
     }
     return caps.SystemS4 &&
            (caps.HiberFilePresent ||
-            /* early in the boot the file isn't there yet */
+            /* early during boot, the file doesn't exist yet */
             e4_reg_dword_at(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Power", L"HibernateEnabled", 0) != 0);
 }
 
-/* A mount begins; false: not now. Every true is followed by e4_power_mount_end. */
+/* Called before mounting. Returns false if this isn't possible at the moment. If it returns
+ * true, the caller has to call e4_power_mount_end afterwards. */
 bool e4_power_mount_begin(void) {
     InterlockedIncrement(&mounting);
     if (!InterlockedCompareExchange(&leaving, 0, 0))
@@ -93,8 +98,8 @@ bool e4_power_mount_begin(void) {
 
 void e4_power_mount_end(void) { InterlockedDecrement(&mounting); }
 
-/* e4_dismount of a volume with VCB_POWER locks the VPB it leaves on dev; this remembers to
- * unlock it */
+/* For a volume with VCB_POWER, e4_dismount locks the VPB that it leaves on dev. This remembers
+ * to unlock it later. */
 static void hold(held_dev* h, PDEVICE_OBJECT dev) {
     ObReferenceObject(dev);
     h->dev = dev;
@@ -115,7 +120,7 @@ static void release_held(void) {
         if (!h)
             return;
         IoAcquireVpbSpinLock(&irql);
-        /* (a mounted one isn't ours any more: someone unlocked it and it was mounted) */
+        /* if it's mounted, somebody else has unlocked it in the meantime, so leave it alone */
         if (h->dev->Vpb && !(h->dev->Vpb->Flags & VPB_MOUNTED))
             h->dev->Vpb->Flags &= ~VPB_LOCKED;
         IoReleaseVpbSpinLock(irql);
@@ -133,7 +138,8 @@ static ULONG dismount_all(void) {
 
         if (vcb->flags & VCB_DISMOUNTED)
             continue;
-        /* one that is locked (a formatter's) stays locked by its locker, and unlocked by it */
+        /* If somebody else has locked it, such as a format utility, it's up to them to unlock
+         * it. */
         h = (vcb->flags & VCB_LOCKED) ? NULL : e4_alloc(NonPagedPoolNx, sizeof(*h));
         if (h) {
             e4_vcb_set(vcb, VCB_POWER);
@@ -152,7 +158,7 @@ static VOID NTAPI work_routine(PDEVICE_OBJECT DeviceObject, PVOID context) {
     UNREFERENCED_PARAMETER(DeviceObject);
     UNREFERENCED_PARAMETER(context);
     do {
-        /* the mounts that began before the transition did */
+        /* Wait for any mounts that started before the transition. */
         for (ULONG ms = 0; InterlockedCompareExchange(&mounting, 0, 0) && ms < MOUNTING_WAIT_MS; ms += 10)
             e4_sleep_ms(10);
         LOG("dismounted %lu volume(s) before the power transition\n", dismount_all());
@@ -162,7 +168,7 @@ static VOID NTAPI work_routine(PDEVICE_OBJECT DeviceObject, PVOID context) {
         again = false;
         if (!more) {
             running = false;
-            /* the transition may be over already: it timed out waiting for us */
+            /* The transition might be over already, if it timed out waiting for us. */
             if (!InterlockedCompareExchange(&leaving, 0, 0))
                 release_held();
             KeSetEvent(&done, IO_NO_INCREMENT, FALSE);
@@ -196,11 +202,11 @@ static VOID NTAPI power_callback(PVOID context, PVOID arg1, PVOID arg2) {
         return;
     }
 
-    /* no new mounts from here until we are back in S0 */
+    /* no new mounts from here until we're back in S0 */
     InterlockedExchange(&leaving, 1);
     LOG("leaving S0, and Windows may write the hibernation file: dismounting the volumes\n");
 
-    /* done is only set by a run that started after this point */
+    /* make sure that done only gets set by a run that starts after this */
     ExAcquireFastMutex(&work_lock);
     KeClearEvent(&done);
     if (running)

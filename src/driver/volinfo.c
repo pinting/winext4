@@ -7,8 +7,9 @@
 
 NTKERNELAPI PCHAR NTAPI PsGetProcessImageFileName(PEPROCESS Process);
 
-/* cmd.exe's mklink makes junctions only on volumes that are called NTFS ("Local NTFS volumes are required"), whatever
- * they can do: it hears that name, and nobody else does */
+/* cmd.exe's mklink only creates junctions if the volume says that it's NTFS ("Local NTFS volumes
+ * are required"), whatever it actually supports. So we return that name to cmd.exe, but not to
+ * anybody else. */
 static PCWSTR name_for(PIRP Irp) {
     PEPROCESS process = IoGetRequestorProcess(Irp);
     ANSI_STRING cmd = RTL_CONSTANT_STRING("cmd.exe"), caller;
@@ -41,8 +42,8 @@ static NTSTATUS about_volume(e4_vcb* vcb, FILE_FS_VOLUME_INFORMATION* v, ULONG l
     return Status;
 }
 
-/* allocation unit = block; a 1 KiB-block volume on a 4 KiB-sector disk is reported
- * with block-sized "sectors" */
+/* The allocation unit is one block. If the volume has 1 KiB blocks and the disk 4 KiB sectors,
+ * we report the block size as the sector size. */
 static ULONG shown_sector(e4_vcb* vcb, const struct e4_statfs* st) { return min(vcb->kdev.sector, st->block_size); }
 
 static void about_size(e4_vcb* vcb, FILE_FS_SIZE_INFORMATION* s) {
@@ -103,7 +104,7 @@ static void about_sectors(e4_vcb* vcb, E4_FILE_FS_SECTOR_SIZE_INFORMATION* s) {
     s->Flags = E4_SSINFO_FLAGS_ALIGNED_DEVICE | E4_SSINFO_FLAGS_PARTITION_ALIGNED_ON_DEVICE;
 }
 
-/* what an answer takes without the names in it; 0: a class that isn't known */
+/* Returns the minimum size of the buffer, without any names, or 0 if we don't know the class. */
 static ULONG least_length(FS_INFORMATION_CLASS class) {
     switch (class) {
     case FileFsVolumeInformation: return FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel);
@@ -170,7 +171,7 @@ NTSTATUS e4_set_volume(e4_vcb* vcb, PIRP Irp) {
     if (!l || len < FIELD_OFFSET(FILE_FS_LABEL_INFORMATION, VolumeLabel) ||
         l->VolumeLabelLength > len - FIELD_OFFSET(FILE_FS_LABEL_INFORMATION, VolumeLabel) || (l->VolumeLabelLength & 1))
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-    /* 16 bytes of UTF-8 at most */
+    /* up to 16 bytes of UTF-8 */
     units = l->VolumeLabelLength / sizeof(WCHAR);
     for (i = 0; i < units; i++) {
         if (l->VolumeLabel[i] < 0x20 || l->VolumeLabel[i] == L'\\' || l->VolumeLabel[i] == L'/')

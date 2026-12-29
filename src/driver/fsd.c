@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The dispatch routine of mounted volumes: top-level IRP, exception handling, state
- * checks, routing. */
+ * The dispatch routine for mounted volumes. This deals with top-level IRPs and exceptions,
+ * checks the volume's state, and calls the right function. */
 
 #include "winext4.h"
 
@@ -55,8 +55,8 @@ static NTSTATUS route(e4_vcb* vcb, PIRP Irp) {
     case IRP_MJ_SHUTDOWN:
         return e4_complete(Irp, STATUS_SUCCESS, 0);
     case IRP_MJ_DEVICE_CONTROL:
-        /* Volume IOCTLs go to the device under the file system, but only from a handle of the volume: a directory that
-         * answers for its volume looks like a mount point (GetVolumePathName). */
+        /* Only pass on volume IOCTLs to the lower device if the handle is for the volume. If
+         * directories answered these, they would look like mount points (GetVolumePathName). */
         if (sl->FileObject && sl->FileObject->FsContext && !((e4_fcb*)sl->FileObject->FsContext)->is_volume)
             return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
         IoSkipCurrentIrpStackLocation(Irp);
@@ -66,7 +66,8 @@ static NTSTATUS route(e4_vcb* vcb, PIRP Irp) {
 }
 
 static LONG filter(ULONG code) {
-    /* the faults an FSD expects (bad user buffers, in-page errors); others still crash */
+    /* Only catch exceptions that a filesystem has to expect, such as invalid user buffers and
+     * I/O errors. Anything else still causes a crash. */
     return FsRtlIsNtstatusExpected(code) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -87,7 +88,7 @@ NTSTATUS e4_fsd_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         goto out;
     }
 
-    /* another card in the reader: the open starts over, and finds what is in it now */
+    /* The medium has been changed, so start the open again to use the new one. */
     if (sl->MajorFunction == IRP_MJ_CREATE && !vcb->kdev.override_verify && e4_medium_lost(vcb)) {
         bool relative = sl->FileObject && sl->FileObject->RelatedFileObject;
 
@@ -114,9 +115,9 @@ out:
     return Status;
 }
 
-/* an MDL's system address; a mapping that fails where the thread may wait is tried again
- * for 0.1 s (system PTEs short for a moment, or Driver Verifier's low-resources simulation,
- * don't fail the request at once) */
+/* Returns the system address of an MDL. If mapping it fails and we're allowed to wait, retry for
+ * 0.1 seconds, so that a brief shortage of system PTEs or Driver Verifier's low resources
+ * simulation doesn't make the request fail. */
 void* e4_mdl_address(PMDL mdl) {
     ULONG tries = 0;
     void* va;
@@ -129,8 +130,8 @@ void* e4_mdl_address(PMDL mdl) {
     return va;
 }
 
-/* the caller's buffer: through the MDL when there is one (the volume device does direct
- * I/O), else the user address, which the caller must touch inside __try */
+/* Returns the caller's buffer. If there's an MDL we use that, as the volume device does direct
+ * I/O. Otherwise this is a user address, which can only be accessed inside __try. */
 void* e4_user_buffer(PIRP Irp) {
     if (Irp->MdlAddress)
         return e4_mdl_address(Irp->MdlAddress);

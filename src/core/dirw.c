@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Directory writing (after Linux fs/ext4/namei.c): adding entries to leaf blocks
- * (add_dirent_to_buf), linear directories that grow by a block, hashed directories with
- * leaf splits (do_split), index node splits and a new index level (ext4_dx_add_entry, up
- * to 3 levels with largedir), the conversion of a full one-block directory into an
- * indexed one (make_indexed_dir), removing and retargeting entries, new directories,
- * and inline directories turned into block directories when they change. */
+ * Writing to directories, based on Linux fs/ext4/namei.c. This covers:
+ * - adding entries to leaf blocks (add_dirent_to_buf)
+ * - linear directories, which grow by one block at a time
+ * - hashed directories, where we split leaves (do_split) and index nodes, and add index levels
+ *   (ext4_dx_add_entry), up to 3 with largedir
+ * - turning a full one-block directory into an indexed one (make_indexed_dir)
+ * - removing entries, and changing which inode they refer to
+ * - creating directories
+ * - inline directories, which are converted to block directories when they change */
 
 #include "e4_int.h"
 
@@ -67,7 +70,7 @@ static void put_entry(struct e4_fs *fs, struct e4_dirent *d, const char *name, u
     e4_memcpy(d->name, name, len);
 }
 
-/* adds the entry to a leaf (size: its usable bytes); E4_ERR_NOSPC if it doesn't fit */
+/* Adds an entry to a leaf with size usable bytes. Returns E4_ERR_NOSPC if it doesn't fit. */
 static int add_to_block(struct e4_inode *dir, uint8_t *blk, uint32_t size, const char *name, unsigned len, uint32_t ino,
                         unsigned type) {
     struct e4_fs *fs = dir->fs;
@@ -97,7 +100,7 @@ static int add_to_block(struct e4_inode *dir, uint8_t *blk, uint32_t size, const
  * Blocks of a directory
  * ------------------------------------------------------------------------ */
 
-/* a new block at the end of the directory, zeroed, in the cache */
+/* Adds a zeroed block at the end of the directory, in the cache only. */
 static int append_block(struct e4_tx *h, struct e4_inode *dir, uint32_t *lblk, struct e4_buf **out) {
     struct e4_fs *fs = dir->fs;
     uint64_t lb = dir->size >> fs->block_bits;
@@ -106,7 +109,7 @@ static int append_block(struct e4_tx *h, struct e4_inode *dir, uint32_t *lblk, s
         return E4_ERR_NOSPC;
     if (!(fs->incompat & E4_INCOMPAT_LARGEDIR) && dir->size + fs->block_size > 0x7FFFFFFFull &&
         (dir->size + fs->block_size) >> 32)
-        return E4_ERR_NOSPC; /* 4 GiB without largedir */
+        return E4_ERR_NOSPC; /* limited to 4 GiB without largedir */
     int err = e4_map_alloc(h, dir, (uint32_t)lb, 1, false, &m);
     if (err)
         return err;
@@ -141,13 +144,13 @@ struct wframe {
     struct e4_buf *b;
     struct e4_dx_entry *entries;
     struct e4_dx_countlimit *cl;
-    unsigned at, off; /* off: 32 root, 8 node */
+    unsigned at, off; /* off is 32 for the root and 8 for other nodes */
 };
 
 struct wpath {
     struct wframe f[DX_MAX_LEVELS];
     int levels;
-    int version;       /* incl. unsigned */
+    int version;       /* includes the unsigned variants */
     unsigned max_levels;
 };
 
@@ -200,7 +203,7 @@ static unsigned frame_search(struct wframe *f, uint32_t hash) {
     return lo - 1;
 }
 
-/* the hash of a name in an indexed directory; *version from the root */
+/* Calculates the hash of a name in an indexed directory. *version is taken from the root. */
 static int wprobe(struct e4_inode *dir, const char *name, unsigned len, struct wpath *p, struct e4_dx_hash *hh) {
     struct e4_fs *fs = dir->fs;
     int err;
@@ -251,7 +254,7 @@ static int wprobe(struct e4_inode *dir, const char *name, unsigned len, struct w
 
 static int frame_insert(struct e4_inode *dir, struct wframe *f, unsigned at, uint32_t hash, uint32_t block) {
     unsigned n = f->cl->count;
-    /* (on a damaged volume a new block may be one in use, this node included) */
+    /* on a damaged volume, a new block might actually be in use, perhaps even by this node */
     if (n >= (f->off == 32 ? root_limit(dir->fs) : node_limit(dir->fs)) || at == 0 || at > n)
         return e4_corrupt(dir->fs, "htree node overwritten", dir->ino);
     e4_memmove(&f->entries[at + 1], &f->entries[at], (n - at) * sizeof(struct e4_dx_entry));
@@ -261,7 +264,7 @@ static int frame_insert(struct e4_inode *dir, struct wframe *f, unsigned at, uin
     return 0;
 }
 
-/* whether the path goes through b: a damaged index may point back at itself */
+/* Whether b is part of the path. A damaged index might refer back to itself. */
 static bool on_path(const struct wpath *p, const struct e4_buf *b) {
     for (int i = 0; i < p->levels; i++)
         if (p->f[i].b == b)
@@ -269,17 +272,17 @@ static bool on_path(const struct wpath *p, const struct e4_buf *b) {
     return false;
 }
 
-/* the index node of frame level is full: split it (or add a level under the root) so the
- * path has room at level; 1: the caller probes again */
+/* The index node at level is full, so split it, or add a level below the root. The path then has
+ * room at that level. Returns 1 if the caller has to look up the path again. */
 static int grow_index(struct e4_tx *h, struct e4_inode *dir, struct wpath *p, int level) {
     struct e4_fs *fs = dir->fs;
     int err;
 
     if (level == 0) {
-        /* the root is full: its entries move into a new node, one more level */
+        /* The root is full, so move its entries to a new node one level down. */
         struct e4_dx_root_info *info = (void *)(p->f[0].b->data + 24);
         if (info->indirect_levels + 1u >= p->max_levels)
-            return E4_ERR_NOSPC; /* "directory index full" */
+            return E4_ERR_NOSPC; /* Linux calls this "directory index full" */
         uint32_t lb;
         struct e4_buf *nb;
         err = append_block(h, dir, &lb, &nb);
@@ -309,7 +312,7 @@ static int grow_index(struct e4_tx *h, struct e4_inode *dir, struct wpath *p, in
             err = e4_inode_write(h, dir);
         return err ? err : 1;
     }
-    /* a node below the root: half of it moves to a new node, indexed in its parent */
+    /* For a node below the root, move half of it to a new node and add that to the parent. */
     struct wframe *up = &p->f[level - 1], *f = &p->f[level];
     if (up->cl->count >= up->cl->limit) {
         err = grow_index(h, dir, p, level - 1);
@@ -353,7 +356,7 @@ struct sent {
 };
 
 static void sort_sent(struct sent *a, unsigned n) {
-    for (unsigned i = 1; i < n; i++) { /* insertion sort: a leaf holds at most a few hundred */
+    for (unsigned i = 1; i < n; i++) { /* insertion sort, as a leaf has a few hundred entries at most */
         struct sent t = a[i];
         unsigned j = i;
         while (j > 0 && a[j - 1].hash > t.hash) {
@@ -364,8 +367,8 @@ static void sort_sent(struct sent *a, unsigned n) {
     }
 }
 
-/* splits the full leaf of the path: the upper half by hash moves to a new block (Linux:
- * do_split); its index entry goes into the last frame */
+/* Splits the path's leaf, as do_split does in Linux. The half with the higher hashes goes into a
+ * new block, and its index entry into the last frame. */
 static int split_leaf(struct e4_tx *h, struct e4_inode *dir, struct wpath *p, struct e4_buf *leaf, int version) {
     struct e4_fs *fs = dir->fs;
     uint32_t size = leaf_size(fs), bs = fs->block_size;
@@ -398,12 +401,12 @@ static int split_leaf(struct e4_tx *h, struct e4_inode *dir, struct wpath *p, st
         o += e4_rec_len(d->rec_len, bs);
     }
     if (n < 2) {
-        err = E4_ERR_NOSPC; /* one huge entry can't be split: never with 255-byte names */
+        err = E4_ERR_NOSPC; /* a single huge entry can't be split, but names are limited to 255 bytes */
         goto out;
     }
     sort_sent(s, n);
-    /* move the upper half by size; never split a run of equal hashes across blocks
-     * without marking the continuation */
+    /* Move about half of the bytes. If this separates entries with the same hash, mark the new
+     * block as a continuation. */
     uint32_t total = 0, half = 0;
     for (unsigned i = 0; i < n; i++)
         total += s[i].size;
@@ -490,7 +493,7 @@ static int dx_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsig
             wpath_release(&p);
             return err;
         }
-        /* the leaf is full: room in its index node first, then split it */
+        /* The leaf is full. Make sure that its index node has room, then split it. */
         if (f->cl->count >= f->cl->limit) {
             e4_brelse(leaf);
             err = grow_index(h, dir, &p, p.levels - 1);
@@ -500,7 +503,7 @@ static int dx_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsig
             continue;
         }
         if (!e4_dirblock_has_tail(fs, leaf->data) && fs->csum) {
-            /* an old leaf without room for a checksum: keep it as it is */
+            /* This is an old leaf without room for a checksum, so leave it as it is. */
         }
         err = split_leaf(h, dir, &p, leaf, p.version);
         e4_brelse(leaf);
@@ -511,8 +514,8 @@ static int dx_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsig
     return e4_corrupt(fs, "can't add to an indexed directory", dir->ino);
 }
 
-/* a one-block directory is full: block 0 becomes the index root over two leaves (Linux:
- * make_indexed_dir) */
+/* Called when a one-block directory is full. Block 0 becomes the root of an index with two
+ * leaves, as in Linux's make_indexed_dir. */
 static int make_indexed(struct e4_tx *h, struct e4_inode *dir, struct e4_buf *b0) {
     struct e4_fs *fs = dir->fs;
     uint32_t bs = fs->block_size, size = e4_dir_leaf_size(fs, b0->data);
@@ -531,7 +534,7 @@ static int make_indexed(struct e4_tx *h, struct e4_inode *dir, struct e4_buf *b0
     uint32_t rest = dotlen + e4_rec_len(dd->rec_len, bs);
     uint32_t self = dot->inode, parent = dd->inode;
 
-    /* the entries after ".." into a new leaf */
+    /* Move all entries after ".." to a new leaf. */
     uint32_t lb;
     struct e4_buf *nb;
     err = append_block(h, dir, &lb, &nb);
@@ -564,7 +567,7 @@ static int make_indexed(struct e4_tx *h, struct e4_inode *dir, struct e4_buf *b0
     if (err)
         return err;
 
-    /* block 0: ".", "..", the root info, one index entry */
+    /* block 0 gets ".", "..", the root info and one index entry */
     e4_memset(d, 0, bs);
     dot = (void *)d;
     put_entry(fs, dot, ".", 1, self, E4_FT_DIR);
@@ -611,8 +614,8 @@ int e4_dir_inline_convert(struct e4_tx *h, struct e4_inode *dir) {
         err = E4_ERR_NOMEM;
         goto out;
     }
-    /* the inline data's attribute goes once the block is there: worked out now, before
-     * anything changes (NODATA: the data all fits in i_block) */
+    /* The xattr with the inline data gets removed once the block exists. Work this out now,
+     * before anything has been changed. NODATA means that all the data fits in i_block. */
     struct e4_xattr_change *xc = NULL;
     err = e4_xattr_change_new(dir, E4_XATTR_INDEX_SYSTEM, E4_XATTR_INLINE_NAME, 4, NULL, 0, 0, &xc);
     if (err == E4_ERR_NODATA)
@@ -639,8 +642,8 @@ int e4_dir_inline_convert(struct e4_tx *h, struct e4_inode *dir) {
         o += e4_rec_len(s->rec_len, bs);
     }
     if (!err) {
-        /* the block first: until it is there, the directory stays inline (on a full volume
-         * it would be left without its entries) */
+        /* Allocate the block first. Until we have it the directory stays inline, as on a full
+         * volume it would otherwise lose its entries. */
         uint32_t old_flags = dir->flags, old_block[E4_N_BLOCKS];
         uint64_t old_size = dir->size;
         e4_memcpy(old_block, e4_raw(dir)->i_block, sizeof(old_block));
@@ -657,7 +660,7 @@ int e4_dir_inline_convert(struct e4_tx *h, struct e4_inode *dir) {
             dir->flags = old_flags;
             e4_memcpy(e4_raw(dir)->i_block, old_block, sizeof(old_block));
             dir->size = old_size;
-            int e = e4_inode_write(h, dir); /* (if the allocation wrote the inode) */
+            int e = e4_inode_write(h, dir); /* in case the allocation wrote the inode */
             if (e)
                 e4_write_failed(fs, e, "keeping a directory inline");
         } else {
@@ -692,13 +695,13 @@ static int check_dir_write(struct e4_inode *dir) {
     return 0;
 }
 
-/* what e4_dir_add would do first, for an operation to do before it changes anything else:
- * an inline directory becomes a block one (a complete change by itself; e4_dir_add's
- * conversion, after a new inode was made, would leave a half-done change if it failed) */
+/* Does the first part of e4_dir_add ahead of time, i.e. converts an inline directory to a block
+ * directory. This is a complete change by itself. If e4_dir_add did it after a new inode had
+ * been created and it failed, the operation would be left half done. */
 int e4_dir_add_prepare(struct e4_tx *h, struct e4_inode *dir) {
     int err = check_dir_write(dir);
     if (err || !(dir->flags & E4_INLINE_DATA_FL))
-        return 0; /* (e4_dir_add says what is wrong) */
+        return 0; /* e4_dir_add will return the error */
     return e4_dir_inline_convert(h, dir);
 }
 
@@ -719,7 +722,7 @@ int e4_dir_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned
         err = dx_add(h, dir, name, len, ino, type);
         if (err != E4_ERR_UNSUPP)
             return err;
-        /* a damaged index: Linux clears the index flag and goes on linearly */
+        /* As in Linux, clear the index flag if the index is damaged, and carry on without it. */
         E4_WARN("directory %u: bad index, adding linearly", dir->ino);
         dir->flags &= ~E4_INDEX_FL;
         err = e4_inode_write(h, dir);
@@ -766,7 +769,8 @@ int e4_dir_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned
     return err;
 }
 
-/* one pass over the candidate blocks: exact names, or casefolded ones (folded != NULL) */
+/* Searches the possible blocks once, for the exact name or, if folded isn't NULL, for a
+ * casefolded match. */
 static int find_pass(struct e4_inode *dir, bool linear, const char *name, unsigned len, const char *folded, int flen,
                      char *scratch, struct e4_buf **out, uint32_t *off, uint32_t *prev) {
     struct e4_fs *fs = dir->fs;
@@ -818,7 +822,7 @@ static int find_pass(struct e4_inode *dir, bool linear, const char *name, unsign
         }
         e4_brelse(b);
         if (dx) {
-            /* the next leaf only while it continues the same hash */
+            /* Only go on to the next leaf if it continues the same hash. */
             struct wframe *f = &p.f[p.levels - 1];
             if (f->at + 1 < f->cl->count && (f->entries[f->at + 1].hash & 1)) {
                 f->at++;
@@ -847,13 +851,14 @@ static int find_exact_or_folded(struct e4_inode *dir, bool linear, const char *n
     return err;
 }
 
-/* finds the entry of name (the exact name first, then a casefolded match): its block
- * (referenced), offset and the previous entry's offset (UINT32_MAX: first) */
+/* Finds the entry for name, trying an exact match before a casefolded one. Returns its block
+ * with a reference, its offset and the offset of the previous entry, or UINT32_MAX if it's the
+ * first. */
 static int find_entry(struct e4_inode *dir, const char *name, unsigned len, struct e4_buf **out, uint32_t *off,
                       uint32_t *prev) {
     int err = find_exact_or_folded(dir, false, name, len, out, off, prev);
-    /* the callers looked the name up: it's there. Names of one hash can go on in the leaves of
-     * the next index node, where the search by hash above doesn't follow them */
+    /* The caller has already looked up the name, so it does exist. Names with the same hash can
+     * carry on into the leaves of the next index node, where the hash lookup above doesn't go. */
     if (err == E4_ERR_NOENT && e4_dir_is_dx(dir))
         err = find_exact_or_folded(dir, true, name, len, out, off, prev);
     return err;
@@ -984,5 +989,5 @@ int e4_dir_empty(struct e4_inode *dir) {
         return err;
     if (!empty)
         return E4_ERR_NOTEMPTY;
-    return err ? E4_ERR_CORRUPT : 0; /* (what can't be read may have names) */
+    return err ? E4_ERR_CORRUPT : 0; /* a block we can't read might contain names */
 }

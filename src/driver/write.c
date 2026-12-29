@@ -1,16 +1,20 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * IRP_MJ_WRITE, IRP_MJ_FLUSH_BUFFERS, size changes and the commit thread.
+ * IRP_MJ_WRITE, IRP_MJ_FLUSH_BUFFERS, changing the size of files, and the commit thread.
  *
- * A cached write allocates the holes it covers at once, as unwritten extents (a full
- * volume or a quota fails the write itself, never the lazy writer), grows the size Windows
- * sees and copies into the cache. The paging writes of the cache manager and the memory
- * manager put the data into those blocks through the core, which converts the extents and
- * moves the size on disk in the same transaction: until then the blocks read as zeros, so
- * a crash never shows stale data. Files with block maps (ext2/ext3 style) have no unwritten
- * extents: their blocks are allocated by the paging writes, or, on a volume with little space
- * left, as zeros by the cached write (alloc_holes). Non-cached writes go straight to the core. */
+ * A cached write immediately allocates any holes as unwritten extents, so that if the volume is
+ * full or the quota exceeded it's the write that fails, and not the lazy writer. It then
+ * increases the size seen by Windows and copies the data into the cache. Later, paging writes
+ * from the cache or memory manager write the data to these blocks using the core. This marks the
+ * extents as written and updates the size on disk in the same transaction. Until then the blocks
+ * read as zeroes, so a crash never exposes old data.
+ *
+ * Files with block maps (as in ext2 and ext3) can't have unwritten extents. The paging write
+ * allocates their blocks or, if the volume is low on space, the cached write allocates and
+ * zeroes them (alloc_holes).
+ *
+ * Non-cached writes go directly to the core. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -24,13 +28,13 @@ static NTSTATUS core_status(int err) {
     return e4_status(err);
 }
 
-/* the largest file size the volume allows (2^32 blocks; 2^32-1 for block maps is close
- * enough for a quick refusal, the core refuses the rest) */
+/* Returns the maximum file size, which is 2^32 blocks. For block maps it's really 2^32 - 1, but
+ * this is only a quick check, and the core refuses anything else. */
 static uint64_t max_size(e4_vcb* vcb) {
     return ((uint64_t)1 << 32) * vcb->block_size - vcb->block_size;
 }
 
-/* whether [off, off+len) has holes (blocks the cache would have to allocate) */
+/* Whether [off, off + len) contains holes, for which the cache would have to allocate blocks. */
 static bool has_holes(struct e4_inode* in, uint32_t bbits, uint64_t off, uint64_t len) {
     uint64_t lb = off >> bbits, end = (off + len - 1) >> bbits;
     while (lb <= end) {
@@ -44,8 +48,9 @@ static bool has_holes(struct e4_inode* in, uint32_t bbits, uint64_t off, uint64_
     return false;
 }
 
-/* Preallocating [off, end) failed: the blocks it did get past the file's end go back, or nobody could use them for as
- * long as the file is there. main held exclusively */
+/* Preallocating [off, end) has failed. Free any blocks that we did get past the end of the file,
+ * as otherwise nobody could use them for as long as the file exists. Called with main held
+ * exclusively. */
 void e4_undo_prealloc(e4_fcb* fcb, uint64_t off, uint64_t end) {
     uint64_t mask = fcb->vcb->block_size - 1;
     uint64_t used = max(fcb->attr.size, (uint64_t)fcb->header.FileSize.QuadPart);
@@ -57,12 +62,13 @@ void e4_undo_prealloc(e4_fcb* fcb, uint64_t off, uint64_t end) {
     e4_ilock_excl(fcb->inode);
     e4_fallocate(fcb->inode, from, end - from, E4_FALLOC_PUNCH | E4_FALLOC_KEEP_SIZE);
     e4_iunlock(fcb->inode);
-    /* (those that were there before go as well: a write mustn't count on them) */
+    /* this also frees blocks that were already there, so a write mustn't rely on them */
     if (fcb->alloc_valid_end > from)
         fcb->alloc_valid_end = from;
 }
 
-/* allocates the holes of a range for a cached write; the inode locked exclusively */
+/* Allocates blocks for holes in the range of a cached write. The inode has to be locked
+ * exclusively. */
 static int alloc_holes(e4_fcb* fcb, uint64_t off, ULONG len) {
     struct e4_inode* in = fcb->inode;
     int err = e4_fallocate(in, off, len, E4_FALLOC_KEEP_SIZE);
@@ -71,9 +77,10 @@ static int alloc_holes(e4_fcb* fcb, uint64_t off, ULONG len) {
 
     if (err != E4_ERR_UNSUPP)
         return err;
-    /* A block map has no unwritten blocks: the paging write allocates. That may wait while the volume has more
-     * space than all of the memory could fill, twice; else the blocks are allocated now, as zeros: once the program
-     * has been told that its data is written, there is nobody left to tell that the disk was full. */
+    /* Block maps can't have unwritten blocks, so the paging write has to allocate them. This is
+     * safe as long as the volume has more free space than twice the size of the memory. If not,
+     * allocate the blocks now and zero them. Once we've told the program that its data has been
+     * written, there's no way to report that the disk is full. */
     e4_statfs(fcb->vcb->fs, &st);
     if (st.avail_blocks * st.block_size / PAGE_SIZE > 2ULL * SharedUserData->NumberOfPhysicalPages)
         return err;
@@ -84,7 +91,7 @@ static int alloc_holes(e4_fcb* fcb, uint64_t off, ULONG len) {
     return err;
 }
 
-/* the blocks of a cached write, before its data is accepted: unwritten extents */
+/* Allocates the blocks for a cached write as unwritten extents, before accepting its data. */
 static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
     struct e4_inode* in = fcb->inode;
     uint64_t end = off + len;
@@ -95,7 +102,7 @@ static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
     if (end <= fcb->alloc_valid_end)
         return STATUS_SUCCESS;
 
-    /* past the size on disk and the preallocated tail there is nothing to look for */
+    /* There can't be anything past the size on disk and the preallocated end. */
     if (off < max(fcb->attr.size, fcb->prealloc_end)) {
         e4_ilock_shared(in);
         bool holes = has_holes(in, bbits, off, len);
@@ -119,7 +126,8 @@ static NTSTATUS prealloc(e4_fcb* fcb, uint64_t off, ULONG len) {
     return Status;
 }
 
-/* the inode grew for a write that failed: not past the end that Windows knows. main held exclusively */
+/* A write has failed after extending the inode. Truncate it back to the size known by Windows.
+ * Called with main held exclusively. */
 static void cut_to_size(e4_fcb* fcb) {
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
     struct e4_attr attr;
@@ -131,7 +139,8 @@ static void cut_to_size(e4_fcb* fcb) {
     e4_iunlock(fcb->inode);
 }
 
-/* e4_write, but all of it or an error: to e4_write, a part is a success */
+/* Like e4_write, but returns an error if not everything was written. e4_write treats a partial
+ * write as a success. */
 static int write_all(struct e4_inode* in, uint64_t off, const uint8_t* buf, size_t len) {
     while (len) {
         size_t done = 0;
@@ -146,9 +155,10 @@ static int write_all(struct e4_inode* in, uint64_t off, const uint8_t* buf, size
     return 0;
 }
 
-/* The file grows from old to (at least) upto: its cached page at old may hold bytes past
- * the old end (an earlier, larger size; mapped writes past the end), which must read as
- * zeros now. Pages wholly past the old end were never kept (or the cache purged them). */
+/* The file is growing from old to at least upto. Its cached page at old might contain bytes past
+ * the old end, either because it used to be larger or because of writes to a mapping. These have
+ * to read as zeroes now. Pages that are completely past the old end aren't an issue, as we never
+ * kept them or the cache has purged them. */
 static void zero_cached_tail(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t old, uint64_t upto) {
     LARGE_INTEGER s, e;
     uint64_t page_end = (old + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
@@ -164,11 +174,12 @@ static void zero_cached_tail(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t old, uint64_
     }
 }
 
-/* Before the size moves past eof (either way): the page holding eof goes to disk (paging
- * writes stop at the size, so nothing past it) and leaves memory, so that it's read anew
- * with the core's zeros past the end. Works with the data section alone (no cache map:
- * the file was mapped, or its cache map went with its handles). from_page_on: everything
- * from that page on goes (shrinking). False if a user's view keeps the page. */
+/* Called before the size changes from eof, in either direction. Writes the page containing eof
+ * to disk, which excludes anything past the end as paging writes stop there. It's then removed
+ * from memory, so that the next read gets the core's zeroes past the end. This only needs the
+ * data section, as there might not be a cache map if the file was mapped or its handles are
+ * closed. from_page_on, for shrinking, also removes everything after that page. Returns false if
+ * the page is still mapped by a program. */
 static bool drop_eof_page(e4_fcb* fcb, uint64_t eof, bool from_page_on) {
     IO_STATUS_BLOCK iosb;
     LARGE_INTEGER s;
@@ -186,10 +197,10 @@ static bool drop_eof_page(e4_fcb* fcb, uint64_t eof, bool from_page_on) {
     return CcPurgeCacheSection(&fcb->sop, &s, from_page_on ? 0 : PAGE_SIZE, FALSE) != FALSE;
 }
 
-/* Collects pure E4_MAP_DATA runs for a block-aligned in-place overwrite within on-disk size.
- * Caller holds e4_ilock_shared(fcb->inode).
- * Returns STATUS_SUCCESS with *out_nruns, STATUS_BUFFER_OVERFLOW if > max_runs (fall back
- * to sync write_inplace_mdl), STATUS_NOT_SUPPORTED if not pure E4_MAP_DATA, or error. */
+/* Finds the extents for overwriting whole blocks in place, within the size on disk. The caller
+ * holds e4_ilock_shared(fcb->inode). Returns STATUS_SUCCESS and sets *out_nruns if all of them
+ * are E4_MAP_DATA, and STATUS_NOT_SUPPORTED if they aren't. If there are more than max_runs this
+ * returns STATUS_BUFFER_OVERFLOW, and the caller uses the synchronous write_inplace_mdl. */
 static NTSTATUS collect_write_runs(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, ULONG len, e4_io_run* runs, ULONG max_runs,
                                    ULONG* out_nruns, bool allow_unwritten, bool* unwritten) {
     uint32_t bs = vcb->block_size;
@@ -203,7 +214,7 @@ static NTSTATUS collect_write_runs(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, ULONG
 
     if ((off & (bs - 1)) || (len & (bs - 1)) || !total_blocks)
         return STATUS_NOT_SUPPORTED;
-    if (vcb->flags & VCB_READONLY)      /* (dismounting waits for what got past this) */
+    if (vcb->flags & VCB_READONLY)      /* dismounting waits for anybody who has got past this */
         return STATUS_MEDIA_WRITE_PROTECTED;
     e4_getattr(fcb->inode, &attr);
     if ((attr.flags & (E4_INLINE_DATA_FL | E4_APPEND_FL | E4_IMMUTABLE_FL | E4_VERITY_FL)) || attr.encrypted ||
@@ -218,7 +229,7 @@ static NTSTATUS collect_write_runs(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, ULONG
         if (m.kind == E4_MAP_UNWRITTEN && allow_unwritten && m.len) {
             *unwritten = true;
         } else if (m.kind != E4_MAP_DATA || m.len == 0) {
-            /* blocks to allocate first (fill_direct), in extent-mapped files */
+            /* for files with extents, we need to allocate blocks first (fill_direct) */
             return (attr.flags & E4_EXTENTS_FL) && m.kind != E4_MAP_DATA ? STATUS_MORE_PROCESSING_REQUIRED
                                                                          : STATUS_NOT_SUPPORTED;
         }
@@ -246,9 +257,10 @@ static NTSTATUS collect_write_runs(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, ULONG
     return STATUS_SUCCESS;
 }
 
-/* Zero-relock MDL in-place overwrite of already-allocated E4_MAP_DATA blocks within the
- * inode's on-disk size. Caller holds e4_ilock_shared(fcb->inode). Returns STATUS_NOT_SUPPORTED
- * if any block is not E4_MAP_DATA or extends past on-disk size (caller falls back to e4_write). */
+/* Overwrites blocks in place directly from an MDL, without taking the lock again. All blocks
+ * have to be E4_MAP_DATA and within the inode's size on disk. If not, this returns
+ * STATUS_NOT_SUPPORTED, and the caller uses e4_write instead. The caller holds
+ * e4_ilock_shared(fcb->inode). */
 static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL mdl, ULONG len) {
     uint32_t bs = vcb->block_size;
     uint32_t bbits = e4_block_bits(vcb);
@@ -260,7 +272,7 @@ static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL m
 
     if ((off & (bs - 1)) || (len & (bs - 1)) || !total_blocks)
         return STATUS_NOT_SUPPORTED;
-    if (vcb->flags & VCB_READONLY)      /* (dismounting waits for what got past this) */
+    if (vcb->flags & VCB_READONLY)      /* dismounting waits for anybody who has got past this */
         return STATUS_MEDIA_WRITE_PROTECTED;
     e4_getattr(fcb->inode, &attr);
     if ((attr.flags & (E4_INLINE_DATA_FL | E4_APPEND_FL | E4_IMMUTABLE_FL | E4_VERITY_FL)) || attr.encrypted ||
@@ -273,11 +285,11 @@ static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL m
     if (first.kind != E4_MAP_DATA || first.len == 0)
         return STATUS_NOT_SUPPORTED;
 
-    /* Common case: single contiguous extent covers the whole write. */
+    /* Usually, a single extent covers the whole write. */
     if (first.len >= total_blocks)
         return e4_kdev_mdl_io(&vcb->kdev, IRP_MJ_WRITE, first.pblk << bbits, mdl, 0, len);
 
-    /* Multi-extent: verify remaining extents are all E4_MAP_DATA before writing. */
+    /* If there are several, check that all of them are E4_MAP_DATA before writing anything. */
     uint32_t cur = lblk + first.len;
     uint32_t rem = total_blocks - first.len;
     while (rem) {
@@ -315,8 +327,8 @@ static NTSTATUS write_inplace_mdl(e4_vcb* vcb, e4_fcb* fcb, uint64_t off, PMDL m
     return STATUS_SUCCESS;
 }
 
-/* paging writes: the cache manager's and the memory manager's (whole pages, the last
- * one past the end of the file) */
+/* Paging writes, from the cache manager and memory manager. These consist of whole pages, the
+ * last of which can go past the end of the file. */
 static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULONG_PTR* info) {
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
     uint8_t* buf;
@@ -324,7 +336,7 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
 
     *info = len;
     if (!fcb->inode || off >= size)
-        return STATUS_SUCCESS;  /* deleted or the tail of the last page */
+        return STATUS_SUCCESS;  /* it was deleted, or this is the rest of the last page */
     if (!Irp->MdlAddress)
         return STATUS_INVALID_PARAMETER;
 
@@ -372,13 +384,16 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
     return STATUS_SUCCESS;
 }
 
-/* A non-cached write over blocks still to allocate (a file sized with SetEndOfFile and then
- * written unbuffered, as CopyFile does with large files) runs in a worker thread, so that the
- * caller's next overlapped writes go out meanwhile instead of waiting behind it. The blocks
- * are allocated unwritten (they read as zeros until the data is down), written without the
- * inode lock, then marked written; the FCB stays locked shared all along, which keeps out
- * truncation, cleanup and the cached paths. STATUS_NOT_SUPPORTED: the ordinary path, which
- * also reports errors such as a full disk. */
+/* Handles non-cached writes to blocks that haven't been allocated yet. This happens if a file is
+ * extended with SetEndOfFile and then written unbuffered, as CopyFile does with large files.
+ * It's done in a worker thread, so that the caller can carry on with its next overlapped writes
+ * rather than waiting for this one.
+ *
+ * We allocate the blocks as unwritten, meaning they read as zeroes for now, write to them
+ * without holding the inode's lock, and then mark them as written. The FCB stays locked shared
+ * throughout, to keep out truncation, cleanup and cached I/O. If this returns
+ * STATUS_NOT_SUPPORTED, the caller has to use the normal path, which also reports errors such as
+ * a full disk. */
 static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len) {
     PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
     e4_io_run runs[E4_MAX_ASYNC_RUNS];
@@ -394,7 +409,7 @@ static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         len > (uint64_t)fcb->header.FileSize.QuadPart - off)
         goto out;
     e4_ilock_excl(fcb->inode);
-    /* the size on disk may lag behind ours: no data beyond it */
+    /* The size on disk can be lower than ours. There's no data after that. */
     e4_getattr(fcb->inode, &attr);
     err = off + len > attr.size ? E4_ERR_RANGE : e4_fallocate(fcb->inode, off, len, E4_FALLOC_KEEP_SIZE);
     e4_iunlock(fcb->inode);
@@ -417,8 +432,9 @@ static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
             st = core_status(err);
     }
     if (fcb->sop.DataSectionObject) {
-        /* a cached read opened the cache meanwhile (it does that under a shared lock too) and
-         * may hold the zeros the unwritten extents read as */
+        /* A cached read might have created a cache map in the meantime, as it does so with a
+         * shared lock as well. In that case the cache can contain zeroes from the unwritten
+         * extents. */
         LARGE_INTEGER loff;
         loff.QuadPart = (LONGLONG)off;
         ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
@@ -455,7 +471,7 @@ static void __stdcall fill_work(PDEVICE_OBJECT dev, PVOID ctx) {
     UNREFERENCED_PARAMETER(dev);
     FsRtlEnterFileSystem();
     IoSetTopLevelIrp(q->Irp);
-    if (q->vcb->flags & VCB_DISMOUNTED)     /* since it was posted */
+    if (q->vcb->flags & VCB_DISMOUNTED)     /* this happened after it was posted */
         st = STATUS_VOLUME_DISMOUNTED;
     else
         st = fill_direct(q->vcb, q->fcb, q->Irp, q->off, q->len);
@@ -469,7 +485,7 @@ static void __stdcall fill_work(PDEVICE_OBJECT dev, PVOID ctx) {
     e4_free(q);
 }
 
-/* hands the write to fill_work; false if it couldn't */
+/* Passes the write on to fill_work. Returns false if that isn't possible. */
 static bool post_fill(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len) {
     struct fill_req* q = e4_alloc(NonPagedPoolNx, sizeof(*q));
 
@@ -492,7 +508,8 @@ static bool post_fill(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG le
 
 static NTSTATUS write_posted(e4_vcb* vcb, PIRP Irp) { return write_irp(vcb, Irp, true); }
 
-/* as e4_fsd_read: requests that find others in flight go down from worker threads */
+/* As with e4_fsd_read, if there are already requests in progress, others are sent from worker
+ * threads. */
 NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     e4_fcb* fcb = e4_named_stream(Irp);
@@ -510,9 +527,7 @@ NTSTATUS e4_fsd_write(e4_vcb* vcb, PIRP Irp) {
     return write_irp(vcb, Irp, true);
 }
 
-/* ------------------------------------------------------------------------
- * A write request that isn't the memory manager's
- * ------------------------------------------------------------------------ */
+/* A write request that doesn't come from the memory manager. */
 
 typedef struct {
     e4_vcb* vcb;
@@ -522,8 +537,8 @@ typedef struct {
     LARGE_INTEGER off;
     ULONG len;
     bool nocache;
-    bool grew;          /* the file is longer than before */
-    ULONG_PTR done;     /* bytes written, for the caller */
+    bool grew;          /* whether the file has been extended */
+    ULONG_PTR done;     /* number of bytes written, to be returned to the caller */
 } write_req;
 
 static bool is_at_end(const LARGE_INTEGER* off) { return off->LowPart == FILE_WRITE_TO_END_OF_FILE && off->HighPart == -1; }
@@ -532,19 +547,19 @@ static bool is_at_pointer(const LARGE_INTEGER* off) {
     return off->LowPart == FILE_USE_FILE_POINTER_POSITION && off->HighPart == -1;
 }
 
-/* the metadata and the device's cache, too, for a handle that writes through */
+/* For write-through handles, also flushes the metadata and the device's cache. */
 static NTSTATUS sync_through(e4_vcb* vcb, PFILE_OBJECT fo) {
     int err = (fo->Flags & FO_WRITE_THROUGH) ? e4_sync(vcb->fs) : 0;
 
     return err ? core_status(err) : STATUS_SUCCESS;
 }
 
-/* the end of a write whose caller filled the cache's pages itself */
+/* Completes a write for which the caller has filled the cache's pages itself. */
 static NTSTATUS complete_mdl(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status = STATUS_SUCCESS;
 
-    /* (through a write-through handle this writes the data, which can fail) */
+    /* for a write-through handle this writes the data, which might fail */
     __try {
         CcMdlWriteComplete(sl->FileObject, &sl->Parameters.Write.ByteOffset, Irp->MdlAddress);
     } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
@@ -568,7 +583,7 @@ static NTSTATUS check_writable(e4_vcb* vcb, e4_fcb* fcb) {
     return STATUS_SUCCESS;
 }
 
-/* what every write leaves behind; main held */
+/* Updates the state after a successful write. Called with main held. */
 static void note_written(write_req* w, uint64_t off) {
     if (w->fo->Flags & FO_SYNCHRONOUS_IO)
         w->fo->CurrentByteOffset.QuadPart = (LONGLONG)(off + w->done);
@@ -577,9 +592,11 @@ static void note_written(write_req* w, uint64_t off) {
         w->fo->Flags |= FO_FILE_SIZE_CHANGED;
 }
 
-/* Whole blocks that an uncached file has already, around the cache: under shared locks, right from the caller's buffer
- * and without a journal commit, so that many run at once. STATUS_NOT_SUPPORTED: it takes the ordinary way.
- * STATUS_PENDING: the request is completed elsewhere, and may be gone already. */
+/* Overwrites whole existing blocks of a file that isn't cached, bypassing the cache. This uses
+ * shared locks and the caller's buffer, and doesn't need a journal commit, so any number of
+ * these can run at the same time. STATUS_NOT_SUPPORTED means that the caller has to use the
+ * normal path. For STATUS_PENDING the request gets completed elsewhere, and might no longer
+ * exist. */
 static NTSTATUS overwrite_direct(write_req* w, bool may_post) {
     e4_fcb* fcb = w->fcb;
     LARGE_INTEGER at = w->off;
@@ -610,7 +627,8 @@ static NTSTATUS overwrite_direct(write_req* w, bool may_post) {
     if (NT_SUCCESS(Status)) {
         e4_fcb_async_begin(fcb);
         e4_iunlock(fcb->inode);
-        /* (before it goes out: once it's completed, the file may be closed and its FCB freed) */
+        /* do this before sending it, as once it completes the file could be closed and its FCB
+         * freed */
         ExReleaseResourceLite(&fcb->main);
         Status = e4_kdev_mdl_io_async(&w->vcb->kdev, fcb, w->Irp, w->fo, IRP_MJ_WRITE, runs, nruns, off, w->len, w->len,
                                       true, false);
@@ -618,12 +636,12 @@ static NTSTATUS overwrite_direct(write_req* w, bool may_post) {
             e4_fcb_async_end(fcb);
         return Status;
     }
-    if (Status == STATUS_MORE_PROCESSING_REQUIRED) { /* blocks have to be allocated */
+    if (Status == STATUS_MORE_PROCESSING_REQUIRED) { /* we need to allocate blocks */
         e4_iunlock(fcb->inode);
         ExReleaseResourceLite(&fcb->main);
         return may_post && post_fill(w->vcb, fcb, w->Irp, off, w->len) ? STATUS_PENDING : STATUS_NOT_SUPPORTED;
     }
-    if (Status == STATUS_BUFFER_OVERFLOW) /* in too many pieces, or its caller waits anyway */
+    if (Status == STATUS_BUFFER_OVERFLOW) /* there are too many extents, or the caller is waiting for it anyway */
         Status = write_inplace_mdl(w->vcb, fcb, off, w->Irp->MdlAddress, w->len);
     e4_iunlock(fcb->inode);
     if (NT_SUCCESS(Status))
@@ -636,7 +654,7 @@ static NTSTATUS overwrite_direct(write_req* w, bool may_post) {
     return Status;
 }
 
-/* the file reaches up to end at least; main held exclusively */
+/* Extends the file to at least end. Called with main held exclusively. */
 static NTSTATUS grow_to(write_req* w, uint64_t end) {
     NTSTATUS Status;
 
@@ -652,8 +670,10 @@ static NTSTATUS grow_to(write_req* w, uint64_t end) {
     return Status;
 }
 
-/* The data into the cache's pages, or (MDL) the pages to the caller. buf is NULL for the request's own buffer. The cache
- * manager raises (a bad buffer, a page it couldn't read): the locks held here must still go. */
+/* Copies the data to the cache, or for MDL writes returns the cache's pages to the caller. If
+ * buf is NULL we use the request's own buffer. The cache manager raises an exception if the
+ * buffer is invalid or it can't read a page, and we still have to release our locks in that
+ * case. */
 static NTSTATUS copy_to_cache(write_req* w, void* buf) {
     bool wants_pages = !buf && (IoGetCurrentIrpStackLocation(w->Irp)->MinorFunction & IRP_MN_MDL);
     NTSTATUS Status = STATUS_SUCCESS;
@@ -683,10 +703,11 @@ static NTSTATUS copy_to_cache(write_req* w, void* buf) {
 static NTSTATUS write_cached(write_req* w) {
     e4_fcb* fcb = w->fcb;
     uint64_t off = (uint64_t)w->off.QuadPart, old = (uint64_t)fcb->header.FileSize.QuadPart;
-    /* A gap between the old end and the write has to read as zeros. A write that begins at the old end or before leaves
-     * none: it replaces whatever the page held there, and what it holds past the new end is seen to when the file grows
-     * again. (Dropped for each of these, a log's or a database journal's last page went to disk and back with every line
-     * appended.) */
+    /* If there's a gap between the old end and the write, it has to read as zeroes. If the write
+     * starts at the old end or before that there's no gap, as it replaces whatever the page
+     * contained. Anything past the new end is dealt with when the file grows again. If we
+     * dropped the page for these as well, the last page of a log or database journal would be
+     * written and read back for every line appended. */
     bool gap = false;
     NTSTATUS Status = prealloc(fcb, off, w->len);
 
@@ -702,15 +723,17 @@ static NTSTATUS write_cached(write_req* w) {
     if (gap)
         zero_cached_tail(fcb, w->fo, old, off);
     Status = copy_to_cache(w, NULL);
-    /* (write-through: the data went to disk with the copy) */
+    /* because of write-through, the data was written along with the copy */
     return NT_SUCCESS(Status) ? sync_through(w->vcb, w->fo) : Status;
 }
 
-/* The cached copies of the range go to disk first, then away; not *purged: a program has them mapped */
+/* Writes the cached data in the range to disk and then purges it. *purged is set to false if a
+ * program has it mapped. */
 static NTSTATUS purge_range(write_req* w, bool* purged) {
     e4_fcb* fcb = w->fcb;
-    /* The only handle, and it doesn't use the cache: all goes, with the section that an earlier reader (a scanner) has
-     * left, so that the next writes can go down at once (overwrite_direct) */
+    /* If this is the only handle and it doesn't use the cache, purge the whole file. This also
+     * gets rid of the section if somebody else has read the file, such as a virus scanner, so
+     * that further writes can use overwrite_direct. */
     bool all = fcb->handles == 1 && !w->fo->PrivateCacheMap;
     PLARGE_INTEGER from = all ? NULL : &w->off;
     ULONG len = all ? 0 : w->len;
@@ -730,7 +753,8 @@ static NTSTATUS purge_range(write_req* w, bool* purged) {
     return STATUS_SUCCESS;
 }
 
-/* a program has the range mapped: through the cache and down at once, so that its view and the disk agree */
+/* A program has the range mapped. So write through the cache and flush it straight away, to keep
+ * the mapping and the disk consistent. */
 static NTSTATUS write_under_view(write_req* w, void* buf) {
     IO_STATUS_BLOCK iosb;
     NTSTATUS Status = prealloc(w->fcb, (uint64_t)w->off.QuadPart, w->len);
@@ -754,7 +778,7 @@ static NTSTATUS write_to_disk(write_req* w, const uint8_t* buf) {
     err = write_all(w->fcb->inode, (uint64_t)w->off.QuadPart, buf, w->len);
     e4_iunlock(w->fcb->inode);
     if (err) {
-        cut_to_size(w->fcb);    /* a part may be there */
+        cut_to_size(w->fcb);    /* part of it might have been written */
         return core_status(err);
     }
     w->done = w->len;
@@ -784,19 +808,20 @@ static NTSTATUS write_uncached(write_req* w) {
     return NT_SUCCESS(Status) ? sync_through(w->vcb, w->fo) : Status;
 }
 
-/* main held exclusively */
+/* Does the write. Called with main held exclusively. */
 static NTSTATUS write_locked(write_req* w) {
     e4_fcb* fcb = w->fcb;
     NTSTATUS Status;
 
-    /* resolved once: a retry writes at the same place (an append mustn't land twice) */
+    /* Only work this out once, so that retrying writes to the same place. Otherwise the data
+     * could be appended twice. */
     if (is_at_end(&w->off))
         w->off = fcb->header.FileSize;
     else if (is_at_pointer(&w->off))
         w->off = w->fo->CurrentByteOffset;
     if (w->off.QuadPart < 0)
         return STATUS_INVALID_PARAMETER;
-    /* append-only files take writes at their end only */
+    /* append-only files can only be written to at their end */
     if ((fcb->attr.flags & E4_APPEND_FL) && w->off.QuadPart != fcb->header.FileSize.QuadPart)
         return STATUS_ACCESS_DENIED;
     if ((uint64_t)w->off.QuadPart + w->len > max_size(w->vcb))
@@ -845,8 +870,9 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     if (Status != STATUS_NOT_SUPPORTED)
         return e4_complete(Irp, Status, w.done);
 
-    /* too many dirty pages: wait here, with no lock held, until the disk has caught up (as the
-     * I/O manager's fast path does; without it a big copy to a slow disk fills the memory) */
+    /* If there are too many dirty pages, wait here for the disk to catch up, without holding any
+     * locks. The I/O manager's fast path does the same. Without this, a large copy to a slow
+     * disk fills up the memory. */
     if (!w.nocache)
         CcCanIWrite(w.fo, w.len, TRUE, FALSE);
     do {
@@ -863,11 +889,14 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? w.done : 0);
 }
 
-/* A cached write to a disk for quick removal (USB sticks) is done, no lock is held. Such a disk may be pulled out without
- * notice, so nothing waits in the cache for long: whoever writes waits for each megabyte to be on the disk, and hears of
- * it if that fails. The rest is written at the file's close, or by the commit thread within a second (tick_all).
- * It also keeps a big copy to a slow stick from filling the cache up to Windows' limit, after which everybody who writes
- * to the volume waits: creating a small file took over a minute. Other disks never get here. */
+/* Called after a cached write to a disk set to quick removal, such as a USB stick, without any
+ * locks held. These can be pulled out at any time, so data shouldn't stay in the cache for long.
+ * Programs have to wait for each megabyte to be written, and get told if that fails. The rest is
+ * written when the file is closed, or by the commit thread within a second (tick_all).
+ *
+ * This also stops a large copy to a slow stick from filling the cache up to the limit set by
+ * Windows. After that everybody writing to the volume has to wait, and creating a small file
+ * took more than a minute. Other disks aren't affected by this. */
 #define WRITE_BEHIND (1u << 20)
 
 NTSTATUS e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len) {
@@ -906,7 +935,7 @@ NTSTATUS e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t le
  * Size changes, unlinking
  * ------------------------------------------------------------------------ */
 
-/* SetEndOfFile and overwrites; main held exclusively */
+/* Used for SetEndOfFile and overwrites. Called with main held exclusively. */
 NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
     struct e4_attr attr;
@@ -920,11 +949,12 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     ls.QuadPart = (LONGLONG)size;
     if (size < old && !MmCanFileBeTruncated(&fcb->sop, &ls))
         return STATUS_USER_MAPPED_FILE;
-    /* growing: the old end's page leaves memory first (its bytes past the end) */
+    /* When extending, first remove the page with the old end from memory, as it can have data
+     * past that. */
     if (size > old)
         dropped = drop_eof_page(fcb, old, false);
     ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-    /* the cache lets go of the pages past a smaller size first */
+    /* When shrinking, the cache has to release the pages past the new size first. */
     if (size < old) {
         Status = e4_fcb_set_size(fcb, fo, size);
         if (!NT_SUCCESS(Status)) {
@@ -936,8 +966,9 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     e4_fcb_async_drain(fcb);
     e4_getattr(fcb->inode, &attr);
     err = e4_truncate(fcb->inode, size);
-    /* cached data that the file has blocks for, but that wasn't written yet, lay past the end that the disk knows:
-     * that was moved up to the new one, and now the blocks past it go */
+    /* The file had cached data in allocated blocks past the size on disk, which hadn't been
+     * written yet. That size has just been increased to the new one. Now free the blocks past
+     * it. */
     if (!err && size < old && attr.size < size)
         err = e4_truncate(fcb->inode, size);
     e4_iunlock(fcb->inode);
@@ -956,15 +987,17 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     ExReleaseResourceLite(&fcb->paging);
     if (NT_SUCCESS(Status) && size > old && !dropped)
         zero_cached_tail(fcb, fo, old, size);
-    /* shrinking: nothing past the new end stays in memory (the cache map's purge doesn't
-     * reach a data section without one), and its page is read anew with zeros past it */
+    /* When shrinking, nothing past the new end can stay in memory, and the page containing it
+     * has to be read again to get zeroes after the end. Purging the cache map doesn't affect the
+     * data section if there's no cache map. */
     if (NT_SUCCESS(Status) && size < old)
         drop_eof_page(fcb, size, true);
-    /* (also when it failed half-way, and when only blocks past the end were freed) */
+    /* this is also needed if it failed partway through, or if only blocks past the end were
+     * freed */
     if (fcb->alloc_valid_end > size)
         fcb->alloc_valid_end = size;
     if (NT_SUCCESS(Status) && size < old)
-        e4_fcb_reserve(fcb, 0);     /* (cut off with the rest) */
+        e4_fcb_reserve(fcb, 0);     /* this has been freed as well */
     if (NT_SUCCESS(Status) && size > old)
         fcb->grown_from = min(fcb->grown_from, old);
     else if (fcb->grown_from >= size)
@@ -973,10 +1006,12 @@ NTSTATUS e4_truncate_file(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     return Status;
 }
 
-/* A program writes into a mapped view without being told of a full disk: once the pages are to be written, there
- * is nobody left to tell, and the data is lost. NTFS gives a file its clusters when it is made longer. Here,
- * cached writes allocate their blocks, and what a program has made longer gets them when it is mapped for writing.
- * (Holes from before, as in a disk image that Linux made, stay.) main held exclusively. */
+/* If a program writes to a mapped view, there's no way to tell it that the disk is full. This
+ * only comes up when the pages get written, and the data would be lost. NTFS allocates a file's
+ * clusters when it's extended. We allocate blocks for cached writes when they happen, and for
+ * the part by which a program has extended the file, when it's mapped for writing. Older holes
+ * stay as they are, for example in a disk image created on Linux. Called with main held
+ * exclusively. */
 NTSTATUS e4_alloc_grown(e4_fcb* fcb) {
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart, from = fcb->grown_from;
     int err;
@@ -993,11 +1028,12 @@ NTSTATUS e4_alloc_grown(e4_fcb* fcb) {
             fcb->alloc_valid_end = max(fcb->alloc_valid_end, size);
     }
     e4_fcb_refresh(fcb);
-    /* (a block map whose file isn't that long on the disk yet: the paging writes allocate) */
+    /* this is a block map, and the size on disk hasn't been updated yet, so the paging writes
+     * allocate the blocks */
     return !err || err == E4_ERR_UNSUPP ? STATUS_SUCCESS : core_status(err);
 }
 
-/* removes the name (parent, name) of fcb's inode */
+/* Removes one of the names of fcb's inode, given by parent and name. */
 NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* name, unsigned len) {
     struct e4_inode* dir;
     int err;
@@ -1054,7 +1090,8 @@ static void flush_one(e4_fcb* fcb, void* ctx) {
         *Status = s;
 }
 
-/* every file's cached data, then (commit) the metadata and the device's cache */
+/* Writes the cached data of every file and, if commit is set, the metadata. Also flushes the
+ * device's cache in that case. */
 NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit) {
     NTSTATUS Status = STATUS_SUCCESS;
 
@@ -1081,7 +1118,8 @@ NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, e4_flush_volume(vcb, true), 0);
     Status = e4_flush_file(fcb);
     if (NT_SUCCESS(Status)) {
-        /* the metadata, and the device's cache (overwrites in place need no transaction) */
+        /* Write the metadata and flush the device's cache. Overwriting blocks in place doesn't
+         * need a transaction. */
         err = e4_sync(vcb->fs);
         if (err)
             Status = core_status(err);
@@ -1089,17 +1127,17 @@ NTSTATUS e4_flush(e4_vcb* vcb, PIRP Irp) {
     return e4_complete(Irp, Status, 0);
 }
 
-/* ------------------------------------------------------------------------
- * The commit thread: e4_tick about once a second on every writable volume, the commits of
- * volumes whose disk may be pulled out at any time, and freeing the dismounted volumes
- * ------------------------------------------------------------------------ */
+/* The commit thread. About once a second it calls e4_tick for every writable volume. It also
+ * does the commits for disks which can be pulled out at any time, and frees dismounted volumes. */
 
 #define TICK_MS  1000
-#define REAP_MS  20     /* how soon to look again for a dismounted volume's last users ... */
-#define REAP_FAST 50    /* ... so many times after one went; then at every tick */
-/* "Quick removal": how long after a change it's committed. Nobody pulls a disk out this soon,
- * and files copied one after another share their commits (one for each took ten writes to a USB
- * stick per small file). */
+/* How long to wait before checking again whether a dismounted volume is still in use. We do this up
+ * to REAP_FAST times after one has been freed, and then once per tick. */
+#define REAP_MS  20
+#define REAP_FAST 50    /* see above */
+/* For quick removal, how long after a change to commit. Nobody is going to pull out a disk that
+ * quickly, and it lets several files being copied share a commit. With a commit for each, it
+ * took ten writes to a USB stick per small file. */
 #define SOON_MS  100
 
 static KEVENT tick_stop, tick_soon;
@@ -1115,14 +1153,16 @@ static void write_rest(e4_fcb* fcb, void* ctx) {
     fcb->behind = 0;
     ExReleaseFastMutex(fcb->header.FastMutex);
     Status = e4_flush_file(fcb);
-    if (!NT_SUCCESS(Status)) /* (it's in the cache still: whoever flushes or closes the file hears of it) */
+    /* It's still in the cache, so anybody flushing or closing the file gets told about this. */
+    if (!NT_SUCCESS(Status))
         WARN("writing inode %u failed: %08lx\n", fcb->ino, Status);
 }
 
 static void tick_all(void) {
     e4_vcb* vcb;
 
-    /* no lock is held: a volume may take long (freed blocks are TRIMmed) */
+    /* Don't hold any locks here, as a volume can take a long time when freed blocks are being
+     * trimmed. */
     for (vcb = e4_vcb_next(NULL); vcb; vcb = e4_vcb_next(vcb)) {
         bool written = false;
         int err = 0;
@@ -1140,7 +1180,8 @@ static void tick_all(void) {
             continue;
         FsRtlEnterFileSystem();
         e4_purge_unlinked(vcb);
-        if (vcb->quick_removal) { /* it may be gone the next second: also what files that stay open have been given */
+        /* It could be gone at any time, so also write the data of files that are still open. */
+        if (vcb->quick_removal) {
             InterlockedExchange(&vcb->commit_soon, 0);
             written = InterlockedExchange(&vcb->unwritten, 0);
             if (written)
@@ -1148,10 +1189,11 @@ static void tick_all(void) {
             if (written || e4_commit_pending(vcb->fs))
                 err = e4_sync(vcb->fs);
         }
-        if (!err) /* always: while files are being copied, every tick finds a commit to make */
+        if (!err) /* do this every time, as while files are being copied there's always something to commit */
             err = e4_tick(vcb->fs);
         FsRtlExitFileSystem();
-        /* (an operation's failure does it as well: then there's nothing to commit, and no error here) */
+        /* this can also be because an operation failed, in which case there's nothing to commit
+         * and no error to report */
         if (e4_readonly(vcb->fs)) {
             ERR("the volume went read-only%s%s\n", err ? ": " : "", err ? e4_strerror(err) : "");
             e4_vcb_set(vcb, VCB_READONLY);

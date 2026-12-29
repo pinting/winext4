@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Orphans (Linux fs/ext4/orphan.c): inodes whose last name is gone while they are open,
- * and files in the middle of a truncation. They are linked from s_last_orphan through
- * i_dtime, or (orphan_file) listed in the slots of a special file whose blocks end with
- * a magic number and a checksum. A mount after a crash finishes them: deletes the
- * unlinked ones, truncates the others to their size. */
+ * Orphans, based on Linux fs/ext4/orphan.c. These are inodes which have lost their last name
+ * while still open, and files which are being truncated. They're either in a linked list, which
+ * starts at s_last_orphan and continues through i_dtime, or with orphan_file in the slots of a
+ * special file. Each block of that ends with a magic number and a checksum. When mounting after
+ * a crash we delete the unlinked inodes, and truncate the others to their size. */
 
 #include "e4_int.h"
 
@@ -13,7 +13,7 @@
  * The orphan file
  * ------------------------------------------------------------------------ */
 
-/* Linux: ext4_orphan_file_block_csum_verify (the physical block number) */
+/* see ext4_orphan_file_block_csum_verify in Linux, this uses the physical block number */
 static uint32_t of_csum(struct e4_fs *fs, uint64_t pblk, const uint8_t *data) {
     uint64_t b = pblk;
     uint32_t c = e4_crc32c(fs->orphan_file->csum_seed, &b, 8);
@@ -30,7 +30,7 @@ static int of_block(struct e4_fs *fs, uint32_t lblk, struct e4_buf **out) {
     err = e4_bread(fs, m.pblk, out);
     if (err)
         return err;
-    /* (with the lock: another thread may be changing a slot and the checksum) */
+    /* take the lock, as another thread might be changing a slot and the checksum */
     e4_os_mutex_lock(fs->orphan_lock);
     if (!(e4_buf_flags(*out) & E4_BUF_VERIFIED)) {
         const struct e4_orphan_block_tail *t = (const void *)((*out)->data + fs->block_size - sizeof(*t));
@@ -53,9 +53,9 @@ static int of_set(struct e4_tx *h, uint32_t slot, uint32_t ino) {
     int err = of_block(fs, lblk, &b);
     if (err)
         return err;
-    /* two orphans changing at once in one block (all of them share block 0 with large
-     * blocks): without the lock a checksum computed before the other's slot was written
-     * could be stored last */
+    /* Two orphans in the same block can change at the same time. With large blocks they're all
+     * in block 0. Without the lock, the last checksum to be stored might be one calculated
+     * before the other slot was written. */
     e4_os_mutex_lock(fs->orphan_lock);
     e4_memcpy(b->data + at * 4, &ino, 4);
     struct e4_orphan_block_tail *t = (void *)(b->data + fs->block_size - sizeof(*t));
@@ -77,7 +77,7 @@ int e4_orphan_init(struct e4_fs *fs) {
     if (err)
         return err;
     fs->orphan_per_block = (fs->block_size - (uint32_t)sizeof(struct e4_orphan_block_tail)) / 4;
-    /* (Linux refuses larger ones too; mke2fs makes no larger ones) */
+    /* Linux refuses larger ones as well, and mke2fs doesn't create any */
     if (!e4_is_reg(fs->orphan_file) || fs->orphan_file->size >> fs->block_bits > E4_ORPHAN_FILE_MAX_BLOCKS)
         return e4_corrupt(fs, "orphan file size", fs->orphan_file->ino);
     uint32_t blocks = (uint32_t)(fs->orphan_file->size >> fs->block_bits);
@@ -146,7 +146,7 @@ int e4_orphan_add(struct e4_tx *h, struct e4_inode *in) {
             e4_os_unlock(fs->sb_lock);
             return 0;
         }
-        /* full: the list, as Linux does */
+        /* If it's full, use the list, as Linux does. */
     }
     e4_raw(in)->i_dtime = fs->sb.s_last_orphan;
     fs->sb.s_last_orphan = in->ino;
@@ -161,9 +161,10 @@ int e4_orphan_add(struct e4_tx *h, struct e4_inode *in) {
     return e4_inode_write(h, in);
 }
 
-/* Changes the link in another inode on the list (which its users may be changing too: only
- * this field, under the lock e4_inode_write copies inodes under); sb_lock held, so that the
- * list changes with it and the inode, being on it, stays in memory. */
+/* Changes the link in another inode on the list. That inode might be in use, so change only this
+ * field, under the lock that e4_inode_write uses for copying inodes. The caller holds sb_lock,
+ * so that the list changes at the same time. Being on the list also means that the inode stays
+ * in memory. */
 static int set_link(struct e4_tx *h, struct e4_inode *in, uint32_t next) {
     struct e4_fs *fs = h->fs;
     uint64_t blk;
@@ -231,7 +232,7 @@ int e4_orphan_del(struct e4_tx *h, struct e4_inode *in) {
  * Recovery at mount
  * ------------------------------------------------------------------------ */
 
-/* finishes one orphan, which is on the in-memory list as its only (head) entry */
+/* Finishes one orphan, which has to be the only entry of the in-memory list. */
 static int finish(struct e4_fs *fs, struct e4_inode *in) {
     int err;
     if (e4_inode_links(in) == 0) {
@@ -260,7 +261,7 @@ static int finish(struct e4_fs *fs, struct e4_inode *in) {
 int e4_orphan_recover(struct e4_fs *fs) {
     int err = 0;
     unsigned n = 0;
-    bool left = false; /* orphans that couldn't be read now stay where they are */
+    bool left = false; /* set if there were orphans we couldn't read, which stay where they are */
 
     while (fs->sb.s_last_orphan && !err) {
         uint32_t ino = fs->sb.s_last_orphan;
@@ -274,8 +275,8 @@ int e4_orphan_recover(struct e4_fs *fs) {
         struct e4_inode *in;
         err = e4_iget_flags(fs, ino, true, &in);
         if (err == E4_ERR_NOMEM || err == E4_ERR_IO) {
-            /* no memory, an I/O error: the list stays for the next mount (dropped, its
-             * inodes would never be freed) */
+            /* This is because of memory or I/O. Keep the list for the next mount, as otherwise
+             * these inodes would never be freed. */
             E4_WARN("orphan inode %u can't be read now (%s): left for the next mount", ino, e4_strerror(err));
             left = true;
             err = 0;

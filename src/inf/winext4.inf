@@ -1,7 +1,7 @@
 ; SPDX-License-Identifier: GPL-2.0-or-later
 ; Copyright (C) 2026 Dénes Tornyi
 ;
-; WinExt4: installs winext4.sys as a file system driver started at boot.
+; WinExt4: installs winext4.sys as a filesystem driver which is started at boot.
 ; Install:   right-click, Install (or: rundll32 setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 132 winext4.inf)
 ; Uninstall: rundll32 setupapi.dll,InstallHinfSection DefaultUninstall.NTamd64 132 winext4.inf
 
@@ -38,7 +38,7 @@ DelService = %ServiceName%,0x200
 winext4.sys,,,0x4           ; COPYFLG_NOVERSIONCHECK
 
 [WinExt4.DeletedFiles]
-winext4.sys,,,0x1           ; DELFLG_IN_USE: the loaded driver goes at the next restart
+winext4.sys,,,0x1           ; DELFLG_IN_USE: a driver that's loaded gets removed at the next restart
 
 [WinExt4.Service]
 DisplayName    = %ServiceDisplay%

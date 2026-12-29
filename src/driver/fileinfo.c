@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * IRP_MJ_QUERY_INFORMATION (setting: setinfo.c). */
+ * IRP_MJ_QUERY_INFORMATION. For setting information see setinfo.c. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -9,7 +9,7 @@
 ULONG e4_ea_size(e4_fcb* fcb);
 
 static LONGLONG creation_time(const struct e4_attr* a) {
-    /* without a birth time (128-byte inodes), the modification time is the best guess */
+    /* inodes of 128 bytes don't store a creation time, so use the modification time */
     return e4_nt_time(a->has_crtime ? &a->crtime : &a->mtime);
 }
 
@@ -66,7 +66,8 @@ static void fill_stat(e4_fcb* fcb, e4_ccb* ccb, PIRP Irp, E4_FILE_STAT_INFORMATI
     s->EffectiveAccess = e4_effective_access(fcb, ccb, Irp);
 }
 
-/* copies a name into a variable-length structure; STATUS_BUFFER_OVERFLOW if it's cut */
+/* Copies a name to a structure of variable length. Returns STATUS_BUFFER_OVERFLOW if it had to
+ * be truncated. */
 static NTSTATUS put_name(ULONG fixed, ULONG avail, WCHAR* dst, const UNICODE_STRING* name, ULONG* used) {
     ULONG room = avail > fixed ? avail - fixed : 0;
     ULONG n = min(room, (ULONG)name->Length) & ~1UL;
@@ -83,7 +84,7 @@ static const UNICODE_STRING* display_name(e4_ccb* ccb, UNICODE_STRING* tmp) {
     return tmp;
 }
 
-/* the handle's name behind what the class has before it */
+/* Returns the handle's name, following the fixed part of the structure. */
 static NTSTATUS answer_name(e4_fcb* fcb, e4_ccb* ccb, ULONG fixed, ULONG len, FILE_NAME_INFORMATION* n, ULONG* used) {
     UNICODE_STRING tmp;
     const UNICODE_STRING* name;
@@ -131,7 +132,8 @@ static void fill_stat_lx(e4_fcb* fcb, e4_ccb* ccb, PIRP Irp, E4_FILE_STAT_LX_INF
         x->LxFlags |= E4_LX_FILE_CASE_SENSITIVE_DIR;
 }
 
-/* what a buffer has to have room for: all of an answer, or what comes before a name or a list */
+/* Returns the minimum size of the buffer. This is the size of the structure, or of its fixed
+ * part if it ends with a name or a list. */
 static ULONG least_length(FILE_INFORMATION_CLASS class) {
     switch (class) {
     case FileBasicInformation:          return sizeof(FILE_BASIC_INFORMATION);
@@ -154,7 +156,8 @@ static ULONG least_length(FILE_INFORMATION_CLASS class) {
     }
 }
 
-/* fcb: the stream's, if one is open. main held shared. *used is the least length, which names and lists change */
+/* fcb is the stream's FCB if this is for a stream. Called with main held shared. *used starts
+ * out as the minimum size, and gets changed for names and lists. */
 static NTSTATUS answer(e4_fcb* fcb, PIRP Irp, void* buf, ULONG len, ULONG* used) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     e4_fcb* file = e4_file_of(fcb);
@@ -236,7 +239,8 @@ static NTSTATUS answer(e4_fcb* fcb, PIRP Irp, void* buf, ULONG len, ULONG* used)
         FILE_COMPRESSION_INFORMATION* c = buf;
 
         RtlZeroMemory(c, sizeof(*c));
-        /* (the size itself, unless the file is one that can take less: GetCompressedFileSize) */
+        /* for GetCompressedFileSize, which returns the actual size unless it's a file that can
+         * use less space than that */
         c->CompressedFileSize.QuadPart = fcb->base                   ? fcb->header.FileSize.QuadPart
                                          : e4_is_sparse(&file->attr) ? (LONGLONG)e4_fcb_shown_space(file)
                                                                      : (LONGLONG)e4_fcb_shown_size(file);

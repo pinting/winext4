@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Extended attributes: the user.* xattrs are the file's EAs (the name without "user.").
- * WSL's $LXUID, $LXGID, $LXMOD and $LXDEV are synthesized from the inode when asked for
- * by name (they don't appear in listings: they aren't stored). */
+ * Extended attributes. A file's EAs are its user.* xattrs, with the "user." left out. We
+ * generate WSL's $LXUID, $LXGID, $LXMOD and $LXDEV from the inode when a program asks for them
+ * by name. As these aren't actually stored, we don't include them in listings. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -39,7 +39,7 @@ static bool name_eq(const char* a, unsigned alen, const char* b, unsigned blen) 
 static bool valid_ea_name(const char* name, unsigned len) {
     static const char bad[] = "\"*+,/:;<=>?[\\]|";
 
-    /* (e4_dos_set's, and named streams) */
+    /* DOSATTRIB is used by e4_dos_set, and the others are named streams */
     if (len == 0 || len > 254 || name_eq(name, len, "DOSATTRIB", 9) ||
         name_eq(name, len, E4_XATTR_REPARSE, sizeof(E4_XATTR_REPARSE) - 1) ||
         name_eq(name, len, E4_XATTR_OBJECT_ID, sizeof(E4_XATTR_OBJECT_ID) - 1) || e4_is_stream_attribute(name, len))
@@ -105,12 +105,12 @@ ULONG e4_ea_size_inode(struct e4_inode* in, bool encrypted, bool locked) {
     return s.total;
 }
 
-/* FileEaInformation: what a full listing would take */
+/* For FileEaInformation. Returns the size of a full listing. */
 ULONG e4_ea_size(e4_fcb* fcb) {
     return e4_ea_size_inode(fcb->inode, fcb->attr.encrypted, false);
 }
 
-/* a synthesized WSL EA; false if name isn't one */
+/* Generates one of WSL's EAs. Returns false if the name isn't one of these. */
 static bool lx_ea(e4_fcb* fcb, const char* name, unsigned len, uint8_t* val, ULONG* vlen) {
     unsigned type = fcb->attr.mode & E4_S_IFMT;
 
@@ -132,19 +132,19 @@ static bool lx_ea(e4_fcb* fcb, const char* name, unsigned len, uint8_t* val, ULO
     return true;
 }
 
-/* the answer to IRP_MJ_QUERY_EA */
+/* State for answering IRP_MJ_QUERY_EA. */
 struct ea_answer {
     uint8_t* out;       /* the caller's buffer */
     ULONG len;
     ULONG used;
-    ULONG last;         /* where the last entry is */
+    ULONG last;         /* offset of the last entry */
     ULONG count;
-    bool single;        /* one entry is wanted */
-    uint8_t* val;       /* room for a value: 64 KiB */
+    bool single;        /* only one entry is wanted */
+    uint8_t* val;       /* 64 KiB buffer for a value */
     ULONG vlen;
 };
 
-/* appends a FILE_FULL_EA_INFORMATION with the value in a->val */
+/* Appends a FILE_FULL_EA_INFORMATION for the value in a->val. */
 static NTSTATUS put_ea(struct ea_answer* a, const char* name, UCHAR nlen) {
     ULONG start = a->count ? (a->used + 3) & ~3UL : 0;
     ULONG size = entry_size(nlen, a->vlen);
@@ -177,7 +177,7 @@ static NTSTATUS read_value(e4_fcb* fcb, const struct ea_ent* e, struct ea_answer
     return err ? e4_status(err) : STATUS_SUCCESS;
 }
 
-/* those with the names in the list: empty if there's none */
+/* Returns the EAs named in the list. Those that don't exist have an empty value. */
 static NTSTATUS answer_by_name(e4_fcb* fcb, const struct collect* c, const uint8_t* list, ULONG len, struct ea_answer* a) {
     const ULONG fixed = FIELD_OFFSET(FILE_GET_EA_INFORMATION, EaName);
 
@@ -202,7 +202,7 @@ static NTSTATUS answer_by_name(e4_fcb* fcb, const struct collect* c, const uint8
     }
 }
 
-/* those from *index on, which moves on */
+/* Returns the EAs from *index onwards, and updates it. */
 static NTSTATUS answer_in_order(e4_fcb* fcb, const struct collect* c, ULONG* index, struct ea_answer* a) {
     if (c->n == 0)
         return STATUS_NO_EAS_ON_FILE;
@@ -220,7 +220,7 @@ static NTSTATUS answer_in_order(e4_fcb* fcb, const struct collect* c, ULONG* ind
     return STATUS_SUCCESS;
 }
 
-/* main and the inode's lock are held shared */
+/* Called with main and the inode's lock held shared. */
 static NTSTATUS answer_eas(e4_fcb* fcb, PIRP Irp, struct collect* c, struct ea_answer* a) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     e4_ccb* ccb = sl->FileObject->FsContext2;
@@ -233,10 +233,10 @@ static NTSTATUS answer_eas(e4_fcb* fcb, PIRP Irp, struct collect* c, struct ea_a
     __try {
         if (a->len && !Irp->MdlAddress && Irp->RequestorMode != KernelMode)
             ProbeForWrite(a->out, a->len, 1);
-        /* (the I/O manager has copied the caller's list into a kernel buffer) */
+        /* the I/O manager has already copied the caller's list to a kernel buffer */
         if (sl->Parameters.QueryEa.EaList && sl->Parameters.QueryEa.EaListLength)
             return answer_by_name(fcb, c, sl->Parameters.QueryEa.EaList, sl->Parameters.QueryEa.EaListLength, a);
-        /* (the index is 1-based in the request, 0-based in the CCB) */
+        /* the index starts at 1 in the request and at 0 in the CCB */
         if (sl->Flags & SL_INDEX_SPECIFIED)
             index = sl->Parameters.QueryEa.EaIndex ? sl->Parameters.QueryEa.EaIndex - 1 : 0;
         else if (sl->Flags & SL_RESTART_SCAN)
@@ -280,9 +280,9 @@ NTSTATUS e4_query_ea(e4_vcb* vcb, PIRP Irp) {
     return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? a.used : 0);
 }
 
-/* applies a FILE_FULL_EA_INFORMATION list (already validated): an empty value removes
- * the EA, names match case-insensitively (as on Windows); $LXUID, $LXGID and $LXMOD
- * change the owner and the permissions */
+/* Applies a list of FILE_FULL_EA_INFORMATION, which has already been checked. An empty value
+ * removes the EA. As on Windows, names are case-insensitive. $LXUID, $LXGID and $LXMOD change
+ * the owner and permissions. */
 NTSTATUS e4_apply_eas(e4_fcb* fcb, const FILE_FULL_EA_INFORMATION* eas, ULONG len) {
     struct collect c = { 0 };
     struct e4_setattr sa;
@@ -331,17 +331,17 @@ NTSTATUS e4_apply_eas(e4_fcb* fcb, const FILE_FULL_EA_INFORMATION* eas, ULONG le
                 sa.mask |= E4_SET_MODE;
             }
         } else if (name_eq(name, nlen, "$LXDEV", 6)) {
-            /* device numbers are given at creation, by mknod */
+            /* device numbers can only be set when creating the file, as with mknod */
         } else if (!valid_ea_name(name, nlen)) {
             Status = STATUS_INVALID_EA_NAME;
             break;
         } else {
-            /* the old spelling goes */
+            /* Remove the existing name if it differs in case. */
             for (i = 0; i < c.n && !err; i++) {
                 if (!c.e[i].nlen || !name_eq(c.e[i].name, c.e[i].nlen, name, nlen))
                     continue;
                 if (vlen && c.e[i].nlen == nlen && RtlEqualMemory(c.e[i].name, name, nlen))
-                    continue;   /* replaced in place below */
+                    continue;   /* this gets replaced below */
                 err = e4_xattr_set(fcb->inode, E4_XATTR_INDEX_USER, c.e[i].name, c.e[i].nlen, NULL, 0, 0);
                 if (err == E4_ERR_NODATA)
                     err = 0;
@@ -396,8 +396,8 @@ NTSTATUS e4_set_ea(e4_vcb* vcb, PIRP Irp) {
     buf = e4_user_buffer(Irp);
     if (!buf || !len)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-    /* a copy, always: the caller can still write to its buffer, and what's checked must be
-     * what's used */
+    /* Always make a copy, as the caller can still write to its buffer, and we have to use the
+     * same data that we checked. */
     {
         kbuf = e4_alloc(PagedPool, len);
         if (!kbuf)

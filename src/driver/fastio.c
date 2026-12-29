@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Fast I/O (cached reads and attribute queries without an IRP), byte-range locks and
+ * Fast I/O (cached reads, writes and attribute queries without an IRP), byte-range locks and
  * flushing. */
 
 #include "winext4.h"
 #include "ondisk.h"
 
-/* (a named stream is only read, written and asked for by IRP) */
+/* Named streams always use IRPs. */
 static e4_fcb* fast_fcb(PFILE_OBJECT fo) {
     e4_fcb* fcb = fo ? fo->FsContext : NULL;
 
@@ -114,7 +114,8 @@ static BOOLEAN __stdcall fast_read(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG le
     return r;
 }
 
-/* whether a write goes to the cache as it is: it stays within the size and needs no blocks */
+/* Whether a write can go directly to the cache, i.e. if it's within the file's size and doesn't
+ * need any new blocks. */
 static bool plain_write(e4_fcb* fcb, PFILE_OBJECT fo, const LARGE_INTEGER* off, ULONG len) {
     uint64_t end = (uint64_t)off->QuadPart + len;
 
@@ -125,8 +126,9 @@ static bool plain_write(e4_fcb* fcb, PFILE_OBJECT fo, const LARGE_INTEGER* off, 
            off->QuadPart >= 0 && end <= (uint64_t)fcb->header.FileSize.QuadPart && end <= fcb->alloc_valid_end;
 }
 
-/* FsRtlCopyWrite, but with our conditions looked at under the file's lock: a truncation or
- * a hole punched right after a look without it would leave the data without blocks */
+/* This is like FsRtlCopyWrite, but checks our own conditions while holding the file's lock. If
+ * we checked them without the lock, somebody could truncate the file or punch a hole straight
+ * after, and the data wouldn't have any blocks. */
 static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG len, BOOLEAN wait, ULONG key, PVOID buf,
                                     PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT dev) {
     e4_fcb* fcb = fast_fcb(fo);
@@ -143,7 +145,8 @@ static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG l
     n.QuadPart = len;
     FsRtlEnterFileSystem();
     if (ExAcquireResourceSharedLite(&fcb->main, wait)) {
-        /* (a write that others must hear of takes the IRP's path; none is granted under this lock) */
+        /* If this has to break an oplock, use an IRP instead. No new oplock can be granted while
+         * we hold this lock. */
         if (fo->PrivateCacheMap && plain_write(fcb, fo, off, len) && !FsRtlCurrentOplock(&fcb->oplock) &&
             FsRtlFastCheckLockForWrite(&fcb->lock, off, &n, key, fo, IoGetCurrentProcess())) {
             IoSetTopLevelIrp((PIRP)FSRTL_FAST_IO_TOP_LEVEL_IRP);
@@ -151,7 +154,7 @@ static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG l
                 r = CcCopyWrite(fo, off, len, wait, buf);
             } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER
                                                                     : EXCEPTION_CONTINUE_SEARCH) {
-                r = FALSE;      /* an IRP reports it */
+                r = FALSE;      /* let the IRP return the error */
             }
             IoSetTopLevelIrp(NULL);
         }
@@ -178,7 +181,7 @@ static BOOLEAN __stdcall fast_lock(PFILE_OBJECT fo, PLARGE_INTEGER off, PLARGE_I
     UNREFERENCED_PARAMETER(dev);
     if (!fcb || !fcb->inode || fcb->is_dir)
         return FALSE;
-    /* who has a read cache has to hear of a lock: the IRP's path */
+    /* A byte-range lock has to break read caching, so use an IRP. */
     if (FsRtlCurrentOplock(&fcb->oplock))
         return FALSE;
     FsRtlEnterFileSystem();
@@ -238,8 +241,9 @@ static BOOLEAN __stdcall fast_mdl_read(PFILE_OBJECT fo, PLARGE_INTEGER off, ULON
     return FsRtlMdlReadDev(fo, off, len, key, mdl, iosb, dev);
 }
 
-/* A section is about to be made of the file, or flushed: it's locked for that, as Windows would do by itself. If it is
- * to be written through, it needs blocks: see e4_alloc_grown. */
+/* Called when somebody is about to create a section for the file or flush it. We lock the file
+ * for this, as Windows would by default. If the section can be written to, it needs blocks, see
+ * e4_alloc_grown. */
 static NTSTATUS NTAPI acquire_for_section(PFS_FILTER_CALLBACK_DATA data, PVOID* context) {
     PFSRTL_COMMON_FCB_HEADER header = data->FileObject->FsContext;
     ULONG protection = data->Parameters.AcquireForSectionSynchronization.PageProtection;
@@ -318,7 +322,7 @@ NTSTATUS e4_lock_control(e4_vcb* vcb, PIRP Irp) {
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
     if (sl->MinorFunction == IRP_MN_LOCK)
         e4_oplock_news(fcb, Irp);
-    Status = FsRtlProcessFileLock(&fcb->lock, Irp, NULL);   /* completes the IRP */
+    Status = FsRtlProcessFileLock(&fcb->lock, Irp, NULL);   /* this completes the IRP */
     e4_fast_io_update(fcb);
     ExReleaseResourceLite(&fcb->main);
     return Status;

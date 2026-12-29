@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * In-memory inodes: loading and validating on-disk inodes (after Linux's __ext4_iget,
- * fs/ext4/inode.c), the inode table of referenced inodes, attribute decoding. */
+ * In-memory inodes. This loads and checks on-disk inodes, based on Linux's __ext4_iget
+ * (fs/ext4/inode.c), decodes their attributes, and keeps the table of inodes with references. */
 
 #include "e4_int.h"
 
@@ -10,7 +10,7 @@ static inline uint32_t ihash(struct e4_fs *fs, uint32_t ino) {
     return (ino * 0x9E3779B1u >> 16) & fs->ihash_mask;
 }
 
-/* where inode ino is on the disk. Returns NULL, or why there is no such inode */
+/* Finds inode ino on disk. Returns NULL on success, or otherwise why there's no such inode. */
 static const char *locate(struct e4_fs *fs, uint32_t ino, uint64_t *blk, uint32_t *off) {
     if (ino == 0 || ino > fs->inodes_count)
         return "inode number out of range";
@@ -51,7 +51,7 @@ static uint64_t raw_size(struct e4_fs *fs, const struct e4_inode_raw *r) {
     return r->i_size_lo;
 }
 
-/* validates a freshly read inode */
+/* Checks an inode that has just been read. */
 static int check_inode(struct e4_fs *fs, struct e4_inode *in, bool orphan) {
     struct e4_inode_raw *r = e4_raw(in);
 
@@ -71,7 +71,7 @@ static int check_inode(struct e4_fs *fs, struct e4_inode *in, bool orphan) {
         in->file_acl |= (uint64_t)r->i_file_acl_high << 32;
 
     if (r->i_links_count == 0 && in->ino >= fs->first_ino && !(r->i_flags & E4_EA_INODE_FL) && !orphan)
-        return E4_ERR_NOENT; /* deleted or never allocated: a stale reference */
+        return E4_ERR_NOENT; /* it was deleted or never allocated, so the reference is out of date */
     if (in->mode == 0 && in->ino >= fs->first_ino)
         return E4_ERR_NOENT;
     if (in->file_acl && (in->file_acl < fs->first_data_block || in->file_acl >= fs->blocks))
@@ -138,7 +138,7 @@ fail:
     return err;
 }
 
-/* the LRU list of unreferenced inodes; icache_lock held */
+/* the LRU list of unreferenced inodes, protected by icache_lock */
 static void lru_del(struct e4_fs *fs, struct e4_inode *in) {
     if (!in->on_lru)
         return;
@@ -180,8 +180,9 @@ static void unhash(struct e4_fs *fs, struct e4_inode *in) {
     fs->iseq[in->ino % E4_ISEQ]++;
 }
 
-/* Puts a new inode in the table. A deleted one with its number may still be there, its
- * number freed but its memory not yet: it leaves. False if the number is in use. */
+/* Adds a new inode to the table. There might still be a deleted one with the same number, which
+ * has been freed on disk but not yet in memory. If so, remove that from the table. Returns false
+ * if the number is in use. */
 bool e4_icache_add(struct e4_fs *fs, struct e4_inode *in) {
     struct e4_inode *o;
     uint32_t h = ihash(fs, in->ino);
@@ -209,7 +210,7 @@ static void inode_free(struct e4_inode *in) {
     e4_os_free(in);
 }
 
-/* drops the cached (unreferenced) inode ino, if there is one */
+/* Drops inode ino from the cache if it's unreferenced. */
 void e4_icache_forget(struct e4_fs *fs, uint32_t ino) {
     struct e4_inode *in;
     e4_os_mutex_lock(fs->icache_lock);
@@ -266,8 +267,8 @@ int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode *
         seq = fs->iseq[ino % E4_ISEQ];
         e4_os_mutex_unlock(fs->icache_lock);
         if (nin) {
-            /* an inode left the table since nin was read: maybe this one, changed or
-             * deleted in between */
+            /* An inode was removed from the table after we read nin. It could have been this
+             * one, changed or deleted in the meantime. */
             inode_free(nin);
             nin = NULL;
         }
@@ -290,7 +291,7 @@ int e4_iget_id(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
     err = e4_bread(fs, blk, &b);
     if (err)
         return err;
-    /* never used: all zeros, without a checksum */
+    /* It has never been used, so it's all zeroes and has no checksum. */
     r = (const void *)(b->data + off);
     never = r->i_mode == 0 && r->i_links_count == 0;
     e4_brelse(b);
@@ -316,28 +317,29 @@ void e4_iput(struct e4_inode *in) {
     }
     if (e4_raw(in)->i_links_count == 0 && in->ino >= fs->first_ino && !in->dying && !in->bad && !fs->readonly &&
         !fs->write_error && !fs->parking) {
-        /* the last reference to a deleted inode: free it (no handle may be held here) */
+        /* This was the last reference to a deleted inode, so free it. We can't be inside a
+         * handle here. */
         in->dying = true;
         in->refs = 1;
         fs->evicting++;
         e4_os_mutex_unlock(fs->icache_lock);
         int err = e4_inode_evict(in);
-        if (err && err != E4_ERR_ROFS)     /* (the volume went read-only: that was said) */
+        if (err && err != E4_ERR_ROFS)     /* if the volume has become read-only, that has been logged already */
             E4_WARN("inode %u: can't free it (%s); it stays an orphan", in->ino, e4_strerror(err));
         e4_os_mutex_lock(fs->icache_lock);
         fs->evicting--;
         in->refs--;
     }
     if (in->refs == 0 && in->on_orphan) {
-        /* it couldn't be freed or truncated and is still linked from other orphans: it stays
-         * in memory until the unmount (one with names left can be opened again) */
+        /* We couldn't free or truncate it, and other orphans still link to it. Keep it in memory
+         * until the volume is unmounted. If it has any names left, it can still be opened again. */
         if (e4_raw(in)->i_links_count == 0)
             in->dying = true;
         e4_os_mutex_unlock(fs->icache_lock);
         return;
     }
     if (in->refs == 0 && !in->dying && !in->bad && e4_raw(in)->i_links_count != 0 && fs->lru_max) {
-        /* kept for the next iget; the oldest goes if there are too many */
+        /* Keep it for the next iget. If there are too many, drop the oldest one. */
         struct e4_inode *victim = NULL;
         lru_add(fs, in);
         if (fs->lru_count > fs->lru_max) {
@@ -368,14 +370,15 @@ bool e4_fast_symlink(struct e4_inode *in) {
         return false;
     if (in->flags & E4_EA_INODE_FL)
         return false;
-    /* Linux: ext4_inode_is_fast_symlink: no data blocks (beyond an xattr block) */
+    /* As in Linux's ext4_inode_is_fast_symlink, it has no data blocks, not counting an xattr
+     * block. */
     if (in->flags & E4_EXTENTS_FL) {
         const struct e4_extent_header *eh = (const void *)r->i_block;
         if (eh->eh_magic == E4_EXT_MAGIC)
             return false;
     }
-    /* i_blocks counts the values in EA inodes too: only the size tells (as in Linux, which
-     * keeps every target that fits in the inode) */
+    /* With this feature, i_blocks also includes values in EA inodes. So go by the size instead,
+     * as Linux does. It puts any target in the inode that fits there. */
     if (in->fs->incompat & E4_INCOMPAT_EA_INODE)
         return in->size < sizeof(r->i_block);
     uint64_t blocks = r->i_blocks_lo;
@@ -400,7 +403,7 @@ void e4_getattr(struct e4_inode *in, struct e4_attr *a) {
     a->gid = r->i_gid | ((uint32_t)r->i_gid_high << 16);
     a->links = r->i_links_count;
     if (e4_is_dir(in) && a->links == 1 && e4_ro_compat(fs, E4_RO_COMPAT_DIR_NLINK))
-        a->links = 1; /* over 65000 subdirectories: "unknown" */
+        a->links = 1; /* more than 65000 subdirectories, so the number is unknown */
     a->size = in->size;
     uint64_t blocks = r->i_blocks_lo;
     if (e4_ro_compat(fs, E4_RO_COMPAT_HUGE_FILE)) {

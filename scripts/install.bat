@@ -58,7 +58,7 @@ if errorlevel 1 (
 
 call :install
 set "RC=%errorlevel%"
-rem the window that UAC opened closes at the end
+rem otherwise the window opened by UAC would close at the end
 if defined ELEVATED pause
 exit /b %RC%
 
@@ -73,7 +73,8 @@ for %%F in (winext4.sys winext4.inf uninstall.bat) do (
     )
 )
 
-rem uninstalled, but still running: what is installed now would go with the old service
+rem The driver has been uninstalled but is still running. Without this, the new file would be
+rem removed along with the old service.
 sc config winext4 start= system >nul 2>&1
 if errorlevel 1072 if not errorlevel 1073 (
     echo Error: WinExt4 was uninstalled, but is only removed at the next restart.
@@ -81,7 +82,7 @@ if errorlevel 1072 if not errorlevel 1073 (
     exit /b 1
 )
 
-rem what Enter means: what is set already
+rem defaults, used if the user presses Enter
 set "DEFAULT_UID=0"
 set "UMASK=18"
 set "DEFAULT_REMOVABLE=0"
@@ -111,7 +112,8 @@ if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
 copy /Y "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winext4.bat" >nul || exit /b 1
 
 echo Installing WinExt4 driver via INF...
-rem (no quotes around the path: with them InstallHinfSection does nothing, and says so nowhere)
+rem Don't put quotes around the path. InstallHinfSection would then do nothing, without giving an
+rem error.
 rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 128 %INSTALL_DIR%\winext4.inf
 
 sc query winext4 >nul 2>&1
@@ -145,7 +147,7 @@ echo WinExt4 installation complete. Restart Windows to start the driver.
 echo Uninstaller saved to %INSTALL_DIR%\uninstall-winext4.bat
 exit /b 0
 
-rem Asks for LINUX_UID; %1 is what Enter means.
+rem Asks for LINUX_UID. %1 is the default.
 :ask_uid
 if not defined LINUX_UID (
     echo Files created on %~2 will belong to a Linux user, with permissions as on Linux.
@@ -160,7 +162,7 @@ if errorlevel 1 (
 )
 exit /b 0
 
-rem Asks for %1, the permissions of new %3, in octal as chmod takes them; %2 is what Enter means.
+rem Asks for %1, the permissions for new %3, in octal as for chmod. %2 is the default.
 :ask_mode
 set /a "MODE=((%~2>>6)&7)*100+((%~2>>3)&7)*10+(%~2&7)"
 set "MODE=00%MODE%"
@@ -177,7 +179,7 @@ if errorlevel 1 (
 )
 exit /b 0
 
-rem Sets ALLOW_REMOVABLE to 1 or 0; %1 is what Enter means.
+rem Asks whether to set ALLOW_REMOVABLE to 1 or 0. %1 is the default.
 :ask_removable
 if defined ALLOW_REMOVABLE exit /b 0
 set "ALLOW_REMOVABLE=%~1"
@@ -190,14 +192,15 @@ set ANSWER | findstr /I /R /X /C:"ANSWER=y" /C:"ANSWER=yes" >nul && set "ALLOW_R
 set ANSWER | findstr /I /R /X /C:"ANSWER=n" /C:"ANSWER=no" >nul && set "ALLOW_REMOVABLE=0"
 exit /b 0
 
-rem Sets %1 to the number %3 of the registry key %2, if there is one.
+rem Sets %1 to the DWORD value %3 of the registry key %2, if it exists.
 :reg_dword
 for /f "tokens=3" %%V in ('reg query "%~2" /v "%~3" 2^>nul ^| findstr /C:"REG_DWORD"') do set /a "%~1=%%V"
 exit /b 0
 
-rem Only administrators may change what is in %1, which elevated programs run (the INF,
-rem the uninstaller): a folder made in C:\ lets every user write in it, and rename it with its
-rem parent. Its parent keeps what it gives its other folders, but not the right to rename them.
+rem Allows only administrators to change the contents of %1. Elevated programs use the INF and the
+rem uninstaller in there. By default every user can write to a directory created in C:\, or rename
+rem its parent. The parent keeps the permissions that it passes on to other directories, but users
+rem lose the right to rename them.
 :lock_dir
 for %%P in ("%~1\..") do set "LOCK_PARENT=%%~fP"
 set "LOCK_DIR=%~1"
@@ -213,17 +216,17 @@ icacls "%LOCK_PARENT%" /setowner *S-1-5-32-544 /Q >nul || exit /b 1
 icacls "%LOCK_PARENT%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX *S-1-5-11:(OI)(CI)(IO)M *S-1-3-0:(OI)(CI)(IO)F /Q >nul || exit /b 1
 icacls "%LOCK_DIR%" /setowner *S-1-5-32-544 /T /C /Q >nul || exit /b 1
 icacls "%LOCK_DIR%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q >nul || exit /b 1
-rem what is in it takes the folder's rights only (an empty folder: nothing to do)
+rem make everything in it inherit these permissions, this fails harmlessly if it's empty
 icacls "%LOCK_DIR%\*" /reset /T /C /Q >nul 2>&1
 exit /b 0
 
-rem Sets RESTART if Windows isn't running with test signing yet.
+rem Sets RESTART if test signing isn't active yet.
 :test_signing
 set "RESTART="
 reg query "HKLM\SYSTEM\CurrentControlSet\Control" /v SystemStartOptions 2>nul | findstr /I /C:"TESTSIGNING" >nul
 if errorlevel 1 set "RESTART=1"
 if defined RESTART (
-    rem (0: protection is on; -1, which "if errorlevel" takes for success, that it is off)
+    rem 0 means that protection is on, and -1 that it's off. "if errorlevel" treats -1 as success.
     manage-bde -status %SystemDrive% -protectionaserrorlevel >nul 2>&1 && (
         echo Error: BitLocker protects %SystemDrive% and would ask for its recovery key after this change.
         echo Suspend it until the next restart, then run install.bat again:
@@ -240,7 +243,7 @@ if errorlevel 1 (
 if defined RESTART echo Turned on test signing.
 exit /b 0
 
-rem what both WinLUKS and WinExt4 need: no hibernation, and so no fast startup
+rem Both WinLUKS and WinExt4 need hibernation to be disabled, which includes fast startup.
 :check_hibernation
 reg query "HKLM\SYSTEM\CurrentControlSet\Control\Power" /v HibernateEnabled 2>nul | findstr /C:"0x1" >nul
 if not errorlevel 1 (

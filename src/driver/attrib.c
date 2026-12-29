@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * What Windows is told of a file: its attributes, and the space it takes.
+ * A file's attributes and allocated size as reported to Windows.
  *
- * ext4 has a place only for "read-only": a file nobody may write to. The other attributes are kept in the
- * extended attribute user.DOSATTRIB (core: e4_attr.dos), as Samba does, but only if they aren't those that
- * a file has by itself: "archive" for files, "hidden" for names with a dot in front. A symlink that was made
- * for a folder has "directory" there. */
+ * The only attribute with an ext4 equivalent is read-only, for files that nobody can write to.
+ * As in Samba, we store the others in the xattr user.DOSATTRIB (e4_attr.dos in the core), but
+ * only if they differ from the defaults. These are archive for files, and hidden for names
+ * starting with a dot. For a symlink that was created for a directory, this also contains the
+ * directory attribute. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -16,10 +17,11 @@
 #define FILE_ATTRIBUTE_UNPINNED 0x00100000
 #endif
 
-/* what a program can set and gets back */
+/* attributes that programs can set and read back */
 #define KEPT_OF_ALL (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_OFFLINE | \
                      FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED)
-/* a directory's "read-only" only tells Explorer to look for its desktop.ini: it isn't for Linux to know of */
+/* For a directory, read-only just tells Explorer to look for a desktop.ini, so we store it here
+ * rather than changing the mode. */
 #define KEPT_OF_DIRS (KEPT_OF_ALL | FILE_ATTRIBUTE_READONLY)
 #define KEPT_OF_FILES (KEPT_OF_ALL | FILE_ATTRIBUTE_TEMPORARY)
 
@@ -36,17 +38,18 @@ ULONG e4_reparse_tag(const struct e4_attr* a) {
     }
 }
 
-/* A symlink that Windows was told leads to a folder. Of others it's found out where they lead (e4_link_is_folder). */
+/* Whether this is a symlink that was created on Windows for a directory. For other symlinks we
+ * have to look at the target, see e4_link_is_folder. */
 bool e4_is_folder_link(const struct e4_attr* a) {
     return is_type(a, E4_S_IFLNK) && (a->dos & E4_DOS_KEPT) && (a->dos & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-/* whether a name (its last component) starts with a dot */
+/* Whether the last component of a name starts with a dot. */
 bool e4_is_dot_name(const WCHAR* name, ULONG chars) {
     return chars >= 2 && name[0] == L'.' && !(chars == 2 && name[1] == L'.');
 }
 
-/* what a file has that nobody has given any attributes */
+/* Returns the attributes of a file that doesn't have any stored. */
 static ULONG own_attributes(const struct e4_attr* a, bool dot) {
     return (is_type(a, E4_S_IFDIR) ? 0 : FILE_ATTRIBUTE_ARCHIVE) | (dot ? FILE_ATTRIBUTE_HIDDEN : 0);
 }
@@ -57,7 +60,7 @@ bool e4_is_sparse(const struct e4_attr* a) {
 
 bool e4_is_readonly(const struct e4_attr* a) {
     if (is_type(a, E4_S_IFLNK))
-        return false;   /* (all of them have all permissions) */
+        return false;   /* symlinks always have all permissions */
     if (!(a->mode & 0222) || (a->flags & E4_IMMUTABLE_FL))
         return true;
     return is_type(a, E4_S_IFDIR) && (a->dos & E4_DOS_KEPT) && (a->dos & FILE_ATTRIBUTE_READONLY);
@@ -86,17 +89,19 @@ ULONG e4_fcb_attributes(e4_fcb* fcb, e4_ccb* ccb) {
     if (fcb->leads_to_folder)
         attributes |= FILE_ATTRIBUTE_DIRECTORY;
     if (ccb && ccb->fcb && ccb->fcb->base)
-        attributes &= ~FILE_ATTRIBUTE_DIRECTORY;    /* (a folder's stream is data) */
+        attributes &= ~FILE_ATTRIBUTE_DIRECTORY;    /* a directory's stream is a file as far as Windows is concerned */
     return attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
 }
 
-/* whether a file may be emptied by someone who asks for these attributes: one that is hidden or a system file, only if they
- * know of it. (Not what's hidden for its name alone: programs for Linux write such files without a thought.) */
+/* Whether a file can be overwritten by an open that specifies these attributes. If the file is
+ * hidden or a system file, the open has to specify that as well. This doesn't apply if it's only
+ * hidden because of its name, as programs written for Linux wouldn't expect it. */
 bool e4_may_overwrite(const struct e4_attr* a, ULONG asked) {
     return !(a->dos & E4_DOS_KEPT) || !(a->dos & ~asked & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM));
 }
 
-/* "read-only" among the wanted attributes, as a change of the mode: false if there's none */
+/* Translates the read-only attribute to a change of the mode. Returns false if there's nothing
+ * to change. */
 bool e4_want_readonly(const struct e4_attr* a, ULONG want, struct e4_setattr* sa) {
     uint16_t perm = a->mode & 07777, mode = perm;
 
@@ -114,8 +119,9 @@ bool e4_want_readonly(const struct e4_attr* a, ULONG want, struct e4_setattr* sa
     return true;
 }
 
-/* What a new file in dir (a: its attributes) has, if its maker asks for these: Windows Search's flag is for the folder
- * to say, and a name with a dot in front is hidden whether its maker knows that or not. */
+/* Returns the attributes of a new file in dir, whose attributes are a, given what the creator
+ * asked for. The flag for Windows Search is inherited from the directory. A name starting with a
+ * dot is always hidden, whether the creator asked for it or not. */
 ULONG e4_new_attributes(const struct e4_attr* dir, bool is_dir, bool dot, ULONG asked) {
     ULONG r = asked & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_OFFLINE |
                        FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_READONLY);
@@ -127,8 +133,8 @@ ULONG e4_new_attributes(const struct e4_attr* dir, bool is_dir, bool dot, ULONG 
     return r | (dir->dos & E4_DOS_KEPT ? dir->dos & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED : 0);
 }
 
-/* keeps the wanted attributes (all of them, but for "read-only", which a file has in its mode); main held
- * exclusively. Special files can't have any. */
+/* Stores all of these attributes, apart from read-only for files, which is part of the mode.
+ * Special files can't have any. Called with main held exclusively. */
 NTSTATUS e4_keep_attributes(e4_fcb* fcb, bool dot, ULONG want) {
     const struct e4_attr* a = &fcb->attr;
     ULONG kept_of = fcb->is_dir ? KEPT_OF_DIRS : KEPT_OF_FILES | FILE_ATTRIBUTE_SPARSE_FILE;
@@ -152,7 +158,8 @@ NTSTATUS e4_keep_attributes(e4_fcb* fcb, bool dot, ULONG want) {
     return err ? e4_xattr_status(fcb, err) : STATUS_SUCCESS;
 }
 
-/* a file that was written to or renamed is to be archived again; main held exclusively */
+/* Sets the archive attribute, after a file has been written to or renamed. Called with main held
+ * exclusively. */
 void e4_keep_archive(e4_fcb* fcb, bool dot) {
     ULONG now = e4_file_attributes(&fcb->attr, dot);
 
@@ -160,17 +167,18 @@ void e4_keep_archive(e4_fcb* fcb, bool dot) {
         e4_keep_attributes(fcb, dot, now | FILE_ATTRIBUTE_ARCHIVE);
 }
 
-/* FSCTL_SET_SPARSE; main held exclusively */
+/* FSCTL_SET_SPARSE. Called with main held exclusively. */
 NTSTATUS e4_keep_sparse(e4_fcb* fcb, bool dot, bool sparse) {
     ULONG now = e4_file_attributes(&fcb->attr, dot) & ~FILE_ATTRIBUTE_SPARSE_FILE;
 
     return e4_keep_attributes(fcb, dot, sparse ? now | FILE_ATTRIBUTE_SPARSE_FILE : now);
 }
 
-/* The space Windows is told that a file of this size takes. NTFS gives files their clusters as they're made longer,
- * and programs count on that: a file has less than its size only if it says "sparse". What ext4 has really given it
- * so far, with the blocks of its extent tree and its extended attributes, isn't what they ask for. reserved: where
- * the space ends that a program has asked for in advance (0: none has) */
+/* Returns the allocated size reported to Windows for a file of the given size. NTFS allocates
+ * clusters as soon as a file is extended, and programs rely on this, so the allocated size can
+ * only be less than the size if the file has the sparse attribute. Reporting what ext4 has
+ * actually allocated so far, including tree blocks and xattrs, isn't what they expect. reserved
+ * is the end of the space that a program has asked to reserve, or 0 if it hasn't. */
 uint64_t e4_shown_space(const e4_vcb* vcb, const struct e4_attr* a, uint64_t size, uint64_t reserved) {
     uint64_t bs = vcb->block_size;
 
@@ -183,7 +191,7 @@ uint64_t e4_fcb_shown_space(e4_fcb* fcb) {
     return e4_shown_space(fcb->vcb, &fcb->attr, (uint64_t)fcb->header.FileSize.QuadPart, fcb->prealloc_end);
 }
 
-/* the size: a link's target is its reparse point's data, not the file's */
+/* Returns the file's size. For symlinks this is 0, as their target is in the reparse point. */
 uint64_t e4_fcb_shown_size(e4_fcb* fcb) {
     return is_type(&fcb->attr, E4_S_IFREG) ? (uint64_t)fcb->header.FileSize.QuadPart : 0;
 }

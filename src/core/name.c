@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Name policy: ext4 names are bytes, shown to Windows as UTF-8.
- * Lossless both ways:
- *   - bytes that aren't valid UTF-8 → U+DC80..U+DCFF (one per byte), and back;
- *   - characters Windows forbids in names (\ : * ? " < > | and 0x01-0x1F) → U+F000+c,
- *     and back (the convention of Cygwin and WSL);
- *   - a name that really contains one of those U+F0xx characters shows its UTF-8 bytes
- *     escaped as U+DCxx, so it can't be confused with the escaped ASCII character. */
+ * Conversion of names. ext4 names are bytes, which we treat as UTF-8. The conversion doesn't
+ * lose anything in either direction:
+ * - Bytes that aren't valid UTF-8 become U+DC80 to U+DCFF, one for each byte.
+ * - Characters that Windows doesn't allow in names (\ : * ? " < > | and 0x01-0x1F) become
+ *   U+F000+c, as in Cygwin and WSL.
+ * - If a name really does contain one of these U+F0xx characters, its UTF-8 bytes are escaped as
+ *   U+DCxx, so that it can't be mistaken for an escaped ASCII character. */
 
 #include "e4.h"
 
@@ -16,7 +16,7 @@ static bool forbidden(uint32_t c) {
            c == '>' || c == '|';
 }
 
-/* decodes one UTF-8 sequence strictly; returns its length or 0 if invalid */
+/* Decodes one UTF-8 sequence. Returns its length, or 0 if it's invalid. */
 static unsigned utf8_dec(const uint8_t *s, unsigned n, uint32_t *cp) {
     uint8_t c = s[0];
     if (c < 0x80) {
@@ -72,7 +72,7 @@ int e4_name_to_utf16(const char *name, unsigned len, uint16_t *out, unsigned out
             continue;
         }
         if (cp >= 0xF000 && cp < 0xF080 && forbidden(cp - 0xF000)) {
-            /* a literal U+F0xx: escape its bytes so it reads back as itself */
+            /* The name contains a real U+F0xx, so escape its bytes to get the same name back. */
             for (unsigned k = 0; k < n; k++)
                 PUT(0xDC00 | s[i + k]);
         } else if (forbidden(cp)) {

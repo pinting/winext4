@@ -1,14 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * What MinGW-w64's DDK headers lack or declare differently from the WDK. */
+ * Things that are missing from MinGW-w64's DDK headers, or declared differently than in the WDK. */
 #ifndef WINEXT4_COMPAT_H
 #define WINEXT4_COMPAT_H
 
-/* The kernel's object types. ntoskrnl exports variables holding them (IoFileObjectType, ...);
- * MinGW-w64's DDK headers declare those dllimport *and* as POBJECT_TYPE*, so *IoFileObjectType
- * reads one level too deep (the type object's first field). These read the import slots,
- * which hold the variables' addresses (found and explained in WinLUKS). */
+/* The kernel's object types. ntoskrnl exports variables such as IoFileObjectType which contain
+ * these. MinGW-w64's DDK headers declare them both as dllimport and as POBJECT_TYPE*. This is
+ * one level of indirection too many, so *IoFileObjectType returns the first field of the type
+ * object. So read the import slots, which contain the addresses of the variables. This was found
+ * while working on WinLUKS. */
 extern POBJECT_TYPE* __imp_IoFileObjectType;
 extern POBJECT_TYPE* __imp_IoDeviceObjectType;
 extern POBJECT_TYPE* __imp_PsThreadType;
@@ -27,7 +28,7 @@ extern POBJECT_TYPE* __imp_PsThreadType;
 #define IOCTL_VOLUME_POST_ONLINE CTL_CODE(IOCTL_VOLUME_BASE, 25, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #endif
 
-/* information classes and structures newer than MinGW-w64's DDK headers */
+/* Information classes and structures that are newer than MinGW-w64's DDK headers. */
 #ifndef FILE_SUPPORTS_POSIX_UNLINK_RENAME
 #define FILE_SUPPORTS_POSIX_UNLINK_RENAME 0x00000400
 #endif

@@ -1,34 +1,37 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Reparse points: symlinks, the WSL special files and all that Windows' programs make.
+ * Reparse points, which we use for symlinks, WSL's special files and anything created by Windows
+ * programs.
  *
- * A relative symlink becomes IO_REPARSE_TAG_SYMLINK with SYMLINK_FLAG_RELATIVE ('/' →
- * '\', components through the name policy), which Windows follows. WSL's convention for
- * Windows drives maps /mnt/<letter>/... to an absolute symlink to <LETTER>:\... (both
- * ways). Any other absolute target means nothing outside Linux' namespace, so it becomes
- * IO_REPARSE_TAG_LX_SYMLINK (version 2, UTF-8 target), which WSL understands and Windows
- * doesn't follow. FIFOs, sockets and device nodes get the WSL tags with no data.
+ * A relative symlink appears as IO_REPARSE_TAG_SYMLINK with SYMLINK_FLAG_RELATIVE, which Windows
+ * can follow. We replace / with \, and convert the components like any other name. WSL uses
+ * /mnt/<letter>/... for Windows drives, so we convert between that and absolute symlinks to
+ * <LETTER>:\... in both directions. Any other absolute target only makes sense on Linux. These
+ * appear as IO_REPARSE_TAG_LX_SYMLINK (version 2, with the target in UTF-8), which WSL
+ * understands and Windows doesn't follow. FIFOs, sockets and device nodes get WSL's tags without
+ * any data.
  *
- * Setting a symlink reparse point (CreateSymbolicLink) turns the empty file into a
- * symlink with the reverse mapping. If it was a directory, that's noted with the link's attributes.
+ * When a program sets a symlink reparse point (CreateSymbolicLink), we do the reverse and turn
+ * the empty file into a symlink. If it was a directory, we record this in the symlink's
+ * attributes.
  *
- * All others (junctions, links to shares, what programs have of their own) mean nothing to Linux: they stay in an
- * extended attribute of the file or empty directory, as they are. */
+ * Linux has no equivalent for anything else, such as junctions, links to shares, and programs'
+ * own reparse points. We store these unchanged in an xattr of the file or empty directory. */
 
 #include "winext4.h"
 #include "ondisk.h"
 
 #define MAX_TARGET 4096
 
-/* /mnt/c or /mnt/c/... */
+/* Matches /mnt/c and /mnt/c/... */
 static bool is_on_drive(const char* t, size_t tlen) {
     return tlen >= 6 && RtlCompareMemory(t, "/mnt/", 5) == 5 && ((t[5] >= 'a' && t[5] <= 'z') || (t[5] >= 'A' && t[5] <= 'Z')) &&
            (tlen == 6 || t[6] == '/');
 }
 
 static NTSTATUS relative_target(const char* t, size_t tlen, WCHAR** out, USHORT* out_bytes) {
-    /* each byte becomes at most one UTF-16 unit, plus the separators */
+    /* each byte becomes one UTF-16 unit at most, plus the separators */
     ULONG cap = (ULONG)tlen + 1;
     WCHAR* w = e4_alloc(PagedPool, cap * sizeof(WCHAR));
     ULONG n = 0;
@@ -63,20 +66,22 @@ static NTSTATUS relative_target(const char* t, size_t tlen, WCHAR** out, USHORT*
     return STATUS_SUCCESS;
 }
 
-/* whether a and its length are within the data after a header of so many bytes */
+/* Checks that an offset and length lie within the data, given the size of the header. */
 static bool is_within(ULONG data, ULONG header, USHORT offset, USHORT length) {
     return data >= header && !((offset | length) & 1) && (ULONG)offset + length <= data - header;
 }
 
-/* one that Windows gives out ([MS-FSCC] 2.1.2.1): not 0, 1 or 2, and nothing in the bits that are reserved */
+/* Whether this is a valid tag as assigned by Microsoft ([MS-FSCC] 2.1.2.1), i.e. not 0, 1 or 2,
+ * and with no reserved bits set. */
 static bool is_tag(ULONG tag) { return tag > 2 && !(tag & 0x0FFF0000); }
 
-/* Whether it has the longer header, the one with a GUID. Tags of Microsoft's can have either */
+/* Whether it has the longer header, which includes a GUID. This is possible for Microsoft's tags
+ * as well. */
 static bool has_guid(const REPARSE_DATA_BUFFER* rp, ULONG len) {
     return len == (ULONG)rp->ReparseDataLength + REPARSE_GUID_DATA_BUFFER_HEADER_SIZE;
 }
 
-/* Whether the I/O manager can be given it: what is on the disk may be from anybody */
+/* Checks whether it's safe to pass this on to the I/O manager, as we can't trust what's on disk. */
 static bool is_sound(const REPARSE_DATA_BUFFER* rp, ULONG len) {
     ULONG data;
 
@@ -125,8 +130,8 @@ static NTSTATUS load_kept(e4_fcb* fcb, void** out, ULONG* outlen) {
     return STATUS_SUCCESS;
 }
 
-/* Reparse data with room for so many bytes behind its header, zeroed; the I/O manager may free it, so it isn't from the
- * counted allocator */
+/* Allocates zeroed reparse data with room for the given number of bytes after the header. The
+ * I/O manager might free this, so it doesn't use the counting allocator. */
 static REPARSE_DATA_BUFFER* new_data(ULONG tag, ULONG bytes, ULONG* len) {
     REPARSE_DATA_BUFFER* rp;
 
@@ -142,7 +147,8 @@ static REPARSE_DATA_BUFFER* new_data(ULONG tag, ULONG bytes, ULONG* len) {
 
 #define LINK_HEADER (FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer) - REPARSE_DATA_BUFFER_HEADER_SIZE)
 
-/* A link of Windows: path is shown to the user as it is; the one that is followed has prefix in front */
+/* Creates a Windows link. The user sees path unchanged, while the path that gets followed has
+ * prefix in front. */
 static NTSTATUS windows_link(PCWSTR prefix, const WCHAR* path, USHORT bytes, ULONG flags, void** out, ULONG* len) {
     USHORT first = (USHORT)(wcslen(prefix) * sizeof(WCHAR));
     REPARSE_DATA_BUFFER* rp = new_data(IO_REPARSE_TAG_SYMLINK, LINK_HEADER + first + 2 * (ULONG)bytes, len);
@@ -162,7 +168,7 @@ static NTSTATUS windows_link(PCWSTR prefix, const WCHAR* path, USHORT bytes, ULO
     return STATUS_SUCCESS;
 }
 
-/* /mnt/c/rest: C:\rest */
+/* Converts /mnt/c/rest to C:\rest. */
 static NTSTATUS drive_link(const char* target, size_t tlen, void** out, ULONG* len) {
     WCHAR *rest = NULL, *path;
     USHORT bytes = 0;
@@ -191,13 +197,13 @@ static NTSTATUS drive_link(const char* target, size_t tlen, void** out, ULONG* l
     return Status;
 }
 
-/* a path that has a meaning in Linux only */
+/* For paths that only make sense on Linux. */
 static NTSTATUS wsl_link(const char* target, size_t tlen, void** out, ULONG* len) {
     REPARSE_DATA_BUFFER* rp = new_data(IO_REPARSE_TAG_LX_SYMLINK_E4, 4 + (ULONG)tlen, len);
 
     if (!rp)
         return STATUS_INSUFFICIENT_RESOURCES;
-    *(ULONG*)rp->GenericReparseBuffer.DataBuffer = 2;   /* the version */
+    *(ULONG*)rp->GenericReparseBuffer.DataBuffer = 2;   /* version */
     RtlCopyMemory(rp->GenericReparseBuffer.DataBuffer + 4, target, tlen);
     *out = rp;
     return STATUS_SUCCESS;
@@ -215,7 +221,7 @@ static NTSTATUS relative_link(const char* target, size_t tlen, void** out, ULONG
     return Status;
 }
 
-/* the reparse data of a file, for ExFreePool */
+/* Returns the reparse data of a file, to be freed with ExFreePool. */
 NTSTATUS e4_build_reparse(e4_fcb* fcb, void** out, ULONG* outlen) {
     ULONG tag = e4_reparse_tag(&fcb->attr);
     char* target;
@@ -263,7 +269,7 @@ NTSTATUS e4_get_reparse(e4_fcb* fcb, PIRP Irp, void* out, ULONG outlen, ULONG_PT
     Status = e4_build_reparse(fcb, &rp, &len);
     if (!NT_SUCCESS(Status))
         return Status;
-    /* (as NTFS: less than all of it only if there's room for the longer header) */
+    /* Like NTFS, only return partial data if there's at least enough room for the longer header. */
     if (outlen < min(len, sizeof(REPARSE_GUID_DATA_BUFFER))) {
         ExFreePoolWithTag(rp, E4_TAG);
         return STATUS_BUFFER_TOO_SMALL;
@@ -280,8 +286,8 @@ NTSTATUS e4_get_reparse(e4_fcb* fcb, PIRP Irp, void* out, ULONG outlen, ULONG_PT
     return STATUS_SUCCESS;
 }
 
-/* a Windows path (backslashes) as a Linux one, component by component; prefix is put
- * first */
+/* Converts a Windows path with backslashes to a Linux one, component by component, and puts
+ * prefix in front. */
 static NTSTATUS linux_path(const WCHAR* p, USHORT units, const char* prefix, char* out, size_t cap, size_t* olen) {
     size_t n = 0;
     USHORT i = 0;
@@ -322,7 +328,8 @@ static NTSTATUS linux_path(const WCHAR* p, USHORT units, const char* prefix, cha
     return STATUS_SUCCESS;
 }
 
-/* where a link of Windows leads, as Linux' path; STATUS_NOT_SUPPORTED: it has none */
+/* Converts the target of a Windows link to a Linux path. Returns STATUS_NOT_SUPPORTED if that's
+ * not possible. */
 static NTSTATUS linux_target(const REPARSE_DATA_BUFFER* rp, char* target, size_t* tlen) {
     const WCHAR* path = rp->SymbolicLinkReparseBuffer.PathBuffer + rp->SymbolicLinkReparseBuffer.SubstituteNameOffset / sizeof(WCHAR);
     USHORT units = rp->SymbolicLinkReparseBuffer.SubstituteNameLength / sizeof(WCHAR);
@@ -330,15 +337,16 @@ static NTSTATUS linux_target(const REPARSE_DATA_BUFFER* rp, char* target, size_t
     NTSTATUS Status;
 
     if (rp->SymbolicLinkReparseBuffer.Flags & SYMLINK_FLAG_RELATIVE)
-        return path[0] == L'\\' ? STATUS_NOT_SUPPORTED      /* (relative to the drive's root: no meaning here) */
+        /* this is relative to the drive's root, which has no equivalent on Linux */
+        return path[0] == L'\\' ? STATUS_NOT_SUPPORTED
                                 : linux_path(path, units, "", target, MAX_TARGET, tlen);
-    /* \??\C:\... (or C:\...): /mnt/c/... */
+    /* \??\C:\... or C:\... becomes /mnt/c/... */
     if (units >= 4 && path[0] == L'\\' && path[1] == L'?' && path[2] == L'?' && path[3] == L'\\') {
         path += 4;
         units -= 4;
     }
     if (units < 2 || path[1] != L':' || !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')))
-        return STATUS_NOT_SUPPORTED;    /* UNC and volume GUID paths */
+        return STATUS_NOT_SUPPORTED;    /* a UNC path or volume GUID path */
     prefix[5] = (char)(path[0] >= L'a' ? path[0] : path[0] + 32);
     Status = linux_path(path + 2, units - 2, prefix, target, MAX_TARGET, tlen);
     if (NT_SUCCESS(Status) && *tlen > 6 && target[*tlen - 1] == '/')
@@ -346,7 +354,7 @@ static NTSTATUS linux_target(const REPARSE_DATA_BUFFER* rp, char* target, size_t
     return Status;
 }
 
-/* where a link of WSL leads */
+/* Returns the target of a WSL link. */
 static NTSTATUS wsl_target(const REPARSE_DATA_BUFFER* rp, char* target, size_t* tlen) {
     if (rp->ReparseDataLength < 5 || *(const ULONG*)rp->GenericReparseBuffer.DataBuffer != 2)
         return STATUS_IO_REPARSE_DATA_INVALID;
@@ -357,7 +365,8 @@ static NTSTATUS wsl_target(const REPARSE_DATA_BUFFER* rp, char* target, size_t* 
     return STATUS_SUCCESS;
 }
 
-/* the file, which has the name that its handle was opened by, becomes a symlink; its attributes stay */
+/* Turns the file into a symlink, using the name that it was opened by. This keeps its
+ * attributes. */
 static int become_symlink(e4_fcb* fcb, e4_ccb* ccb, const char* target, size_t tlen) {
     e4_vcb* vcb = fcb->vcb;
     ULONG attributes = e4_file_attributes(&fcb->attr, ccb->dot_name);
@@ -368,11 +377,11 @@ static int become_symlink(e4_fcb* fcb, e4_ccb* ccb, const char* target, size_t t
     ExAcquireResourceSharedLite(&vcb->ns, TRUE);
     err = e4_iget(vcb->fs, ccb->parent, &dir);
     if (!err) {
-        /* as unlinking locks them */
+        /* the same order as when deleting a name */
         e4_ilock_excl(dir);
         e4_ilock_excl(fcb->inode);
         err = e4_make_symlink(dir, ccb->name8, ccb->name8_len, fcb->inode, target, (unsigned)tlen);
-        /* (its attributes had another place while it was none) */
+        /* symlinks store their attributes in a different xattr */
         if (!err)
             e4_xattr_set(fcb->inode, E4_XATTR_INDEX_USER, "DOSATTRIB", 9, NULL, 0, 0);
         if (!err && was_dir)
@@ -390,14 +399,14 @@ static int become_symlink(e4_fcb* fcb, e4_ccb* ccb, const char* target, size_t t
     return err;
 }
 
-/* A symlink that Linux can follow, too: the empty file or directory becomes one. rp is sound. STATUS_NOT_SUPPORTED: Linux
- * can't */
+/* Turns the empty file or directory into a symlink that Linux can follow as well. rp has already
+ * been checked. Returns STATUS_NOT_SUPPORTED if Linux couldn't follow it. */
 static NTSTATUS make_linux_link(e4_fcb* fcb, e4_ccb* ccb, const REPARSE_DATA_BUFFER* rp) {
     char* target;
     size_t tlen = 0;
     NTSTATUS Status;
 
-    /* (a link of Linux has no streams that other programs than this driver could read) */
+    /* On Linux, a symlink can't have streams that anything other than this driver could read. */
     if (!ccb->parent || (!fcb->is_dir && (fcb->header.FileSize.QuadPart || fcb->attr.size)) || e4_stream_any(fcb))
         return STATUS_NOT_SUPPORTED;
     target = e4_alloc(PagedPool, MAX_TARGET);
@@ -425,7 +434,7 @@ static NTSTATUS store_kept(e4_fcb* fcb, const void* data, ULONG len) {
     return err ? e4_xattr_status(fcb, err) : STATUS_SUCCESS;
 }
 
-/* whether the reparse point that a file has is of the same owner as this one */
+/* Checks whether a file's existing reparse point has the same owner as this one. */
 static NTSTATUS check_owner(e4_fcb* fcb, const REPARSE_GUID_DATA_BUFFER* rp, ULONG len) {
     ULONG tag = e4_reparse_tag(&fcb->attr);
     REPARSE_GUID_DATA_BUFFER* now;
@@ -453,8 +462,8 @@ static void changed(e4_fcb* fcb, e4_ccb* ccb) {
     e4_notify(fcb->vcb, &ccb->name, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_ACTION_MODIFIED);
 }
 
-/* FSCTL_SET_REPARSE_POINT ([MS-FSA] 2.1.5.10.37) for the file fcb; by_stream: the handle is that of one of its named
- * streams. main held exclusively */
+/* FSCTL_SET_REPARSE_POINT ([MS-FSA] 2.1.5.10.37) for file fcb. by_stream means that the handle
+ * is for one of its named streams. Called with main held exclusively. */
 NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, bool by_stream, const void* data, ULONG len) {
     const REPARSE_DATA_BUFFER* rp = data;
     uint16_t type = fcb->attr.mode & E4_S_IFMT;
@@ -479,7 +488,7 @@ NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, bool by_stream, const void* da
         if (!NT_SUCCESS(Status))
             return Status;
         if (!fcb->attr.reparse)
-            return STATUS_NOT_SUPPORTED;    /* a link of Linux: it has to be made anew */
+            return STATUS_NOT_SUPPORTED;    /* for a Linux symlink, it has to be deleted and created again */
     } else if (fcb->is_dir) {
         Status = e4_fsd_dir_empty(fcb->inode);
         if (!NT_SUCCESS(Status))
@@ -500,7 +509,7 @@ NTSTATUS e4_set_reparse(e4_fcb* fcb, e4_ccb* ccb, bool by_stream, const void* da
     return Status;
 }
 
-/* FSCTL_DELETE_REPARSE_POINT ([MS-FSA] 2.1.5.10.3); main held exclusively */
+/* FSCTL_DELETE_REPARSE_POINT ([MS-FSA] 2.1.5.10.3). Called with main held exclusively. */
 NTSTATUS e4_delete_reparse(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len) {
     const REPARSE_DATA_BUFFER* rp = data;
     NTSTATUS Status;
@@ -521,7 +530,7 @@ NTSTATUS e4_delete_reparse(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len
     if (!NT_SUCCESS(Status))
         return Status;
     if (!fcb->attr.reparse)
-        return STATUS_NOT_SUPPORTED;    /* a link of Linux can't become a plain file again: it can be deleted */
+        return STATUS_NOT_SUPPORTED;    /* a Linux symlink can't be turned back into a normal file, but only deleted */
     Status = store_kept(fcb, NULL, 0);
     if (NT_SUCCESS(Status))
         changed(fcb, ccb);
@@ -529,7 +538,7 @@ NTSTATUS e4_delete_reparse(e4_fcb* fcb, e4_ccb* ccb, const void* data, ULONG len
 }
 
 /* ------------------------------------------------------------------------
- * Where links lead
+ * Following symlinks
  * ------------------------------------------------------------------------ */
 
 #define MAX_HOPS 8
@@ -544,7 +553,7 @@ static size_t read_link(struct e4_inode* link, char* target) {
     return err ? 0 : len;
 }
 
-/* the inode that a name in dir is of; dir is released */
+/* Looks up a name in dir and returns its inode. Drops the reference to dir. */
 static struct e4_inode* step(e4_vcb* vcb, struct e4_inode* dir, const char* name, size_t len) {
     struct e4_inode* next = NULL;
     struct e4_attr a;
@@ -561,10 +570,10 @@ static struct e4_inode* step(e4_vcb* vcb, struct e4_inode* dir, const char* name
     return next;
 }
 
-/* Whether a symlink in dir leads to a folder of this volume. Windows' links say themselves whether they are for a file
- * or a folder, Linux' don't. No locks are held. */
+/* Whether a symlink in dir leads to a directory on this volume. Windows' links store whether
+ * they're for a file or a directory, but Linux's don't. Called without any locks. */
 bool e4_link_is_folder(e4_vcb* vcb, uint32_t dir, struct e4_inode* link) {
-    /* what is left of the path, and a link's target on its way in front of that */
+    /* The rest of the path, and space for putting the target of another link in front of it. */
     char *path = e4_alloc(PagedPool, 3 * MAX_TARGET), *target;
     struct e4_inode* cur = NULL;
     size_t len, pos = 0;
@@ -593,7 +602,7 @@ bool e4_link_is_folder(e4_vcb* vcb, uint32_t dir, struct e4_inode* link) {
             continue;
         }
         from = cur;
-        e4_iref(from);      /* (a link starts where it is) */
+        e4_iref(from);      /* the target is relative to the link's directory */
         cur = step(vcb, cur, path + pos, end - pos);
         pos = end;
         if (cur) {

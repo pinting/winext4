@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Directory index hashes, ported from Linux fs/ext4/hash.c (Copyright (C) 2002 by
- * Theodore Ts'o): the legacy hash, half-MD4 and TEA, signed and unsigned. SipHash
- * (casefolded + encrypted directories) needs the encryption key and isn't computed:
- * such directories store the hash in every entry. */
+ * Hashes for directory indexes, ported from Linux fs/ext4/hash.c (Copyright (C) 2002 by Theodore
+ * Ts'o). These are the legacy hash, half-MD4 and TEA, in their signed and unsigned versions. We
+ * can't calculate SipHash, used for directories that are both casefolded and encrypted, as we
+ * don't have the key. These directories store the hash in each entry. */
 
 #include "e4_int.h"
 

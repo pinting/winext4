@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * ext4 metadata checksums, as Linux computes them (fs/ext4/super.c, inode.c, extents.c,
- * namei.c, xattr.c, bitmap.c, mmp.c; Darrick J. Wong's metadata_csum work): crc32c seeded
- * with the file system's seed (s_checksum_seed, or crc32c(~0, uuid)), the inode's seed
- * (fs seed + inode number + generation) for per-inode structures, and crc16 for group
- * descriptors without metadata_csum (gdt_csum). */
+ * Checksums of ext4's metadata, calculated as in Linux (fs/ext4/super.c, inode.c, extents.c,
+ * namei.c, xattr.c, bitmap.c and mmp.c, from Darrick J. Wong's work on metadata_csum). These are
+ * crc32c with the filesystem's seed, which is s_checksum_seed or crc32c(~0, uuid). For anything
+ * belonging to an inode, the seed also includes the inode's number and generation. Without
+ * metadata_csum, group descriptors use crc16 (gdt_csum). */
 
 #include "e4_int.h"
 
@@ -68,7 +68,7 @@ uint32_t e4_csum_inode(struct e4_fs *fs, uint32_t seed, const uint8_t *raw) {
 }
 
 bool e4_csum_inode_ok(struct e4_fs *fs, uint32_t seed, const uint8_t *raw) {
-    if (!fs->csum || fs->sb.s_creator_os != 0 /* Linux */)
+    if (!fs->csum || fs->sb.s_creator_os != 0 /* i.e. not Linux */)
         return true;
     const struct e4_inode_raw *r = (const struct e4_inode_raw *)raw;
     uint32_t want = r->i_checksum_lo;
@@ -90,7 +90,7 @@ void e4_csum_inode_set(struct e4_fs *fs, uint32_t seed, uint8_t *raw) {
         r->i_checksum_hi = (uint16_t)(c >> 16);
 }
 
-/* extent blocks: the tail follows eh_max entries */
+/* in extent blocks, the tail comes after eh_max entries */
 static int extent_tail_off(struct e4_fs *fs, const uint8_t *blk) {
     const struct e4_extent_header *eh = (const void *)blk;
     unsigned off = sizeof(*eh) + (unsigned)eh->eh_max * sizeof(struct e4_extent);
@@ -118,7 +118,7 @@ void e4_csum_extent_set(struct e4_fs *fs, uint32_t seed, uint8_t *blk) {
     }
 }
 
-/* directory leaf blocks: a fake 12-byte entry at the end holds the checksum */
+/* In directory leaf blocks, the checksum is in a fake 12-byte entry at the end. */
 bool e4_dirblock_has_tail(struct e4_fs *fs, const uint8_t *blk) {
     const struct e4_dirent_tail *t = (const void *)(blk + fs->block_size - sizeof(struct e4_dirent_tail));
     return t->det_reserved_zero1 == 0 && t->det_rec_len == sizeof(*t) && t->det_reserved_zero2 == 0 &&
@@ -143,7 +143,8 @@ void e4_csum_dirblock_set(struct e4_fs *fs, uint32_t seed, uint8_t *blk) {
     t->det_checksum = e4_crc32c(seed, blk, size);
 }
 
-/* dx nodes: the checksum covers the entries in use and the tail after the limit */
+/* For dx nodes, the checksum covers the entries in use, plus the tail that follows after limit
+ * entries. */
 int e4_csum_dx(struct e4_fs *fs, uint32_t seed, const uint8_t *blk, unsigned count_off, uint32_t *out) {
     const struct e4_dx_countlimit *cl = (const void *)(blk + count_off);
     unsigned limit = cl->limit, count = cl->count;

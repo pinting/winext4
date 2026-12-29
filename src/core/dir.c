@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Directories: entry blocks (Linux fs/ext4/dir.c, namei.c), inline directories
- * (fs/ext4/inline.c), and the dispatch to htree lookups. Reading. */
+ * Reading directories. This covers entry blocks (Linux fs/ext4/dir.c and namei.c) and inline
+ * directories (fs/ext4/inline.c), and calls the htree code for lookups in indexed directories. */
 
 #include "e4_int.h"
 
@@ -33,7 +33,7 @@ uint32_t e4_dir_leaf_size(struct e4_fs *fs, const uint8_t *blk) {
     return fs->block_size;
 }
 
-/* whether block lblk of an indexed directory is a dx node (Linux: is_dx_block) */
+/* Whether block lblk of an indexed directory is a dx node, like is_dx_block in Linux. */
 static bool is_dx_block(struct e4_inode *dir, uint32_t lblk, const uint8_t *data) {
     if (!e4_dir_is_dx(dir))
         return false;
@@ -54,13 +54,13 @@ int e4_dir_bread(struct e4_inode *dir, uint32_t lblk, struct e4_buf **out) {
     if (err)
         return err;
     if (m.kind != E4_MAP_DATA)
-        return 0; /* a hole: the caller skips it */
+        return 0; /* this is a hole, which the caller skips */
     err = e4_bread(fs, m.pblk, &b);
     if (err)
         return err;
     if (fs->csum && !(e4_buf_flags(b) & E4_BUF_VERIFIED)) {
         if (is_dx_block(dir, lblk, b->data)) {
-            /* checked by the htree code, which knows the count offset */
+            /* the htree code checks this, as it knows the offset of the count */
         } else if (e4_dirblock_has_tail(fs, b->data)) {
             if (!e4_csum_dirblock_ok(fs, dir->csum_seed, b->data)) {
                 e4_brelse(b);
@@ -87,11 +87,12 @@ static unsigned entry_name_len(struct e4_fs *fs, const struct e4_dirent *d) {
     return d->name_len;
 }
 
-/* compares an entry's name with the query (casefolded when the query has a folded form,
- * like Linux's ext4_match: names that aren't valid UTF-8 compare as bytes) */
-/* the same bytes: a lookup compares against every entry of a leaf, and names of one
- * directory often share a prefix (file0001, file0002), so the tails are compared first,
- * inline, before the full comparison */
+/* Compares an entry's name with the one we're looking for. If that has a folded form we compare
+ * casefolded names, like Linux's ext4_match. Names that aren't valid UTF-8 are compared as
+ * bytes. */
+/* Compares two names of the same length. A lookup does this for every entry in a leaf, and names
+ * in a directory often start the same way (file0001, file0002). So compare the ends first, which
+ * avoids most of the full comparisons. */
 static inline bool same_name(const char *a, const char *b, unsigned len) {
     if (len >= 8) {
         uint64_t x, y;
@@ -136,10 +137,8 @@ int e4_dir_find_in_block(struct e4_inode *dir, const uint8_t *blk, uint32_t size
     return E4_ERR_NOENT;
 }
 
-/* ------------------------------------------------------------------------
- * Inline directories: i_block holds the parent's inode number (4 bytes) and entries;
- * system.data continues them
- * ------------------------------------------------------------------------ */
+/* In an inline directory, i_block contains the parent's inode number (4 bytes) and then entries.
+ * The rest of these are in system.data. */
 
 static int inline_dir_load(struct e4_inode *dir, uint8_t **data, uint32_t *size) {
     uint32_t isz;
@@ -161,7 +160,7 @@ static int inline_dir_load(struct e4_inode *dir, uint8_t **data, uint32_t *size)
     return 0;
 }
 
-/* entries of an inline directory: [4, 60) and [60, size) are separate entry areas */
+/* Goes through the entries of an inline directory. [4, 60) and [60, size) are separate areas. */
 static int inline_iter(struct e4_inode *dir, const uint8_t *data, uint32_t size, uint32_t start, uint64_t cookie,
                        e4_filldir fill, void *ctx, const struct e4_qname *q, uint32_t *ino, unsigned *type) {
     struct e4_fs *fs = dir->fs;
@@ -197,8 +196,8 @@ static int inline_iter(struct e4_inode *dir, const uint8_t *data, uint32_t size,
  * readdir and lookup
  * ------------------------------------------------------------------------ */
 
-/* linear directories: cookie = byte position of the next entry (0 = start); 1 if some of it
- * can't be read */
+/* For linear directories, the cookie is the offset in bytes of the next entry, with 0 being the
+ * start. Returns 1 if part of the directory can't be read. */
 static int linear_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill, void *ctx) {
     struct e4_fs *fs = dir->fs;
     uint64_t pos = cookie;
@@ -209,7 +208,7 @@ static int linear_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill
         struct e4_buf *b;
         int err = e4_dir_bread(dir, lblk, &b);
         if (err == E4_ERR_CORRUPT) {
-            damaged = 1; /* reported; the other blocks are still readable */
+            damaged = 1; /* this has been logged, and we can still read the other blocks */
             continue;
         }
         if (err)
@@ -219,7 +218,7 @@ static int linear_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill
         uint64_t base = (uint64_t)lblk << fs->block_bits;
         uint32_t size = is_dx_block(dir, lblk, b->data) ? 0 : e4_dir_leaf_size(fs, b->data);
         if (lblk == 0 && e4_dir_is_dx(dir)) {
-            /* the dx root holds "." and ".." only */
+            /* the dx root only contains "." and ".." */
             size = 0;
             const struct e4_dirent *dot = (const void *)b->data;
             if (e4_dirent_ok(fs, b->data, 0, fs->block_size) && e4_rec_len(dot->rec_len, fs->block_size) == 12) {
@@ -259,20 +258,20 @@ static int linear_readdir(struct e4_inode *dir, uint64_t cookie, e4_filldir fill
     return damaged;
 }
 
-/* whether a directory that has no index gets one when it grows (dirw.c) */
+/* Whether a directory without an index gets one when it grows, see dirw.c. */
 static bool gets_index(struct e4_inode *dir) {
     return (dir->fs->compat & E4_COMPAT_DIR_INDEX) && !(dir->flags & E4_ENCRYPT_FL) &&
            ((dir->flags & E4_INLINE_DATA_FL) || dir->size == dir->fs->block_size);
 }
 
-/* scan: from the start, in any order */
+/* scan means from the beginning and in any order. */
 static int list(struct e4_inode *dir, bool scan, uint64_t cookie, e4_filldir fill, void *ctx) {
     if (!e4_is_dir(dir))
         return E4_ERR_NOTDIR;
     if (cookie == E4_COOKIE_EOF)
         return 0;
     if (dir->flags & E4_INLINE_DATA_FL) {
-        /* cookies: 0 ".", 1 "..", then byte offset + 2 */
+        /* Cookies are 0 for ".", 1 for "..", and then the offset in bytes plus 2. */
         uint8_t *data;
         uint32_t size;
         int err = inline_dir_load(dir, &data, &size);
@@ -295,12 +294,12 @@ static int list(struct e4_inode *dir, bool scan, uint64_t cookie, e4_filldir fil
         int err = e4_dx_readdir(dir, cookie, fill, ctx);
         if (err != E4_ERR_UNSUPP)
             return err;
-        /* not usable as an index: read it as a linear directory */
+        /* The index can't be used, so read this as a linear directory. */
     } else if (!scan && gets_index(dir)) {
         struct e4_buf *b;
         int err = e4_dir_bread(dir, 0, &b);
         if (err || !b)
-            return err == E4_ERR_CORRUPT ? 0 : err; /* (as linear_readdir) */
+            return err == E4_ERR_CORRUPT ? 0 : err; /* the same as in linear_readdir */
         return e4_dx_list_block(dir, b, cookie, fill, ctx);
     }
     return linear_readdir(dir, cookie, fill, ctx);
@@ -335,7 +334,7 @@ static int linear_lookup(struct e4_inode *dir, const struct e4_qname *q, uint32_
             continue;
         if (is_dx_block(dir, lblk, b->data)) {
             if (lblk == 0) {
-                /* "." and ".." of the root block */
+                /* "." and ".." come from the root block */
                 const struct e4_dirent *dot = (const void *)b->data;
                 const struct e4_dirent *dd = (const void *)(b->data + 12);
                 if ((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.')) {

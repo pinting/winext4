@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Multiple-mount protection (Linux fs/ext4/mmp.c, Johann Lombardi): before a read-write
- * mount the MMP block must stay unchanged for twice the check interval; the mount then
- * writes its own sequence number, waits again and checks nobody overwrote it, and keeps
- * updating it every update interval while mounted. "Clean" on unmount. */
+ * Multiple mount protection, based on Linux fs/ext4/mmp.c by Johann Lombardi. Before a
+ * read-write mount, the MMP block has to stay the same for twice the check interval. We then
+ * write our own sequence number, wait again and check that nobody has overwritten it. While
+ * mounted we update it at every update interval, and unmounting marks it as clean. */
 
 #include "e4_int.h"
 
-#define MAX_CHECK 300u /* seconds; EXT4_MMP_MAX_CHECK_INTERVAL */
+#define MAX_CHECK 300u /* in seconds, see EXT4_MMP_MAX_CHECK_INTERVAL */
 
 static int mmp_read(struct e4_fs *fs, struct e4_mmp *m) {
     uint8_t *b = e4_os_alloc(fs->block_size);
@@ -124,7 +124,7 @@ int e4_mmp_tick(struct e4_fs *fs) {
     if (!err) {
         fs->mmp_seq = new_seq(fs);
         m.mmp_seq = fs->mmp_seq;
-        /* others wait longer if the updates are slow, as in Linux */
+        /* As in Linux, make others wait longer if our updates are slow. */
         m.mmp_check_interval = (uint16_t)e4_min(late / 1000 * 2, (uint64_t)MAX_CHECK);
         err = mmp_write(fs, &m);
     }

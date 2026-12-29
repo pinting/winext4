@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The metadata block cache: blocks by 64-bit number in a hash table, referenced while in
- * use, unreferenced clean ones on an LRU list for eviction. Reading a block happens under
- * one of a few shard locks so concurrent readers of a block wait for one read; readers of
- * a block already in memory take no lock but the table's. */
+ * The cache of metadata blocks. Blocks are in a hash table, and have references while they're
+ * being used. Unreferenced clean blocks are also in an LRU list, for eviction. While reading a
+ * block we hold one of several shard locks, so that if multiple threads want the same block it's
+ * only read once. For blocks that are already in memory, only the table's lock is needed. */
 
 #include "e4_int.h"
 
@@ -88,13 +88,14 @@ void e4_bc_free(struct e4_fs *fs) {
     }
 }
 
-/* evicts from the LRU head until under the limit; bc->lock held */
+/* Evicts buffers from the head of the LRU list until we're below the limit. Called with bc->lock
+ * held. */
 static void evict_locked(struct e4_bcache *bc, bool all) {
     while ((all || bc->count > bc->max) && bc->lru.lru_next != &bc->lru) {
         struct e4_buf *b = bc->lru.lru_next;
         lru_del(b);
         if (b->refs || (e4_buf_flags(b) & (E4_BUF_DIRTY | E4_BUF_PINNED)))
-            continue; /* referenced again or not evictable: it'll be re-added on release */
+            continue; /* it's referenced again or can't be evicted, and gets added back when it's released */
         unhash(bc, b);
         buf_free(b);
     }
@@ -106,7 +107,8 @@ void e4_bc_shrink(struct e4_fs *fs, bool all) {
     e4_os_mutex_unlock(fs->bc.lock);
 }
 
-/* takes the least recently used buffer nobody uses off the cache, for reuse; bc->lock held */
+/* Removes the least recently used unreferenced buffer from the cache so that it can be reused.
+ * Called with bc->lock held. */
 static struct e4_buf *recycle(struct e4_bcache *bc) {
     for (struct e4_buf *b = bc->lru.lru_next; b != &bc->lru; b = b->lru_next) {
         if (b->refs || (e4_buf_flags(b) & (E4_BUF_DIRTY | E4_BUF_PINNED)))
@@ -118,7 +120,7 @@ static struct e4_buf *recycle(struct e4_bcache *bc) {
     return NULL;
 }
 
-/* finds or creates the buffer, referenced */
+/* Finds or creates a buffer. The caller gets a reference. */
 static int lookup(struct e4_fs *fs, uint64_t blk, struct e4_buf **out) {
     struct e4_bcache *bc = &fs->bc;
     struct e4_buf *b, *nb = NULL;
@@ -150,13 +152,13 @@ static int lookup(struct e4_fs *fs, uint64_t blk, struct e4_buf **out) {
             return 0;
         }
         e4_os_mutex_unlock(bc->lock);
-        /* allocate buffer header + block payload together outside the lock, then look again */
+        /* Allocate the header and the block together, without holding the lock. Then look again. */
         size_t hdr = (sizeof(*nb) + 15u) & ~(size_t)15u;
         nb = e4_os_alloc(hdr + fs->block_size);
         if (!nb) {
-            /* no memory: a block nobody uses makes room, so that reading metadata in the
-             * middle of an operation fails only when the whole cache is in use (Linux's
-             * buffer allocations there don't fail) */
+            /* We're out of memory, so reuse a block that nobody is using. This means that
+             * reading metadata in the middle of an operation only fails if the whole cache is in
+             * use. In Linux, these allocations can't fail. */
             e4_os_mutex_lock(bc->lock);
             nb = recycle(bc);
             e4_os_mutex_unlock(bc->lock);
@@ -212,7 +214,7 @@ void e4_brelse(struct e4_buf *b) {
     e4_os_mutex_lock(bc->lock);
     if (--b->refs == 0) {
         if (!(e4_buf_flags(b) & E4_BUF_UPTODATE)) {
-            /* a failed read: forget it */
+            /* the read failed, so drop it again */
             unhash(bc, b);
             e4_os_mutex_unlock(bc->lock);
             buf_free(b);
@@ -244,7 +246,7 @@ void e4_bforget(struct e4_fs *fs, uint64_t blk, uint64_t count) {
     struct e4_bcache *bc = &fs->bc;
     e4_os_mutex_lock(bc->lock);
     if (count > bc->count) {
-        /* fewer cached buffers than blocks: walk the table */
+        /* There are fewer cached buffers than blocks, so go through the table instead. */
         for (uint32_t i = 0; i <= bc->hash_mask; i++) {
             struct e4_buf **pp = &bc->hash[i];
             while (*pp) {

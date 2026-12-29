@@ -1,18 +1,21 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Who may do what. A file that has been given access rights by Windows keeps its security descriptor in the extended
- * attribute security.NTACL, as Samba does (version 1 of its format: the descriptor alone). Linux goes by its own modes
- * and doesn't know of it, nor does the driver go by Linux' owners, modes and POSIX ACLs.
+ * Access control. If a file has been given an ACL on Windows, we store its security descriptor
+ * in the xattr security.NTACL. This is the same as Samba, using version 1 of its format, which
+ * is only the descriptor. Linux uses its own permissions and ignores this. The driver in turn
+ * ignores Linux's owners, modes and POSIX ACLs.
  *
- * All other files have the same descriptor: owner and group Administrators, full access for everyone, which folders
- * hand down. Only in the root folder everyone has no more than they have on a new NTFS volume: its owner and its access
- * rights are the administrators' to change, or any user could lock all others out of the volume.
+ * All other files have the same default descriptor. The owner and group are Administrators, and
+ * everyone has full access, which directories pass on to anything inside them. The root
+ * directory is different, with everyone having the same rights as on a new NTFS volume. Only
+ * administrators can change its owner and ACL, as otherwise any user could lock everybody else
+ * out of the volume.
  *
- * A new file gets a descriptor of its own only if its maker gave it one, or if its folder has one: volumes where nobody
- * sets access rights stay as Linux made them.
+ * A new file only gets its own descriptor if its creator has provided one, or if its directory
+ * has one. So if nobody sets any ACLs, the volume stays as Linux created it.
  *
- * The rules are those of [MS-FSA] 2.1.5.1; the kernel's SeAccessCheck reads the descriptors. */
+ * The rules are those in [MS-FSA] 2.1.5.1. The kernel's SeAccessCheck evaluates the descriptors. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -100,7 +103,8 @@ static const root_sd default_of_root = {
     .handed_down = { { ACCESS_ALLOWED_ACE_TYPE, FOLDERS_HAND_DOWN | INHERIT_ONLY_ACE, sizeof(ace1) }, FILE_ALL_ACCESS, EVERYONE },
 };
 
-/* instead of one on the disk that isn't valid: nobody is let in by it, but an administrator can give the file another */
+/* Used if the descriptor on disk is invalid. This gives nobody access, but an administrator can
+ * set a new one. */
 static const closed_sd descriptor_of_damaged = {
     .sd = SD_HEADER(closed_sd),
     .owner = ADMINISTRATORS,
@@ -109,19 +113,20 @@ static const closed_sd descriptor_of_damaged = {
     .administrators = { { ACCESS_ALLOWED_ACE_TYPE, 0, sizeof(ace2) }, FILE_ALL_ACCESS, ADMINISTRATORS },
 };
 
-/* anybody may do anything with it */
+/* Whether everyone has full access. */
 static bool open_to_all(const struct e4_attr* a) { return !a->acl && a->ino != E4_ROOT_INO; }
 
 /* ------------------------------------------------------------------------
  * Descriptors
  * ------------------------------------------------------------------------ */
 
-/* what is stored and what is read back pass the same check */
+/* Used both when storing a descriptor and when reading it back. */
 static bool is_valid(PSECURITY_DESCRIPTOR sd, size_t size) {
     return size <= SD_MAX && RtlValidRelativeSecurityDescriptor(sd, (ULONG)size, OWNER_SECURITY_INFORMATION);
 }
 
-/* the descriptor that the inode has of its own, for ExFreePool; E4_ERR_NODATA: it has none, E4_ERR_INVAL: it isn't valid */
+/* Reads the inode's own descriptor, to be freed with ExFreePool. Returns E4_ERR_NODATA if it
+ * doesn't have one, and E4_ERR_INVAL if it isn't valid. */
 static int load_own(struct e4_inode* inode, PSECURITY_DESCRIPTOR* out) {
     uint8_t* value = NULL;
     size_t size = 0;
@@ -138,7 +143,7 @@ static int load_own(struct e4_inode* inode, PSECURITY_DESCRIPTOR* out) {
     }
     e4_iunlock(inode);
     if (!err && (size <= sizeof(header) || !RtlEqualMemory(value, header, sizeof(header))))
-        err = E4_ERR_NODATA;    /* (another version of the format) */
+        err = E4_ERR_NODATA;    /* this is another version of the format */
     if (!err) {
         size -= sizeof(header);
         RtlMoveMemory(value, value + sizeof(header), size);
@@ -160,8 +165,9 @@ static PSECURITY_DESCRIPTOR copy_of(const void* sd, ULONG size) {
     return copy;
 }
 
-/* The file's descriptor, its own or the default one: from the paged pool, for ExFreePool. The inode's lock isn't held.
- * Nobody is let in because a descriptor can't be read: that's an error. */
+/* Returns a file's descriptor, either its own or the default one. This is allocated from the
+ * paged pool, to be freed with ExFreePool. Called without holding the inode's lock. If the
+ * descriptor can't be read we return an error rather than allowing access. */
 static NTSTATUS load(struct e4_inode* inode, PSECURITY_DESCRIPTOR* out) {
     struct e4_attr a;
     int err;
@@ -182,8 +188,8 @@ static NTSTATUS load(struct e4_inode* inode, PSECURITY_DESCRIPTOR* out) {
     return *out ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
-/* sd becomes the file's; its inode's lock is held exclusively. E4_ERR_INVAL: it isn't valid (Se*'s functions let
- * a group pass that is no SID) */
+/* Stores sd as the file's descriptor. Called with the inode locked exclusively. Returns
+ * E4_ERR_INVAL if it isn't valid, as the Se* functions accept a group which isn't a valid SID. */
 int e4_sd_store(struct e4_inode* inode, PSECURITY_DESCRIPTOR sd) {
     ULONG size = RtlLengthSecurityDescriptor(sd);
     uint8_t* value;
@@ -204,17 +210,19 @@ int e4_sd_store(struct e4_inode* inode, PSECURITY_DESCRIPTOR sd) {
     return err;
 }
 
-/* Whether the entries that a new file inherits are marked as such, and are added to those that its maker gave it: in
- * folders where Windows' tools have said so, but a maker's own list stays as it is (NTFS doesn't even heed
- * SE_DACL_AUTO_INHERIT_REQ in it). */
+/* Whether to mark the inherited entries in a new file's ACL as such, and add them to the ones
+ * provided by its creator. We do this for directories where Windows' tools have set the flag for
+ * it, but we don't change an explicit list from the creator. NTFS also ignores
+ * SE_DACL_AUTO_INHERIT_REQ there. */
 static bool marks_inherited(PSECURITY_DESCRIPTOR parent, PSECURITY_DESCRIPTOR given) {
-    /* (Control is at the same place in absolute and self-relative descriptors) */
+    /* Control has the same offset in absolute and self-relative descriptors */
     if (given && (((PISECURITY_DESCRIPTOR_RELATIVE)given)->Control & SE_DACL_PRESENT))
         return false;
     return (((PISECURITY_DESCRIPTOR_RELATIVE)parent)->Control & SE_DACL_AUTO_INHERITED) != 0;
 }
 
-/* What a new file in dir has to be given (for ExFreePool), or NULL if the default one is right */
+/* Returns the descriptor for a new file in dir, to be freed with ExFreePool, or NULL if it
+ * should have the default one. */
 NTSTATUS e4_sd_for_new(const e4_caller* c, struct e4_inode* dir, bool is_dir, PSECURITY_DESCRIPTOR* out) {
     PSECURITY_DESCRIPTOR given = c->access ? c->access->SecurityDescriptor : NULL, parent;
     struct e4_attr a;
@@ -271,7 +279,8 @@ static NTSTATUS check(const e4_caller* c, PSECURITY_DESCRIPTOR sd, ACCESS_MASK w
     return ok ? STATUS_SUCCESS : NT_SUCCESS(Status) ? STATUS_ACCESS_DENIED : Status;
 }
 
-/* whether the caller may do all this with the file; no lock of its is held */
+/* Whether the caller has all of these rights to the file. Called without holding any of its
+ * locks. */
 bool e4_allows(const e4_caller* c, struct e4_inode* inode, ACCESS_MASK want) {
     PSECURITY_DESCRIPTOR sd;
     struct e4_attr a;
@@ -288,12 +297,12 @@ bool e4_allows(const e4_caller* c, struct e4_inode* inode, ACCESS_MASK want) {
     return ok;
 }
 
-/* whether new files may be made in the folder */
+/* Whether the caller can create new files in the directory. */
 bool e4_may_add(const e4_caller* c, struct e4_inode* dir, bool is_dir) {
     return e4_allows(c, dir, is_dir ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE) || (c->backup && has_privilege(c, SE_RESTORE_PRIVILEGE));
 }
 
-/* what the folder's rights give of a file in it, whatever the file's own are */
+/* Returns the rights to a file that come from its directory, whatever the file's own ACL says. */
 static ACCESS_MASK from_folder(const e4_caller* c, e4_vcb* vcb, uint32_t folder) {
     struct e4_inode* dir;
     ACCESS_MASK got = 0;
@@ -308,8 +317,9 @@ static ACCESS_MASK from_folder(const e4_caller* c, e4_vcb* vcb, uint32_t folder)
     return got;
 }
 
-/* What the caller gets of the rights they want on a file (all that they can have, for MAXIMUM_ALLOWED), found in folder
- * (0: unknown). also: what they need for what the opening itself does. No lock of the inodes is held. */
+/* Works out which of the requested rights the caller gets for a file in directory folder (0 if
+ * unknown). For MAXIMUM_ALLOWED this is everything they can have. also contains the rights
+ * needed by the open itself. Called without holding any inode locks. */
 NTSTATUS e4_rights(const e4_caller* c, e4_vcb* vcb, struct e4_inode* inode, uint32_t folder, ACCESS_MASK want,
                    ACCESS_MASK also, ACCESS_MASK* granted) {
     static const ACCESS_MASK of_backup = READ_CONTROL | ACCESS_SYSTEM_SECURITY | FILE_GENERIC_READ | FILE_TRAVERSE;
@@ -369,7 +379,7 @@ NTSTATUS e4_rights(const e4_caller* c, e4_vcb* vcb, struct e4_inode* inode, uint
     return Status;
 }
 
-/* whether who sends this request may replace the file victim in the folder dir with another one */
+/* Whether the user sending this request can replace victim in directory dir with another file. */
 bool e4_may_replace(PIRP Irp, struct e4_inode* dir, struct e4_inode* victim) {
     SECURITY_SUBJECT_CONTEXT subject;
     e4_caller c = { .subject = &subject, .mode = Irp->RequestorMode };
@@ -381,7 +391,7 @@ bool e4_may_replace(PIRP Irp, struct e4_inode* dir, struct e4_inode* victim) {
     return ok;
 }
 
-/* what the user who asks could do with the file, whatever its handle was opened for */
+/* Returns the rights that the calling user has to the file, whatever its handle was opened with. */
 ACCESS_MASK e4_effective_access(e4_fcb* file, e4_ccb* ccb, PIRP Irp) {
     SECURITY_SUBJECT_CONTEXT subject;
     e4_caller c = { .subject = &subject, .mode = Irp->RequestorMode };
@@ -415,7 +425,7 @@ NTSTATUS e4_query_security(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     fcb = e4_file_of(fcb);
     if (!fcb->inode)
-        fcb = vcb->root_fcb;    /* (the volume itself) */
+        fcb = vcb->root_fcb;    /* for the volume itself */
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
     Status = load(fcb->inode, &sd);
     ExReleaseResourceLite(&fcb->main);
@@ -434,9 +444,9 @@ NTSTATUS e4_query_security(e4_vcb* vcb, PIRP Irp) {
         }
     }
     ExFreePool(sd);
-    /* IRP_MJ_QUERY_SECURITY returns STATUS_BUFFER_OVERFLOW with the required size in
-     * IoStatus.Information; the I/O manager copies LengthNeeded and translates it to
-     * STATUS_BUFFER_TOO_SMALL for the caller. */
+    /* IRP_MJ_QUERY_SECURITY has to return STATUS_BUFFER_OVERFLOW, with the size needed in
+     * IoStatus.Information. The I/O manager copies that to LengthNeeded, and turns the status
+     * into STATUS_BUFFER_TOO_SMALL. */
     if (Status == STATUS_BUFFER_TOO_SMALL)
         Status = STATUS_BUFFER_OVERFLOW;
     return e4_complete(Irp, Status, NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW ? len : 0);

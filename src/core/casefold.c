@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Casefolding for casefolded (+F) directories, as Linux's utf8_casefold
- * (fs/unicode/utf8-core.c, Gabriel Krisman Bertazi): the name normalized to NFD with full
- * case folding (Unicode 12.1, the only encoding ext4 defines). */
+ * Casefolding for +F directories, equivalent to Linux's utf8_casefold (fs/unicode/utf8-core.c,
+ * by Gabriel Krisman Bertazi). Names are normalized to NFD with full casefolding, using Unicode
+ * 12.1. This is the only encoding that ext4 defines. */
 
 #include "e4_int.h"
 #include "utf8n.h"
@@ -32,7 +32,8 @@ int e4_cf_init(struct e4_fs *fs) {
     m.ntab[UTF8_NFDICF] = find_table_version(m.tables->utf8nfdicfdata, m.tables->utf8nfdicfdata_size, version);
     if (!m.ntab[UTF8_NFDI] || !m.ntab[UTF8_NFDICF])
         return E4_ERR_UNSUPP;
-    /* each mount writes it whole before it uses it, and always the same: two at once don't matter */
+    /* Every mount writes the same contents here before using them, so it doesn't matter if two
+     * do it at the same time. */
     *um = m;
     fs->cf_table = um;
     fs->cf_strict = fs->sb.s_encoding_flags & E4_ENC_STRICT_MODE_FL;

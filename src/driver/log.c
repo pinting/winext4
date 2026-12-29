@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Debug log: lines go to the kernel debugger and into a ring buffer that the test tools
- * read through the control device. Errors are kept beside it, too: what follows from one can fill the ring, and the
- * first line is the one that says why. */
+ * Debug log. Messages go to the kernel debugger, and to a ring buffer that the test tools read
+ * through the control device. The first errors are stored separately as well. One error can
+ * cause so many others that they fill the ring buffer, and it's usually the first one that shows
+ * the reason. */
 
 #include "winext4.h"
 
@@ -11,10 +12,10 @@
 #define ERRORS_SIZE 4096
 
 static char* ring;
-static ULONG64 head, tail;      /* byte positions; head - tail <= LOG_SIZE */
-static char errors[ERRORS_SIZE];        /* the first ones since the last reading */
+static ULONG64 head, tail;      /* positions in bytes, where head - tail <= LOG_SIZE */
+static char errors[ERRORS_SIZE];        /* the first errors since the log was last read */
 static ULONG errors_len, errors_read;
-static bool lines_lost;                 /* the ring has been overwritten since */
+static bool lines_lost;                 /* some messages have been overwritten since then */
 static KSPIN_LOCK ring_lock;
 
 void e4_log_init(void) {
@@ -74,7 +75,8 @@ void e4_logf(int level, const char* fmt, ...) {
     va_end(ap);
 }
 
-/* the ring's lines; before them the errors, if lines have been lost */
+/* Returns the messages in the ring buffer. If any have been lost, this returns the stored errors
+ * first. */
 NTSTATUS e4_log_read(void* buf, ULONG len, ULONG* written) {
     KIRQL irql;
     ULONG n = 0;

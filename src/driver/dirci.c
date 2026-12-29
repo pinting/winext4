@@ -1,18 +1,21 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Bounded per-directory case-insensitive 64-bit name-hash cache.
+ * A cache of case-insensitive name hashes for each directory, with a limited size.
  *
- * Windows CreateFile defaults to case-insensitive opens. On standard (non-casefold) ext4
- * directories, dir_index htrees hash exact case, so a miss on a new file previously
- * triggered a full O(N) linear readdir scan. This cache keeps a compact open-addressed
- * 64-bit folded-hash multiset (16 bytes/slot, PagedPool, capped at 8 MiB per volume)
- * for directories larger than one block:
- *   - Hash absent => guaranteed E4_ERR_NOENT in O(1) (zero false negatives because
- *     RtlEqualUnicodeString(..., TRUE) compares RtlUpcaseUnicodeChar per code unit).
- *   - Hash present => falls back to the exact scan for canonical on-disk spelling and
- *     ambiguous multi-case detection.
- *   - Low-memory safe: any allocation failure simply evicts or skips the cache entry. */
+ * By default, CreateFile on Windows is case-insensitive. The htree of a normal ext4 directory
+ * uses hashes of the exact name, so when creating a new file we would have to read the whole
+ * directory to find out that there's no name differing only in case.
+ *
+ * For directories of more than one block, this cache has a table with the 64-bit hashes of all
+ * names in uppercase. It uses 16 bytes per slot from the paged pool, up to 8 MiB for each
+ * volume.
+ * - If the hash isn't there, the name definitely doesn't exist. This is always correct, as
+ *   RtlEqualUnicodeString compares the RtlUpcaseUnicodeChar of each character, which is also
+ *   what we hash.
+ * - If the hash is there, we read the directory to get the name as stored, and to find out
+ *   whether there are several matches.
+ * - If an allocation fails, we skip or evict the directory. */
 
 #include "winext4.h"
 
@@ -24,18 +27,18 @@
 #define E4_CI_MAX_UNITS   256
 
 typedef struct e4_ci_slot {
-    uint64_t hash;      /* 0 = empty, 1 = tombstone, >= 2 = folded FNV-1a hash */
+    uint64_t hash;      /* 0 for empty, 1 for deleted, or otherwise the FNV-1a hash of the uppercase name */
     uint32_t count;     /* number of entries in the directory with this hash */
     uint32_t pad;
 } e4_ci_slot;
 
 typedef struct e4_ci_dir {
-    LIST_ENTRY list;    /* vcb->ci_dirs (MRU at head) */
+    LIST_ENTRY list;    /* entry in vcb->ci_dirs, most recently used first */
     uint32_t ino;
-    uint32_t cap;       /* power of 2 */
-    uint32_t live;      /* slots with hash >= 2 */
-    uint32_t used;      /* live + tombstones */
-    e4_ci_slot* slots;  /* PagedPool */
+    uint32_t cap;       /* number of slots, always a power of 2 */
+    uint32_t live;      /* number of slots in use, i.e. with a hash of 2 or more */
+    uint32_t used;      /* as above, but including deleted ones */
+    e4_ci_slot* slots;  /* allocated from the paged pool */
 } e4_ci_dir;
 
 static uint64_t ci_hash_utf16(const WCHAR* s, USHORT chars) {
@@ -67,7 +70,7 @@ static void dir_free_obj(e4_ci_dir* d) {
     e4_free(d);
 }
 
-/* vcb->ci_lock held exclusively */
+/* Called with vcb->ci_lock held exclusively. */
 static void dir_remove_locked(e4_vcb* vcb, e4_ci_dir* d) {
     SIZE_T b = dir_bytes(d);
     RemoveEntryList(&d->list);
@@ -76,7 +79,7 @@ static void dir_remove_locked(e4_vcb* vcb, e4_ci_dir* d) {
     dir_free_obj(d);
 }
 
-/* vcb->ci_lock held shared or exclusively */
+/* Called with vcb->ci_lock held. */
 static e4_ci_dir* dir_find_locked(e4_vcb* vcb, uint32_t ino) {
     for (LIST_ENTRY* le = vcb->ci_dirs.Flink; le != &vcb->ci_dirs; le = le->Flink) {
         e4_ci_dir* d = CONTAINING_RECORD(le, e4_ci_dir, list);
@@ -86,8 +89,9 @@ static e4_ci_dir* dir_find_locked(e4_vcb* vcb, uint32_t ino) {
     return NULL;
 }
 
-/* Evicts LRU entries (skipping keep) until total bytes + extra <= E4_CI_MAX_BYTES and
- * count <= max_dirs. vcb->ci_lock held exclusively. */
+/* Evicts the least recently used entries, apart from keep, until the total size plus extra is at
+ * most E4_CI_MAX_BYTES and there are at most max_dirs. Called with vcb->ci_lock held
+ * exclusively. */
 static void evict_lru_locked(e4_vcb* vcb, e4_ci_dir* keep, SIZE_T extra, ULONG max_dirs) {
     LIST_ENTRY* le = vcb->ci_dirs.Blink;
     while (le != &vcb->ci_dirs && (vcb->ci_dir_count > max_dirs || vcb->ci_bytes + extra > E4_CI_MAX_BYTES)) {
@@ -112,7 +116,7 @@ static bool slots_contains(const e4_ci_dir* d, uint64_t h) {
     }
 }
 
-/* Inserts h (or increments count) into d, assuming capacity is sufficient. */
+/* Adds h to d, or increments its count. There has to be enough space. */
 static void slots_insert_raw(e4_ci_dir* d, uint64_t h) {
     uint32_t mask = d->cap - 1;
     uint32_t idx = (uint32_t)(h ^ (h >> 32)) & mask;
@@ -143,7 +147,8 @@ static void slots_insert_raw(e4_ci_dir* d, uint64_t h) {
     }
 }
 
-/* Rehashes d to new_cap. Returns false on OOM or cap limit (caller keeps or frees d). */
+/* Changes the number of slots to new_cap. Returns false if there isn't enough memory or this
+ * would exceed the limit, in which case d still belongs to the caller. */
 static bool dir_rehash(e4_ci_dir* d, uint32_t new_cap) {
     if ((SIZE_T)new_cap * sizeof(e4_ci_slot) + sizeof(*d) > E4_CI_MAX_BYTES)
         return false;
@@ -172,17 +177,17 @@ static bool dir_rehash(e4_ci_dir* d, uint32_t new_cap) {
 }
 
 /* ------------------------------------------------------------------------
- * Exact scan + single-pass cache build
+ * Reading a directory to find a name, and filling the cache at the same time
  * ------------------------------------------------------------------------ */
 
 struct ci_scan_ctx {
     PCUNICODE_STRING want;
-    WCHAR* buf;             /* E4_CI_MAX_UNITS */
+    WCHAR* buf;             /* E4_CI_MAX_UNITS characters */
     uint32_t ino;
     unsigned type;
     unsigned matches;
-    WCHAR* found;           /* E4_CI_MAX_UNITS */
-    e4_ci_dir* build;       /* optional: populate while scanning */
+    WCHAR* found;           /* E4_CI_MAX_UNITS characters */
+    e4_ci_dir* build;       /* cache entry to fill, or NULL */
 };
 
 static int ci_scan_cb(void* ctx, const char* name, unsigned len, uint32_t ino, unsigned type, uint64_t next) {
@@ -245,7 +250,7 @@ static int ci_scan(struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, u
     }
     err = e4_dir_scan(dir, ci_scan_cb, &c);
     if (err > 0)
-        err = 0; /* damaged: the names that can be read are found */
+        err = 0; /* it's damaged, but we can still find the names that are readable */
     e4_free(c.buf);
     if (build_out) {
         if (err && c.build) {
@@ -267,7 +272,7 @@ static int ci_scan(struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, u
  * Public interface
  * ------------------------------------------------------------------------ */
 
-/* dir locked shared */
+/* Called with dir locked shared. */
 int e4_ci_lookup(e4_vcb* vcb, struct e4_inode* dir, PCUNICODE_STRING want, uint32_t* ino, unsigned* type, WCHAR* found) {
     struct e4_attr a;
     uint32_t dir_ino = e4_ino(dir);
@@ -276,7 +281,8 @@ int e4_ci_lookup(e4_vcb* vcb, struct e4_inode* dir, PCUNICODE_STRING want, uint3
     bool hit = false;
 
     e4_getattr(dir, &a);
-    /* Single-block directories (<= ~150 entries) are fast to scan and use 0 cache memory. */
+    /* A directory with only one block has about 150 entries at most. It's quick to read, so
+     * don't use the cache. */
     if (a.size <= vcb->block_size)
         return ci_scan(dir, want, ino, type, found, NULL);
 
@@ -296,7 +302,7 @@ int e4_ci_lookup(e4_vcb* vcb, struct e4_inode* dir, PCUNICODE_STRING want, uint3
         return ci_scan(dir, want, ino, type, found, NULL);
     }
 
-    /* Not cached yet: build the hash table during this scan pass. */
+    /* It isn't in the cache yet, so add it while reading the directory. */
     e4_ci_dir* nd = e4_zalloc(PagedPool, sizeof(*nd));
     if (nd) {
         uint64_t est = a.size / 32;
@@ -333,7 +339,7 @@ int e4_ci_lookup(e4_vcb* vcb, struct e4_inode* dir, PCUNICODE_STRING want, uint3
     return err;
 }
 
-/* dir locked exclusively */
+/* Called with dir locked exclusively. */
 void e4_ci_cache_add(e4_vcb* vcb, uint32_t dir_ino, const WCHAR* name, USHORT chars) {
     ExAcquireResourceExclusiveLite(&vcb->ci_lock, TRUE);
     e4_ci_dir* d = dir_find_locked(vcb, dir_ino);
@@ -366,7 +372,7 @@ void e4_ci_cache_add(e4_vcb* vcb, uint32_t dir_ino, const WCHAR* name, USHORT ch
     ExReleaseResourceLite(&vcb->ci_lock);
 }
 
-/* dir locked exclusively */
+/* Called with dir locked exclusively. */
 void e4_ci_cache_del_utf8(e4_vcb* vcb, uint32_t dir_ino, const char* name, unsigned len) {
     WCHAR tmp[E4_CI_MAX_UNITS];
 

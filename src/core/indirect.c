@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Block maps of files without extents (ext2/ext3 style, Linux fs/ext4/indirect.c):
- * 12 direct blocks, then single, double and triple indirect blocks. */
+ * Block maps, for files without extents, as in ext2 and ext3 (Linux fs/ext4/indirect.c). There
+ * are 12 direct blocks, followed by single, double and triple indirect blocks. */
 
 #include "e4_int.h"
 
-/* the path of offsets to lblk; returns the depth (1-4) or 0 if beyond the map */
+/* Works out the offsets on the path to lblk. Returns the depth (1 to 4), or 0 if it's beyond the
+ * end of the map. */
 static int ind_path(struct e4_fs *fs, uint32_t lblk, uint32_t off[4], uint64_t *span) {
     uint64_t per = fs->block_size / 4, l = lblk;
 
@@ -42,12 +43,13 @@ static int ind_path(struct e4_fs *fs, uint32_t lblk, uint32_t off[4], uint64_t *
     return 0;
 }
 
-/* how many blocks a missing pointer at level i (0 = in the inode) of a depth-d path covers */
+/* Returns how many blocks are covered by a missing pointer at the given level (0 being the
+ * inode) of a path of the given depth. */
 static uint64_t hole_span(struct e4_fs *fs, int depth, int level, const uint32_t off[4]) {
     uint64_t per = fs->block_size / 4, span = 1;
     for (int i = level + 1; i < depth; i++)
         span *= per;
-    /* minus what is already behind us inside the missing subtree */
+    /* subtract the part of the missing subtree that's before lblk */
     uint64_t done = 0, mul = 1;
     for (int i = depth - 1; i > level; i--) {
         done += off[i] * mul;
@@ -95,7 +97,7 @@ int e4_ind_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map 
         b = nb;
         ptr = e4_le32(b->data + 4 * off[level + 1]);
     }
-    /* ptr maps lblk; extend over contiguous pointers in the same block */
+    /* ptr maps lblk. Extend this for as long as the pointers in this block are contiguous. */
     out->kind = E4_MAP_DATA;
     out->pblk = ptr;
     out->len = 1;
@@ -112,17 +114,15 @@ int e4_ind_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map 
     return 0;
 }
 
-/* ------------------------------------------------------------------------
- * Writing (Linux ext4_ind_map_blocks with allocation, ext4_ind_truncate): indirect blocks
- * are metadata (journaled, zeroed when new), data blocks are allocated in runs within one
- * pointer block.
- * ------------------------------------------------------------------------ */
+/* Writing, based on ext4_ind_map_blocks and ext4_ind_truncate in Linux. Indirect blocks are
+ * metadata, so they're journalled, and zeroed when they're allocated. Data blocks are allocated
+ * in runs, each within a single pointer block. */
 
 struct ipath {
     int depth;
     uint32_t off[4];
     uint64_t span;
-    struct e4_buf *b[4];    /* b[l]: the pointer block at level l (l >= 1) */
+    struct e4_buf *b[4];    /* b[l] is the pointer block at level l, starting at 1 */
 };
 
 static uint32_t *ip_arr(struct e4_inode *in, struct ipath *p, int level) {
@@ -147,7 +147,8 @@ static bool all_zero(const uint32_t *a, uint32_t n) {
     return true;
 }
 
-/* frees the pointer blocks of a path that are empty, from the deepest one up; returns how many or an error */
+/* Frees any empty pointer blocks on a path, starting from the deepest. Returns their number or
+ * an error. */
 static int ip_prune(struct e4_tx *h, struct e4_inode *in, struct ipath *p) {
     int freed = 0;
 
@@ -170,12 +171,13 @@ static int ip_prune(struct e4_tx *h, struct e4_inode *in, struct ipath *p) {
     return freed;
 }
 
-/* no space for what the path was made for: its new pointer blocks go again. Returns the error */
+/* There was no space for whatever the path was created for, so free its new pointer blocks
+ * again. Returns the error. */
 static int ip_undo(struct e4_tx *h, struct e4_inode *in, struct ipath *p, int err) {
     if (err == E4_ERR_NOSPC || err == E4_ERR_DQUOT) {
         int rc = ip_prune(h, in, p);
         if (rc > 0)
-            rc = e4_inode_write(h, in);     /* (its count of blocks) */
+            rc = e4_inode_write(h, in);     /* to update its block count */
         if (rc < 0)
             err = rc;
     }
@@ -183,8 +185,8 @@ static int ip_undo(struct e4_tx *h, struct e4_inode *in, struct ipath *p, int er
     return err;
 }
 
-/* walks to lblk; with h, missing pointer blocks are allocated. Returns 1 if a pointer
- * block is missing (without h). */
+/* Goes down to lblk. If h is set, missing pointer blocks are allocated. Otherwise this returns 1
+ * if one is missing. */
 static int ip_walk(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, struct ipath *p) {
     struct e4_fs *fs = in->fs;
     e4_memset(p, 0, sizeof(*p));
@@ -257,7 +259,7 @@ int e4_ind_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
     if (!err && pblk + got > 0x100000000ull) {
         if (e4_free_blocks(h, in, pblk, got))
             e4_write_failed(fs, E4_ERR_NOSPC, "giving back blocks a block map can't hold");
-        err = E4_ERR_NOSPC; /* block maps hold 32-bit block numbers */
+        err = E4_ERR_NOSPC; /* block maps can only store 32-bit block numbers */
     }
     if (!err) {
         for (uint32_t i = 0; i < got; i++)
@@ -290,11 +292,12 @@ int e4_ind_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t 
         if (m.kind == E4_MAP_HOLE) {
             if (m.len == 0)
                 break;
-            /* a pointer block without any pointers (left behind when the volume got full) looks like a hole too */
+            /* A pointer block without any pointers looks like a hole as well. These get left
+             * behind when the volume is full. */
             struct ipath e;
             err = ip_walk(NULL, in, (uint32_t)lblk, &e);
             if (err == E4_ERR_FBIG)
-                break;      /* past what a block map can hold */
+                break;      /* beyond what a block map can hold */
             struct e4_buf *last = e.b[3] ? e.b[3] : e.b[2] ? e.b[2] : e.b[1];
             if (err >= 0 && last && last->blk != looked) {
                 looked = last->blk;
@@ -323,7 +326,7 @@ int e4_ind_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t 
         err = ip_dirty(h, in, &p, l);
         if (!err)
             err = e4_free_blocks(h, in, m.pblk, n);
-        /* pointer blocks left empty go too */
+        /* Also free any pointer blocks that are now empty. */
         if (!err) {
             err = ip_prune(h, in, &p);
             if (err > 0)

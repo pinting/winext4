@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * IRP_MJ_CREATE: opening files, directories and the volume. Names are walked component
- * by component through the core; a case-insensitive open (the Win32 default) falls back
- * to the unique case-insensitive match when the exact name doesn't exist. Symlinks met
- * on the way return STATUS_REPARSE with their target. */
+ * IRP_MJ_CREATE, i.e. opening files, directories and the volume. We go through a path one
+ * component at a time. If the open is case-insensitive, which is the default for Win32, and
+ * there's no exact match, we use the case-insensitive match if there's only one. If we encounter
+ * a symlink on the way, we return STATUS_REPARSE with its target. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -21,8 +21,8 @@
 
 struct pathbuf {
     WCHAR* buf;
-    USHORT len;     /* bytes */
-    USHORT max;     /* bytes */
+    USHORT len;     /* in bytes */
+    USHORT max;     /* in bytes */
 };
 
 struct open_req {
@@ -35,42 +35,43 @@ struct open_req {
     ACCESS_MASK want;
     bool ci;
     bool readonly;
-    UNICODE_STRING stream;  /* the named stream to open, if there's one in the path */
-    bool underway;          /* an oplock's break has begun, and isn't waited for (FILE_COMPLETE_IF_OPLOCKED) */
+    UNICODE_STRING stream;  /* the named stream to open, if the path has one */
+    bool underway;          /* an oplock break has started but we don't wait for it (FILE_COMPLETE_IF_OPLOCKED) */
     e4_caller caller;
 
-    /* the request */
+    /* The request. */
     PIO_STACK_LOCATION sl;
-    bool target_dir;        /* the folder that a new name (of a rename, say) goes into is to be opened */
+    bool target_dir;        /* open the directory that a new name goes into, e.g. for a rename */
     void* eas;
     ULONG ea_len;
 
-    /* where the way to the file has come to: release_request gives all of it back */
-    UNICODE_STRING name;    /* of the request, without its stream and the backslash at its end */
-    bool trailing;          /* it had one: it's a folder's */
-    WCHAR* own_stream;      /* the stream of the handle that the open is relative to */
-    struct pathbuf path;    /* from the root, as the names are stored */
-    struct e4_inode* cur;   /* the file, or the folder that a new one goes into */
-    uint32_t parent;        /* the folder of cur (0: unknown) */
-    void* scratch;          /* the room of the next three */
-    WCHAR* found;           /* the name as stored */
-    char* u8;               /* the last name of the path, in UTF-8 */
-    char* name8;            /* cur's own, as stored */
+    /* Where we've got to on the way to the file. release_request frees all of this. */
+    UNICODE_STRING name;    /* name from the request, without the stream or a trailing backslash */
+    bool trailing;          /* there was a trailing backslash, so it has to be a directory */
+    WCHAR* own_stream;      /* stream of the handle that this open is relative to */
+    struct pathbuf path;    /* path from the root, using the names as stored */
+    struct e4_inode* cur;   /* the file, or the directory that a new one goes into */
+    uint32_t parent;        /* parent directory of cur, or 0 if unknown */
+    void* scratch;          /* buffer containing the next three */
+    WCHAR* found;           /* name as stored */
+    char* u8;               /* last component of the path in UTF-8 */
+    char* name8;            /* name of cur, as stored */
     int u8_len, name8_len;
-    UNICODE_STRING comp;    /* the last name of the path */
-    uint32_t names;         /* e4_dir_names_added of cur when that name wasn't found */
-    bool exists;            /* it was (target_dir) */
+    UNICODE_STRING comp;    /* last component of the path */
+    uint32_t names;         /* e4_dir_names_added of cur from when the name wasn't found */
+    bool exists;            /* whether it was found (target_dir) */
     e4_fcb* fcb;
     e4_ccb* ccb;
-    PSECURITY_DESCRIPTOR sd;    /* a new file's own */
-    bool again;             /* somebody else has made or deleted the name meanwhile: from the start */
+    PSECURITY_DESCRIPTOR sd;    /* security descriptor for a new file */
+    bool again;             /* somebody else has created or deleted the name in the meantime, so start again */
 };
 
-/* what the path has led to */
+/* What the path has led to. */
 enum place { THE_FILE, NOTHING_YET, TARGET_FOLDER };
 
-/* What r gets of the rights it wants on a file that is in folder (inode NULL: on a new one, all of them). also: what the
- * opening itself needs, overwriting for example. */
+/* Works out which access rights r gets for a file in directory folder. If inode is NULL it's a
+ * new file, for which all are granted. also contains any rights needed by the open itself, such
+ * as for overwriting. */
 static NTSTATUS grant_access(struct open_req* r, struct e4_inode* inode, uint32_t folder, ACCESS_MASK also, ACCESS_MASK* granted) {
     ACCESS_MASK want = r->want & ~MAXIMUM_ALLOWED, got = want | FILE_ALL_ACCESS, never = 0;
     bool all = (r->want & MAXIMUM_ALLOWED) != 0;
@@ -92,7 +93,7 @@ static NTSTATUS grant_access(struct open_req* r, struct e4_inode* inode, uint32_
         Status = e4_rights(&r->caller, r->vcb, inode, folder, r->want, also, &got);
         if (!NT_SUCCESS(Status))
             return Status;
-        /* who can't write to a file may not keep others from reading it */
+        /* Somebody who can't write to a file isn't allowed to prevent others from reading it. */
         if (a.acl && !(r->share & FILE_SHARE_READ) && !e4_allows(&r->caller, inode, FILE_GENERIC_WRITE)) {
             if (r->options & FILE_DISALLOW_EXCLUSIVE)
                 return STATUS_ACCESS_DENIED;
@@ -103,14 +104,14 @@ static NTSTATUS grant_access(struct open_req* r, struct e4_inode* inode, uint32_
     return STATUS_SUCCESS;
 }
 
-/* what emptying a file takes ([MS-FSA] 2.1.5.1.2) */
+/* Returns the access rights needed to overwrite a file ([MS-FSA] 2.1.5.1.2). */
 static ACCESS_MASK rights_to_empty(ULONG disposition, bool stream) {
     return (stream ? 0 : FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES) | (disposition == FILE_SUPERSEDE ? DELETE : FILE_WRITE_DATA);
 }
 
 #define DATA_ACCESS (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE | DELETE)
 
-/* a file's streams are locked after the file */
+/* Lock the file before its streams. */
 static void lock_open(e4_fcb* fcb) {
     if (fcb->base)
         ExAcquireResourceExclusiveLite(&fcb->base->main, TRUE);
@@ -123,7 +124,8 @@ static void unlock_open(e4_fcb* fcb) {
         ExReleaseResourceLite(&fcb->base->main);
 }
 
-/* Each stream is shared by itself, but the file's deletion is that of all of them (MS-FSA 2.1.5.1.2.1) */
+/* Sharing is separate for each stream, but deleting the file affects all of them (MS-FSA
+ * 2.1.5.1.2.1). */
 static NTSTATUS check_delete_sharing(const struct open_req* r, e4_fcb* fcb, ACCESS_MASK granted) {
     if (fcb->base ? !(r->share & FILE_SHARE_DELETE) && (granted & DATA_ACCESS) && fcb->base->share.Deleters
                   : (granted & DELETE) && !fcb->is_volume && e4_fcb_streams_refuse_delete(fcb))
@@ -131,7 +133,8 @@ static NTSTATUS check_delete_sharing(const struct open_req* r, e4_fcb* fcb, ACCE
     return STATUS_SUCCESS;
 }
 
-/* what is opened is deleted, or about to be: the file by this name, or the stream */
+/* Whether the thing being opened has been deleted or is about to be. This is either this name of
+ * the file, or the stream. */
 static bool is_deleted(e4_fcb* fcb, const e4_ccb* ccb) {
     e4_fcb* file = e4_file_of(fcb);
 
@@ -146,9 +149,10 @@ static NTSTATUS attach_file(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS
     NTSTATUS Status;
     ULONG tries = 0;
 
-    /* Batch and filter oplocks before the share check: IoCheckShareAccess notes the sharing in the file object, and
-     * with it there FsRtl leaves a filter oplock alone though the file is opened for writing. An open that wants an
-     * oplock of its own fails if there's one, and leaves that one alone. */
+    /* Break batch and filter oplocks before the share check. IoCheckShareAccess stores the
+     * sharing mode in the file object, and once that's there FsRtl doesn't break a filter oplock
+     * even if the file is being opened for writing. If the open wants its own oplock and there's
+     * already one, it fails without breaking that. */
     if (!fcb->is_dir && !fcb->is_volume &&
         (FsRtlCurrentBatchOplock(&fcb->oplock) || (r->options & FILE_OPEN_REQUIRING_OPLOCK))) {
         Status = e4_oplock_open(fcb, r->Irp);
@@ -161,7 +165,7 @@ again:
     lock_open(fcb);
     Status = check_delete_sharing(r, fcb, granted);
     if (r->vcb->flags & VCB_DISMOUNTED)
-        Status = STATUS_VOLUME_DISMOUNTED;  /* while it was waited for */
+        Status = STATUS_VOLUME_DISMOUNTED;  /* this happened while we were waiting */
     else if (!fcb->is_volume && is_deleted(fcb, ccb))
         Status = STATUS_DELETE_PENDING;
     else if (!NT_SUCCESS(Status)) {
@@ -170,25 +174,28 @@ again:
         Status = STATUS_SHARING_VIOLATION;
     else if ((r->options & FILE_DELETE_ON_CLOSE) && !fcb->is_dir && !fcb->is_volume && fcb->sop.ImageSectionObject &&
              !MmFlushImageSection(&fcb->sop, MmFlushForWrite))
-        Status = STATUS_CANNOT_DELETE;  /* a running program */
+        Status = STATUS_CANNOT_DELETE;  /* it's a program that's running */
     else if (!(r->share & FILE_SHARE_WRITE) && !fcb->is_dir && !fcb->is_volume &&
              (granted & DATA_ACCESS) &&
              MmDoesFileHaveUserWritableReferences(&fcb->sop))
-        Status = STATUS_SHARING_VIOLATION;  /* mapped by a program that has closed its handles, but can write to it */
+        /* A program has closed its handles, but still has the file mapped and can write to it. */
+        Status = STATUS_SHARING_VIOLATION;
     else if (fcb->handles > 0) {
         if (overwrite)
             Status = IoCheckShareAccess(granted | FILE_WRITE_DATA, r->share, r->fo, &fcb->share, FALSE);
         if (NT_SUCCESS(Status))
             Status = IoCheckShareAccess(granted, r->share, r->fo, &fcb->share, TRUE);
         if (!NT_SUCCESS(Status)) {
-            /* it may be in use only by one who keeps the handle in case it's needed again */
+            /* The file might only be in use by somebody caching their handle in case it's needed
+             * again. */
             unlock_open(fcb);
             if (tries++ < 3 && e4_oplock_break_handle(fcb, r->Irp, wait, &r->underway))
                 goto again;
             return Status;
         }
-        /* the holder of an oplock hears of the open; if it has to answer, that's waited for without the lock, and
-         * without counting as an open file: the file can be a deleted one afterwards */
+        /* Tell the holder of an oplock about the open. If they have to acknowledge this, we wait
+         * without holding the lock and without counting as an open file. The file might have
+         * been deleted by the time we're done. */
         if (!fcb->is_dir && !fcb->is_volume) {
             NTSTATUS st = FsRtlCheckOplockEx(&fcb->oplock, r->Irp, OPLOCK_FLAG_COMPLETE_IF_OPLOCKED, NULL, NULL, NULL);
 
@@ -211,7 +218,7 @@ again:
         if (fcb->base)
             fcb->base->stream_handles++;
         e4_fast_io_update(fcb);
-        e4_ccb_attach(ccb, fcb);        /* (who deletes the name from now on finds the handle) */
+        e4_ccb_attach(ccb, fcb);        /* from now on, anybody deleting the name will find this handle */
     }
     unlock_open(fcb);
     if (!NT_SUCCESS(Status))
@@ -237,7 +244,7 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
     ACCESS_MASK desired = sc->DesiredAccess;
     NTSTATUS Status;
 
-    /* FsRtl goes by the access asked for: one that empties the file writes, whatever it asks for */
+    /* FsRtl looks at the access requested, but overwriting always writes to the file. */
     if (overwrite)
         sc->DesiredAccess |= FILE_WRITE_DATA;
     ccb->granted = granted;
@@ -246,8 +253,8 @@ static NTSTATUS attach(struct open_req* r, e4_fcb* fcb, e4_ccb* ccb, ACCESS_MASK
     return Status;
 }
 
-/* FILE_OPEN_REQUIRING_OPLOCK, FILE_RESERVE_OPFILTER: nobody gets at the file between this open and the request for the
- * oplock */
+/* Handles FILE_OPEN_REQUIRING_OPLOCK and FILE_RESERVE_OPFILTER. These prevent anybody else from
+ * accessing the file between this open and the request for the oplock. */
 static NTSTATUS reserve_oplock(struct open_req* r, e4_fcb* fcb) {
     NTSTATUS Status;
 
@@ -260,7 +267,7 @@ static NTSTATUS reserve_oplock(struct open_req* r, e4_fcb* fcb) {
     return Status;
 }
 
-/* undoes attach (an overwrite failed after the share check) */
+/* Undoes attach, if overwriting has failed after the share check. */
 static void detach(struct open_req* r, e4_fcb* fcb) {
     e4_ccb* ccb = r->fo->FsContext2;
 
@@ -269,7 +276,7 @@ static void detach(struct open_req* r, e4_fcb* fcb) {
     fcb->handles--;
     if (fcb->base)
         fcb->base->stream_handles--;
-    /* somebody may have deleted its name, and have left that to the last handle */
+    /* Somebody might have deleted its name, leaving the actual deletion to the last handle. */
     ccb->closed = true;
     ccb->delete_on_close = false;
     if (!fcb->is_volume)
@@ -280,9 +287,11 @@ static void detach(struct open_req* r, e4_fcb* fcb) {
     InterlockedDecrement(&r->vcb->open_handles);
 }
 
-/* Whether this user may lock and dismount the volume: who may manage volumes, or may read or write this one by its device's
- * permissions, also if the handle asks for less. (fsutil volume dismount asks for FILE_TRAVERSE alone, and an administrator's
- * privileges are off until a program turns them on.) */
+/* Whether this user can lock and dismount the volume. This is allowed for anybody with the
+ * privilege to manage volumes, or whom the device's permissions allow to read or write the
+ * volume. It doesn't matter if the handle asks for less than that. "fsutil volume dismount" only
+ * asks for FILE_TRAVERSE, and an administrator's privileges are disabled until a program enables
+ * them. */
 static bool may_manage(struct open_req* r) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(r->Irp);
     PACCESS_STATE state = sl->Parameters.Create.SecurityContext->AccessState;
@@ -315,9 +324,10 @@ static NTSTATUS open_volume(struct open_req* r) {
         return STATUS_NOT_A_DIRECTORY;
     if (!(r->share & (FILE_SHARE_READ | FILE_SHARE_WRITE)) && vcb->open_handles > 0)
         return STATUS_SHARING_VIOLATION;
-    /* What the volume's device allows this user, as Windows has checked before it asked us: every user gets some handle, but
-     * only few one to read the disk by. (It may be opened for writing, to lock and dismount it, but its blocks are only
-     * written while it's locked.) */
+    /* This is what the volume's device allows for this user, which Windows checked before
+     * calling us. Every user can get a handle, but only a few can get one to read the raw disk.
+     * It can be opened for writing, to lock and dismount it, but writes only succeed while it's
+     * locked. */
     granted = IoGetCurrentIrpStackLocation(r->Irp)->Parameters.Create.SecurityContext->AccessState->PreviouslyGrantedAccess;
     ccb = e4_ccb_new();
     if (!ccb)
@@ -335,7 +345,7 @@ static NTSTATUS open_volume(struct open_req* r) {
     return STATUS_SUCCESS;
 }
 
-/* the path buffer: the canonical name of what's being opened, from the root */
+/* The path buffer contains the canonical name of the file being opened, starting at the root. */
 static NTSTATUS path_append(struct pathbuf* p, const WCHAR* comp, USHORT bytes) {
     bool sep = !(p->len == sizeof(WCHAR) && p->buf[0] == L'\\');
     ULONG need = (ULONG)p->len + (sep ? sizeof(WCHAR) : 0) + bytes;
@@ -353,7 +363,8 @@ static bool is_create_disposition(ULONG d) {
     return d == FILE_CREATE || d == FILE_OPEN_IF || d == FILE_OVERWRITE_IF || d == FILE_SUPERSEDE;
 }
 
-/* What FILE_CREATE is told if there is a file of that name: programs try again if the name is about to be free */
+/* Returns the error for FILE_CREATE if the file already exists. Programs try again if it's being
+ * deleted. */
 static NTSTATUS refuse_to_create(const struct open_req* r) {
     e4_fcb* fcb = e4_fcb_find(r->vcb, e4_ino(r->cur));
     bool going = fcb && e4_name_is_going(fcb, r->parent, r->name8, (unsigned)r->name8_len);
@@ -367,8 +378,8 @@ static NTSTATUS create_status(int err) {
     return err == E4_ERR_INVAL ? STATUS_OBJECT_NAME_INVALID : e4_status(err);
 }
 
-/* the mode of a new file or directory: the configured one, the read-only attribute and
- * the parent's setgid bit (as Linux does) */
+/* Works out the mode of a new file or directory from the configured mode, the read-only
+ * attribute and, as in Linux, the parent's setgid bit. */
 static void new_owner(const struct e4_attr* parent, bool dir, ULONG attrs, struct e4_create_args* a) {
     a->mode = (uint16_t)(dir ? (E4_S_IFDIR | g_e4.dir_mode) : (E4_S_IFREG | g_e4.file_mode));
     if (!dir && (attrs & FILE_ATTRIBUTE_READONLY))
@@ -382,7 +393,8 @@ static void new_owner(const struct e4_attr* parent, bool dir, ULONG attrs, struc
     }
 }
 
-/* a file that was overwritten gets the attributes asked for besides its own, a superseded one instead of them */
+/* If a file is overwritten, the new attributes are added to its existing ones. If it's
+ * superseded, they replace them. */
 static NTSTATUS attributes_of_emptied(e4_fcb* fcb, bool dot, bool superseded, ULONG asked) {
     ULONG want = e4_new_attributes(&fcb->attr, false, false, asked) |
                  (dot ? e4_file_attributes(&fcb->attr, dot) & FILE_ATTRIBUTE_HIDDEN : 0);
@@ -414,7 +426,8 @@ static bool is_overwrite_disposition(ULONG d) {
     return d == FILE_OVERWRITE || d == FILE_OVERWRITE_IF || d == FILE_SUPERSEDE;
 }
 
-/* the stream that r asks for: found or made, by its disposition; the file's main held exclusively */
+/* Finds or creates the stream wanted by r, depending on the disposition. The file's main has to
+ * be held exclusively. */
 static NTSTATUS find_or_make_stream(const struct open_req* r, e4_fcb* file, bool new_file, bool dot, e4_stream_name* stream,
                                     ULONG* result) {
     NTSTATUS Status = e4_stream_find(file, &r->stream, stream);
@@ -429,7 +442,7 @@ static NTSTATUS find_or_make_stream(const struct open_req* r, e4_fcb* file, bool
         return Status;
     if (r->readonly)
         return STATUS_MEDIA_WRITE_PROTECTED;
-    if (!new_file && !e4_may_add(&r->caller, file->inode, false))   /* (the same right as FILE_WRITE_DATA) */
+    if (!new_file && !e4_may_add(&r->caller, file->inode, false))   /* the same access right as FILE_WRITE_DATA */
         return STATUS_ACCESS_DENIED;
     *result = FILE_CREATED;
     Status = e4_stream_make(file, &r->stream, stream);
@@ -453,8 +466,9 @@ static NTSTATUS empty_stream(e4_fcb* fcb, PFILE_OBJECT fo) {
     return Status == STATUS_USER_MAPPED_FILE ? STATUS_SHARING_VIOLATION : Status;
 }
 
-/* Opens file's stream; ccb has the file's name. new_file: it was made for this stream just now, so that its attributes
- * don't matter yet, and its main is held. */
+/* Opens a stream of file. ccb contains the file's name. new_file means that the file has just
+ * been created for this stream. In this case its attributes don't matter yet, and its main is
+ * held. */
 static NTSTATUS open_stream(struct open_req* r, e4_fcb* file, e4_ccb* ccb, bool new_file, ULONG_PTR* info) {
     e4_vcb* vcb = r->vcb;
     e4_stream_name stream;
@@ -491,7 +505,7 @@ static NTSTATUS open_stream(struct open_req* r, e4_fcb* file, e4_ccb* ccb, bool 
         Status = e4_stream_append(ccb, &stream);
         if (NT_SUCCESS(Status))
             Status = attach(r, fcb, ccb, granted, is_overwrite_disposition(r->disposition) && result != FILE_CREATED);
-        /* (deleted by its last user meanwhile: its name is free) */
+        /* its last user has deleted it in the meantime, so the name is available */
         if (Status != STATUS_DELETE_PENDING || !fcb->deleted)
             break;
         e4_fcb_put(fcb);
@@ -516,7 +530,7 @@ static NTSTATUS open_stream(struct open_req* r, e4_fcb* file, e4_ccb* ccb, bool 
     return Status;
 }
 
-/* a handle's own name (path) without the stream that is in it */
+/* Splits off the stream from a handle's own name in path. */
 void e4_cut_stream(const UNICODE_STRING* path, USHORT* file_len, UNICODE_STRING* stream) {
     USHORT n = path->Length / sizeof(WCHAR), i = 0;
 
@@ -527,7 +541,8 @@ void e4_cut_stream(const UNICODE_STRING* path, USHORT* file_len, UNICODE_STRING*
     stream->Length = stream->MaximumLength = i < n ? (USHORT)((n - i - 1) * sizeof(WCHAR)) : 0;
 }
 
-/* what can be told of a request without looking for the file; info: for an error, where in the EAs it is */
+/* Does the checks that are possible without looking for the file. For errors in the EAs, info is
+ * set to the offset. */
 static NTSTATUS check_request(const struct open_req* r, ULONG_PTR* info) {
     bool folder = (r->options & FILE_DIRECTORY_FILE) != 0;
     ULONG bad = 0;
@@ -550,7 +565,7 @@ static NTSTATUS check_request(const struct open_req* r, ULONG_PTR* info) {
     return Status;
 }
 
-/* by file ID, which is the inode number */
+/* Opens by file ID, which is the inode number. */
 static NTSTATUS start_by_id(struct open_req* r) {
     const UNICODE_STRING* name = &r->fo->FileName;
     ULONGLONG id;
@@ -562,7 +577,7 @@ static NTSTATUS start_by_id(struct open_req* r) {
     if (id == 0 || id > 0xFFFFFFFFULL || (name->Length == 16 && *(ULONGLONG*)(name->Buffer + 4)))
         return STATUS_INVALID_PARAMETER;
     if (id != E4_ROOT_INO && id < 11)
-        return STATUS_ACCESS_DENIED;    /* reserved inodes (journal, ...) */
+        return STATUS_ACCESS_DENIED;    /* reserved inodes, such as the journal */
     err = e4_iget_id(r->vcb->fs, (uint32_t)id, &r->cur);
     if (err)
         return err == E4_ERR_NOENT ? STATUS_INVALID_PARAMETER : e4_status(err);
@@ -575,7 +590,7 @@ static NTSTATUS start_by_id(struct open_req* r) {
     return STATUS_SUCCESS;
 }
 
-/* the request's name in its parts, as far as they can be right */
+/* Splits the name in the request into its parts, and checks these as far as possible. */
 static NTSTATUS split_name(struct open_req* r) {
     PFILE_OBJECT related = r->fo->RelatedFileObject;
     UNICODE_STRING* name = &r->name;
@@ -586,7 +601,7 @@ static NTSTATUS split_name(struct open_req* r) {
         Status = STATUS_OBJECT_NAME_INVALID;
     if (!NT_SUCCESS(Status))
         return Status;
-    /* the data of a folder isn't the folder, and the other way round */
+    /* A directory can't be opened as "::$DATA", or a file as "::$INDEX_ALLOCATION". */
     if (kind == E4_FILE_DATA && !(r->options & FILE_DIRECTORY_FILE))
         r->options |= FILE_NON_DIRECTORY_FILE;
     if (kind == E4_FOLDER_ITSELF && !(r->options & FILE_NON_DIRECTORY_FILE))
@@ -597,7 +612,8 @@ static NTSTATUS split_name(struct open_req* r) {
 
         if (name->Length && name->Buffer[0] == L'\\')
             return STATUS_INVALID_PARAMETER;
-        /* by the handle of a stream: that stream again, but nothing is in it */
+        /* This is relative to a stream's handle. The empty name refers to the stream itself, and
+         * there's nothing inside it. */
         if (fcb->base && (name->Length || kind != E4_NO_STREAM))
             return STATUS_INVALID_PARAMETER;
         fcb = e4_file_of(related->FsContext);
@@ -614,11 +630,12 @@ static NTSTATUS split_name(struct open_req* r) {
         if (name->Buffer[name->Length / sizeof(WCHAR) - 1] == L'\\')
             return STATUS_OBJECT_NAME_INVALID;
     }
-    /* the root has no parent to open */
+    /* The root doesn't have a parent to open. */
     return r->target_dir && !related && name->Length <= sizeof(WCHAR) ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
 }
 
-/* The way starts at the file of another handle. name_lock held: a rename may replace the handle's name */
+/* Starts at the file of another handle. Called with name_lock held, as a rename might replace
+ * that handle's name. */
 static NTSTATUS start_at_handle(struct open_req* r, e4_fcb* fcb, const e4_ccb* ccb) {
     UNICODE_STRING stream;
     USHORT len;
@@ -646,7 +663,7 @@ static NTSTATUS start_at_handle(struct open_req* r, e4_fcb* fcb, const e4_ccb* c
     return STATUS_SUCCESS;
 }
 
-/* by name: cur is where the walk starts then */
+/* Opens by name. Sets cur to where the walk starts. */
 static NTSTATUS start_by_name(struct open_req* r) {
     PFILE_OBJECT related = r->fo->RelatedFileObject;
     const e4_ccb* ccb = related ? related->FsContext2 : NULL;
@@ -681,8 +698,9 @@ static NTSTATUS start_by_name(struct open_req* r) {
     return err ? e4_status(err) : STATUS_SUCCESS;
 }
 
-/* Cur is a link or has another reparse point: the I/O manager or a filter goes on from there. rest: how many bytes of the
- * request's name are still to be looked for */
+/* cur is a symlink or has some other reparse point, so the I/O manager or a filter takes over
+ * from here. rest is the number of bytes at the end of the request's name that we haven't looked
+ * up yet. */
 static NTSTATUS reparse(struct open_req* r, ULONG rest) {
     PREPARSE_DATA_BUFFER data;
     e4_fcb* fcb;
@@ -703,7 +721,8 @@ static NTSTATUS reparse(struct open_req* r, ULONG rest) {
     return STATUS_REPARSE;
 }
 
-/* the name comp in the folder cur: 0 with its inode, but that of a target_dir's last name (last) isn't wanted */
+/* Looks up comp in directory cur. Returns 0 along with its inode, unless this is the last
+ * component (last) for a target_dir, where the inode isn't needed. */
 static int look_up(struct open_req* r, bool last, uint32_t* ino, struct e4_inode** in) {
     unsigned type;
     int err;
@@ -715,7 +734,8 @@ static int look_up(struct open_req* r, bool last, uint32_t* ino, struct e4_inode
     else if (err == E4_ERR_NOENT && r->ci)
         err = e4_ci_lookup(r->vcb, r->cur, &r->comp, ino, &type, r->found);
     r->names = e4_dir_names_added(r->cur);
-    /* (the inode before the lock goes: a name can be deleted after that, and its inode with it) */
+    /* Get the inode before releasing the lock. After that, somebody could delete the name and
+     * the inode with it. */
     if (!err && !(last && r->target_dir)) {
         err = e4_iget(r->vcb->fs, *ino, in);
         if (err == E4_ERR_NOENT)
@@ -725,7 +745,7 @@ static int look_up(struct open_req* r, bool last, uint32_t* ino, struct e4_inode
     return err;
 }
 
-/* whether comp can be looked for in the folder cur; its UTF-8 is in u8 then */
+/* Checks whether we can look up comp in directory cur. This also puts its UTF-8 version in u8. */
 static NTSTATUS check_step(struct open_req* r) {
     const uint16_t* chars = (const uint16_t*)r->comp.Buffer;
     unsigned n = r->comp.Length / sizeof(WCHAR);
@@ -742,7 +762,7 @@ static NTSTATUS check_step(struct open_req* r) {
     return r->u8_len < 0 || !e4_name_allowed(chars, n) ? STATUS_OBJECT_NAME_INVALID : STATUS_SUCCESS;
 }
 
-/* Goes from cur along the name. STATUS_SUCCESS: place says what cur is */
+/* Follows the name from cur. If this returns STATUS_SUCCESS, place says what cur is. */
 static NTSTATUS walk(struct open_req* r, enum place* place) {
     const UNICODE_STRING* name = &r->name;
     USHORT n = name->Length / sizeof(WCHAR), pos = r->fo->RelatedFileObject ? 0 : 1, end;
@@ -783,7 +803,7 @@ static NTSTATUS walk(struct open_req* r, enum place* place) {
             return r->readonly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS;
         }
 
-        /* the name as stored (a case-insensitive match has the on-disk spelling) */
+        /* Add the name as stored, which can differ in case. */
         r->parent = e4_ino(r->cur);
         r->name8_len = e4_name_from_utf16((const uint16_t*)r->found, r->comp.Length / sizeof(WCHAR), r->name8, 256);
         if (r->name8_len < 0)
@@ -798,11 +818,12 @@ static NTSTATUS walk(struct open_req* r, enum place* place) {
             return reparse(r, r->fo->FileName.Length - end * sizeof(WCHAR));
     }
     *place = THE_FILE;
-    /* (of "\" and of a handle's own file there's no folder to open) */
+    /* there's no parent to open for "\" or for a handle's own file */
     return r->target_dir ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
 }
 
-/* the handle's CCB, which takes the path; its name in the folder parent is name8 */
+/* Creates the CCB for the handle, which takes ownership of the path. name8 is its name in
+ * directory parent. */
 static NTSTATUS make_ccb(struct open_req* r, const char* name8, int len) {
     r->ccb = e4_ccb_new();
     if (!r->ccb)
@@ -817,7 +838,7 @@ static NTSTATUS make_ccb(struct open_req* r, const char* name8, int len) {
     return STATUS_SUCCESS;
 }
 
-/* the space that the opener wants for a new or emptied file; main held exclusively */
+/* Reserves the space requested for a new or overwritten file. Called with main held exclusively. */
 static NTSTATUS reserve_space(struct open_req* r, e4_fcb* fcb) {
     uint64_t alloc = (uint64_t)r->Irp->Overlay.AllocationSize.QuadPart, mask = r->vcb->block_size - 1ull;
     int err;
@@ -837,7 +858,8 @@ static NTSTATUS reserve_space(struct open_req* r, e4_fcb* fcb) {
     return STATUS_SUCCESS;
 }
 
-/* The open file is overwritten or superseded: its data and streams go, attributes and EAs are the opener's */
+/* The file is being overwritten or superseded. Removes its data and streams, and sets the
+ * attributes and EAs from the request. */
 static NTSTATUS empty_file(struct open_req* r) {
     e4_fcb* fcb = r->fcb;
     NTSTATUS Status;
@@ -884,15 +906,16 @@ static NTSTATUS open_stream_of_cur(struct open_req* r) {
     if (!NT_SUCCESS(Status))
         return Status;
     Status = open_stream(r, r->fcb, r->ccb, false, &r->Irp->IoStatus.Information);
-    /* (the stream has its own reference to the file, which release_request gives back) */
+    /* the stream has its own reference to the file, and release_request drops this one */
     if (NT_SUCCESS(Status))
         r->ccb = NULL;
-    else    /* it's deleted already, so its name is free, or another file's */
+    else    /* it has already been deleted, so the name is either available or now belongs to another file */
         r->again = Status == STATUS_DELETE_PENDING && r->fcb->deleted;
     return Status;
 }
 
-/* whether the file with the attributes a can be opened as r says, apart from access rights and sharing */
+/* Checks whether a file with attributes a can be opened as requested. This doesn't include
+ * access rights and sharing. */
 static NTSTATUS check_existing(const struct open_req* r, const struct e4_attr* a, bool is_folder) {
     if ((r->options & FILE_NON_DIRECTORY_FILE) && is_folder)
         return STATUS_FILE_IS_A_DIRECTORY;
@@ -907,7 +930,7 @@ static NTSTATUS check_existing(const struct open_req* r, const struct e4_attr* a
             return STATUS_OBJECT_NAME_COLLISION;
         if ((a->mode & E4_S_IFMT) != E4_S_IFREG || (a->flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)))
             return STATUS_ACCESS_DENIED;
-        /* (superseding a file takes the right to delete it, not to write to it) */
+        /* superseding needs the right to delete the file rather than to write to it */
         if (e4_is_readonly(a) && r->disposition != FILE_SUPERSEDE)
             return STATUS_ACCESS_DENIED;
         if (!e4_may_overwrite(a, r->sl->Parameters.Create.FileAttributes))
@@ -918,7 +941,7 @@ static NTSTATUS check_existing(const struct open_req* r, const struct e4_attr* a
     return STATUS_SUCCESS;
 }
 
-/* cur is the file */
+/* Opens an existing file, which is cur. */
 static NTSTATUS open_existing(struct open_req* r) {
     bool by_id = (r->options & FILE_OPEN_BY_FILE_ID) != 0, empties = is_overwrite_disposition(r->disposition);
     bool is_dir, is_link, is_folder;
@@ -930,17 +953,18 @@ static NTSTATUS open_existing(struct open_req* r) {
     is_dir = (a.mode & E4_S_IFMT) == E4_S_IFDIR;
     is_link = (a.mode & E4_S_IFMT) == E4_S_IFLNK;
     if (e4_reparse_tag(&a) && !(r->options & FILE_OPEN_REPARSE_POINT)) {
-        /* the name of a junction or of a link to a folder is taken: a new file isn't made where it leads */
+        /* If the name belongs to a junction or a link to a directory, it counts as existing. We
+         * don't create a new file at the target. */
         if (r->disposition == FILE_CREATE && !r->stream.Length &&
             (is_dir || e4_is_folder_link(&a) || (is_link && r->parent && e4_link_is_folder(r->vcb, r->parent, r->cur))))
             return r->options & FILE_NON_DIRECTORY_FILE ? STATUS_FILE_IS_A_DIRECTORY : refuse_to_create(r);
-        /* (a stream is the target's) */
+        /* the stream is one of the target */
         return reparse(r, r->stream.Length && !r->own_stream ? r->fo->FileName.Length - r->name.Length : 0);
     }
     if (r->stream.Length)
         return open_stream_of_cur(r);
 
-    /* a link to a folder is one itself, for who opens the link */
+    /* If a link to a directory is opened itself, it counts as a directory. */
     is_folder = is_dir || (is_link && (e4_is_folder_link(&a) || (r->parent && e4_link_is_folder(r->vcb, r->parent, r->cur))));
     Status = check_existing(r, &a, is_folder);
     if (NT_SUCCESS(Status))
@@ -958,14 +982,15 @@ static NTSTATUS open_existing(struct open_req* r) {
         return Status;
     r->ccb->by_id = by_id;
     r->ccb->delete_on_close = (r->options & FILE_DELETE_ON_CLOSE) && !by_id;
-    /* where a folder is, is known at once, and what's opened by its handle needs it: a file's name is looked for when
-     * somebody asks for it */
+    /* For a directory we can easily find the parent now, and anything opened relative to its
+     * handle needs it. For a file, we only look for a name when somebody asks for it. */
     if (by_id && is_dir)
         e4_find_own_name(r->fcb, r->ccb, r->Irp, true);
 
     Status = attach(r, r->fcb, r->ccb, granted, empties);
     if (!NT_SUCCESS(Status)) {
-        /* it's deleted already, so its name is free, or another file's */
+        /* it has already been deleted, so the name is either available or now belongs to another
+         * file */
         r->again = Status == STATUS_DELETE_PENDING && r->fcb->deleted && !by_id;
         return Status;
     }
@@ -977,13 +1002,14 @@ static NTSTATUS open_existing(struct open_req* r) {
         detach(r, r->fcb);
         return Status;
     }
-    r->fcb = NULL;      /* (they are the handle's now) */
+    r->fcb = NULL;      /* these now belong to the handle */
     r->ccb = NULL;
     r->Irp->IoStatus.Information = !empties ? FILE_OPENED : r->disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
     return Status;
 }
 
-/* whether a file with the name comp can be made in the folder cur (attributes a), apart from access rights */
+/* Checks whether a file called comp can be created in directory cur, whose attributes are a.
+ * This doesn't include access rights. */
 static NTSTATUS check_new(const struct open_req* r, const struct e4_attr* a) {
     bool mkdir = (r->options & FILE_DIRECTORY_FILE) != 0;
     ULONG attrs = r->sl->Parameters.Create.FileAttributes;
@@ -998,8 +1024,9 @@ static NTSTATUS check_new(const struct open_req* r, const struct e4_attr* a) {
         return STATUS_INVALID_PARAMETER;
     if (a->flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
         return STATUS_ACCESS_DENIED;
-    /* Windows' services (the indexer, restore points) leave this on every volume they may write: not on Linux' file
-     * systems, unless asked for */
+    /* Windows services, such as the indexer and restore points, create this on every volume that
+     * they can write to. Don't let them do this on a Linux filesystem, unless the user has
+     * allowed it. */
     if (!g_e4.allow_svi && e4_ino(r->cur) == E4_ROOT_INO) {
         UNICODE_STRING svi = RTL_CONSTANT_STRING(L"System Volume Information");
 
@@ -1015,9 +1042,10 @@ static NTSTATUS check_new(const struct open_req* r, const struct e4_attr* a) {
     return STATUS_SUCCESS;
 }
 
-/* Makes the file and opens it (not if it's one of its streams that is to be opened) before anyone else can find it: what
- * others may do with it then is for its maker to say. If it's one of its streams, the file's main is held on success: that
- * is the maker's to make and to open, too. ino: 0 if there is no new file */
+/* Creates the file and, unless we're going to open one of its streams, opens it before anybody
+ * else can find it. This way it's up to the creator how it can be shared. For a stream, the
+ * file's main is still held on success, so that the caller can also create and open that first.
+ * ino is set to 0 if no file was created. */
 static NTSTATUS make_file(struct open_req* r, const struct e4_create_args* ca, ACCESS_MASK granted, uint32_t* ino, bool* attached) {
     e4_vcb* vcb = r->vcb;
     struct e4_inode* in = NULL;
@@ -1026,7 +1054,7 @@ static NTSTATUS make_file(struct open_req* r, const struct e4_create_args* ca, A
 
     ExAcquireResourceSharedLite(&vcb->ns, TRUE);
     e4_ilock_excl(r->cur);
-    /* in another spelling, too (e4_create looks for this one itself) */
+    /* Check for the name in a different case. e4_create checks for the exact name itself. */
     if (r->ci && e4_dir_names_added(r->cur) != r->names) {
         uint32_t other;
         unsigned type;
@@ -1038,7 +1066,7 @@ static NTSTATUS make_file(struct open_req* r, const struct e4_create_args* ca, A
         err = e4_create(r->cur, r->u8, (unsigned)r->u8_len, ca, &in);
     if (err) {
         Status = create_status(err);
-        /* someone else was quicker: then that's the file to open */
+        /* Somebody else was faster, so open their file. */
         r->again = err == E4_ERR_EXIST && r->disposition != FILE_CREATE;
         goto unlock;
     }
@@ -1067,7 +1095,7 @@ unlock:
     return Status;
 }
 
-/* the new file goes again */
+/* Deletes the new file again. */
 static void unmake_file(struct open_req* r, uint32_t ino) {
     e4_vcb* vcb = r->vcb;
     struct e4_inode* gone;
@@ -1089,7 +1117,7 @@ static void unmake_file(struct open_req* r, uint32_t ino) {
     e4_iput(gone);
 }
 
-/* cur is the folder that the new file or folder goes into, comp its name */
+/* Creates a file or directory called comp in directory cur. */
 static NTSTATUS create_new(struct open_req* r) {
     bool mkdir = (r->options & FILE_DIRECTORY_FILE) != 0, attached = false, held;
     ULONG attrs = r->sl->Parameters.Create.FileAttributes;
@@ -1145,7 +1173,7 @@ static NTSTATUS create_new(struct open_req* r) {
 
     path = e4_file_path(r->ccb);
     e4_notify(r->vcb, &path, mkdir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
-    /* (they are the handle's now; a stream's has its own reference to the file) */
+    /* these now belong to the handle, and a stream has its own reference to the file */
     if (!r->stream.Length)
         r->fcb = NULL;
     r->ccb = NULL;
@@ -1153,7 +1181,8 @@ static NTSTATUS create_new(struct open_req* r) {
     return Status;
 }
 
-/* cur is the folder that a rename or a new link goes into; the I/O manager wants the new name in the file object */
+/* cur is the directory that a rename or a new link goes into. The I/O manager expects the new
+ * name in the file object. */
 static NTSTATUS open_target(struct open_req* r) {
     ACCESS_MASK granted;
     NTSTATUS Status = grant_access(r, r->cur, r->parent, 0, &granted);
@@ -1220,7 +1249,7 @@ static NTSTATUS open_file(struct open_req* r) {
         if (NT_SUCCESS(Status))
             Status = walk(r, &place);
     }
-    if (Status != STATUS_SUCCESS)       /* (STATUS_REPARSE is a success as well) */
+    if (Status != STATUS_SUCCESS)       /* STATUS_REPARSE counts as success as well */
         return Status;
     return place == THE_FILE ? open_existing(r) : place == NOTHING_YET ? create_new(r) : open_target(r);
 }
@@ -1250,7 +1279,7 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
 
     Status = open_file(&r);
     release_request(&r);
-    /* (again, if the name was created or deleted by someone else meanwhile) */
+    /* start again if somebody else has created or deleted the name in the meantime */
     for (ULONG tries = 0; r.again && tries < 100; tries++) {
         init_request(&r, vcb, Irp);
         Irp->IoStatus.Information = 0;
@@ -1258,7 +1287,8 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
         release_request(&r);
     }
 
-    /* a new or emptied file's write-through handle: that is on the disk already when the call returns */
+    /* For a new or overwritten file opened with write-through, this has to be on disk before the
+     * call returns. */
     if (Status == STATUS_SUCCESS && (r.options & FILE_WRITE_THROUGH) && !r.target_dir &&
         Irp->IoStatus.Information != FILE_OPENED && e4_commit_pending(vcb->fs)) {
         int err = e4_commit(vcb->fs);
@@ -1266,7 +1296,8 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
         if (err)
             WARN("committing a new file failed: %s\n", e4_strerror(err));
     }
-    if (NT_SUCCESS(Status))             /* (STATUS_REPARSE, too, and what a break under way says) */
+    /* this includes STATUS_REPARSE, and the status saying that an oplock break is in progress */
+    if (NT_SUCCESS(Status))
         info = Irp->IoStatus.Information;
     else if (Status == STATUS_SHARING_VIOLATION && r.underway)
         info = FILE_OPBATCH_BREAK_UNDERWAY;
@@ -1275,25 +1306,24 @@ NTSTATUS e4_fsd_create(e4_vcb* vcb, PIRP Irp) {
     return e4_complete(Irp, Status, info);
 }
 
-/* ------------------------------------------------------------------------
- * FastIoQueryOpen: a file's attributes by name without opening it (GetFileAttributesEx,
- * NtQueryFullAttributesFile), which spares the file object, its create, cleanup and close,
- * and their trips through the filter stack. Only for what needs nothing else: an absolute
- * name without streams, links or other reparse points on the way, of a file or directory
- * nobody has open (an FCB can hold sizes and times the inode doesn't have yet). FALSE
- * sends the create instead, which also gives every error its proper status.
- * ------------------------------------------------------------------------ */
+/* FastIoQueryOpen returns a file's attributes by name without opening it. This is used by
+ * GetFileAttributesEx and NtQueryFullAttributesFile, and avoids the file object along with the
+ * IRPs for create, cleanup and close and their way through the filter stack. We only do this in
+ * the simple case: an absolute name without streams or reparse points on the way, of a file or
+ * directory that nobody has open. If it's open, the FCB can have sizes and times which aren't in
+ * the inode yet. If we return FALSE there'll be a normal create, which also returns the right
+ * status for any error. */
 
-/* a request that FastIoQueryOpen answers */
+/* State of a request that FastIoQueryOpen can answer. */
 struct by_name {
     e4_vcb* vcb;
     e4_caller caller;
     bool case_sensitive;
-    UNICODE_STRING last;        /* the name's last part */
-    struct e4_inode* cur;       /* referenced */
-    struct e4_attr a;           /* cur's */
-    WCHAR* found;               /* MAX_NAME_UNITS */
-    char* u8;                   /* 256 */
+    UNICODE_STRING last;        /* last component of the name */
+    struct e4_inode* cur;       /* with a reference */
+    struct e4_attr a;           /* attributes of cur */
+    WCHAR* found;               /* MAX_NAME_UNITS characters */
+    char* u8;                   /* 256 bytes */
 };
 
 static bool is_dots(PCUNICODE_STRING s) {
@@ -1301,7 +1331,7 @@ static bool is_dots(PCUNICODE_STRING s) {
            (s->Length == sizeof(WCHAR) || s->Buffer[1] == L'.');
 }
 
-/* from the folder cur to what's called q->last there */
+/* Goes from directory cur to the entry called q->last. */
 static bool step_down(struct by_name* q) {
     ULONG units = q->last.Length / sizeof(WCHAR);
     const uint16_t* text = (const uint16_t*)q->last.Buffer;
@@ -1346,7 +1376,7 @@ static bool walk_to(struct by_name* q, PCUNICODE_STRING name) {
     return true;
 }
 
-/* q->cur has been found; options: the open's */
+/* We've found q->cur, so return its attributes. options are those of the open. */
 static bool answer_by_name(struct by_name* q, ULONG options, PFILE_NETWORK_OPEN_INFORMATION ni) {
     unsigned type = q->a.mode & E4_S_IFMT;
     uint64_t open_size;
@@ -1359,7 +1389,8 @@ static bool answer_by_name(struct by_name* q, ULONG options, PFILE_NETWORK_OPEN_
     if (q->a.acl && !e4_allows(&q->caller, q->cur, FILE_READ_ATTRIBUTES))
         return false;
     if (type == E4_S_IFREG && e4_fcb_open_size(q->vcb, e4_ino(q->cur), &open_size, &handles)) {
-        /* open: its FCB has the say; closed, but still cached: as a listing shows it */
+        /* If it's open, use the information in its FCB. If it's closed but still cached, return
+         * the same as in a directory listing. */
         if (handles)
             return false;
         q->a.size = open_size;
@@ -1371,7 +1402,7 @@ static bool answer_by_name(struct by_name* q, ULONG options, PFILE_NETWORK_OPEN_
     ni->LastWriteTime.QuadPart = e4_nt_time(&q->a.mtime);
     ni->ChangeTime.QuadPart = e4_nt_time(&q->a.ctime);
     if (type == E4_S_IFREG) {
-        /* as an open file reports them */
+        /* the same as for an open file */
         ni->EndOfFile.QuadPart = (LONGLONG)q->a.size;
         ni->AllocationSize.QuadPart = (LONGLONG)e4_shown_space(q->vcb, &q->a, q->a.size, 0);
     }
@@ -1379,7 +1410,7 @@ static bool answer_by_name(struct by_name* q, ULONG options, PFILE_NETWORK_OPEN_
     return true;
 }
 
-/* an absolute name of something below the root, without a stream */
+/* Whether this is an absolute name of something other than the root, without a stream. */
 static bool is_plain_name(PCUNICODE_STRING name) {
     USHORT n = name->Length / sizeof(WCHAR);
 

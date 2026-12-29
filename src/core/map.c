@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Logical → physical mapping on top of extents and indirect maps; reading file
- * contents and symlink targets. */
+ * Maps logical to physical blocks, for both extents and indirect maps. Also reads file contents
+ * and symlink targets. */
 
 #include "e4_int.h"
 
 int e4_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map *out) {
     if (max == 0)
         max = 1;
-    /* only files, directories and slow symlinks have a block map: device numbers and fast
-     * symlink targets live in i_block */
+    /* Only files, directories and slow symlinks have a block map. For others i_block contains
+     * the device number or the target of a fast symlink. */
     if (!e4_is_reg(in) && !e4_is_dir(in) && (!e4_is_lnk(in) || e4_fast_symlink(in)))
         return E4_ERR_INVAL;
     if (in->flags & E4_INLINE_DATA_FL)
@@ -42,7 +42,7 @@ int e4_read(struct e4_inode *in, uint64_t off, void *buf, size_t len, size_t *do
         err = e4_inline_size(in, &isz);
         if (err)
             return err;
-        /* past the inline area (shouldn't happen): zeros */
+        /* return zeroes past the end of the inline area, although this shouldn't happen */
         size_t n = off < isz ? e4_min(len, (size_t)(isz - off)) : 0;
         if (n) {
             err = e4_inline_read(in, (uint32_t)off, out, (uint32_t)n);
@@ -70,14 +70,15 @@ int e4_read(struct e4_inode *in, uint64_t off, void *buf, size_t len, size_t *do
         if (m.kind != E4_MAP_DATA) {
             e4_memset(out, 0, n);
         } else if (inblk == 0 && n >= bs && !((uintptr_t)out & 7)) {
-            /* whole blocks straight into the caller's buffer */
+            /* Read whole blocks directly into the caller's buffer. */
             uint32_t nb = (uint32_t)(n >> fs->block_bits);
             n = (size_t)nb << fs->block_bits;
             err = e4_data_read(fs, m.pblk, nb, out);
             if (err)
                 break;
         } else {
-            /* partial or unaligned: one block through a bounce buffer */
+            /* For partial blocks or an unaligned buffer, read one block at a time into a bounce
+             * buffer. */
             if (!bounce && !(bounce = e4_os_alloc(bs))) {
                 err = E4_ERR_NOMEM;
                 break;
@@ -124,17 +125,18 @@ int e4_readlink(struct e4_inode *in, char *buf, size_t size, size_t *len) {
  * Writing
  * ------------------------------------------------------------------------ */
 
-/* blocks a handle of the data path may allocate and the credits it asks for */
+/* maximum number of blocks a handle may allocate for data, on which the number of credits is
+ * based */
 #define CHUNK_BLOCKS 2048
 #define CHUNK_CREDITS 64
 
 static bool block_mapped_only(struct e4_inode *in) { return !(in->flags & E4_EXTENTS_FL); }
 
-/* the largest logical block + 1 a file may use */
+/* Returns one more than the highest logical block that a file can use. */
 static uint64_t max_blocks(struct e4_inode *in) {
     struct e4_fs *fs = in->fs;
     if (in->flags & E4_EXTENTS_FL)
-        return 0xFFFFFFFFull; /* the last block is reserved (Linux: EXT_MAX_BLOCKS) */
+        return 0xFFFFFFFFull; /* the last block is reserved, see EXT_MAX_BLOCKS in Linux */
     uint64_t per = fs->block_size / 4;
     return E4_NDIR_BLOCKS + per + per * per + per * per * per;
 }
@@ -154,7 +156,7 @@ int e4_map_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
     if (m->kind == E4_MAP_DATA || (m->kind == E4_MAP_UNWRITTEN && unwritten))
         return 0;
     if (m->kind == E4_MAP_UNWRITTEN) {
-        /* the caller has written (or zeroed) these blocks: they become data */
+        /* The caller has written or zeroed these blocks, so mark them as written. */
         err = e4_ext_convert(h, in, lblk, e4_min(m->len, len), &m->len);
         if (err)
             return err;
@@ -187,7 +189,7 @@ int e4_free_range(struct e4_inode *in, uint32_t from, uint32_t to) {
     return 0;
 }
 
-/* writes whole blocks from a possibly unaligned buffer */
+/* Writes whole blocks from a buffer that might not be aligned. */
 static int write_blocks(struct e4_fs *fs, uint64_t pblk, uint32_t n, const uint8_t *src, uint8_t **bounce) {
     if (!((uintptr_t)src & 7))
         return e4_dev_write(fs, pblk, n, src, 0);
@@ -207,9 +209,9 @@ static int write_blocks(struct e4_fs *fs, uint64_t pblk, uint32_t n, const uint8
     return 0;
 }
 
-/* one block partly replaced: the rest is the old contents (keep_old) or zeros; in scratch,
- * a block's worth of memory, or NULL (inside a transaction a failure is a change to undo:
- * there the caller gets the memory before it) */
+/* Replaces part of a block. The rest either stays the same (keep_old) or is zeroed. scratch is a
+ * buffer for one block, or NULL. If this fails inside a transaction, the change would have to be
+ * undone, so in that case the caller allocates the buffer beforehand. */
 static int write_partial(struct e4_fs *fs, uint64_t pblk, uint32_t at, const uint8_t *src, uint32_t n, bool keep_old,
                          uint8_t *scratch) {
     uint8_t *blk = scratch ? scratch : e4_os_alloc(fs->block_size);
@@ -232,8 +234,8 @@ static int write_partial(struct e4_fs *fs, uint64_t pblk, uint32_t at, const uin
     return err;
 }
 
-/* zeros [from, end of its block) if that block is mapped data: bytes past the end of a file
- * must read as zeros when it grows */
+/* Zeroes everything from offset from to the end of its block, if that's mapped. When a file
+ * grows, anything past its old end has to read as zeroes. */
 static int zero_tail(struct e4_inode *in, uint64_t from, uint8_t *scratch) {
     struct e4_fs *fs = in->fs;
     uint32_t at = (uint32_t)(from & (fs->block_size - 1));
@@ -252,8 +254,8 @@ static int check_data_write(struct e4_inode *in) {
         return err;
     if (e4_is_dir(in))
         return E4_ERR_ISDIR;
-    /* (a symlink's data is its target: written whole by e4_make_symlink, and changed in
-     * part it isn't one any more) */
+    /* A symlink's data is its target. e4_make_symlink writes this as a whole, and if anything
+     * changes part of it, it's no longer a symlink. */
     if (!e4_is_reg(in))
         return E4_ERR_INVAL;
     if (in->flags & (E4_IMMUTABLE_FL | E4_VERITY_FL))
@@ -286,15 +288,15 @@ int e4_inline_convert(struct e4_tx *h, struct e4_inode *in) {
         if (err)
             goto out;
     }
-    /* the inline data's attribute goes once the data is in the block: worked out now, before
-     * anything changes (NODATA: it all fit in i_block) */
+    /* The xattr with the inline data is removed once the data is in the block. Work this out
+     * now, before anything has been changed. NODATA means that all the data fits in i_block. */
     err = e4_xattr_change_new(in, E4_XATTR_INDEX_SYSTEM, E4_XATTR_INLINE_NAME, 4, NULL, 0, 0, &xc);
     if (err == E4_ERR_NODATA)
         err = 0;
     if (err)
         goto out;
-    /* the block first: until its data is there, the file stays inline (on a full volume its
-     * contents would be lost) */
+    /* Allocate the block first. The file stays inline until its data has been written, as on a
+     * full volume it would otherwise be lost. */
     uint32_t old_flags = in->flags, old_block[E4_N_BLOCKS];
     e4_memcpy(old_block, e4_raw(in)->i_block, sizeof(old_block));
     in->flags &= ~E4_INLINE_DATA_FL;
@@ -308,7 +310,7 @@ int e4_inline_convert(struct e4_tx *h, struct e4_inode *in) {
         if (err) {
             in->flags = old_flags;
             e4_memcpy(e4_raw(in)->i_block, old_block, sizeof(old_block));
-            int e = e4_inode_write(h, in); /* (if the allocation wrote the inode) */
+            int e = e4_inode_write(h, in); /* in case the allocation wrote the inode */
             if (e)
                 e4_write_failed(fs, e, "keeping a file inline");
             goto out;
@@ -325,19 +327,20 @@ out:
     return err;
 }
 
-/* a write under way */
+/* State of a write in progress. */
 struct write {
     struct e4_inode *in;
     const uint8_t *src;
     uint64_t off;
-    size_t len;         /* what's left */
-    uint8_t *bounce;    /* for whole blocks from an unaligned buffer */
-    uint8_t *scratch;   /* a block, for partly written ones */
+    size_t len;         /* bytes left to write */
+    uint8_t *bounce;    /* used for whole blocks if the caller's buffer isn't aligned */
+    uint8_t *scratch;   /* buffer of one block, used for partial blocks */
 };
 
 static uint32_t offset_in_block(const struct write *w) { return (uint32_t)(w->off & (w->in->fs->block_size - 1)); }
 
-/* n bytes to the blocks at pb: the first and the last one may be written in part. old: what's in them counts */
+/* Writes n bytes to the blocks at pb. The first and last block can be partial. old means that
+ * their previous contents have to be kept. */
 static int write_to_blocks(struct write *w, uint64_t pb, size_t n, bool old) {
     struct e4_fs *fs = w->in->fs;
     uint32_t bs = fs->block_size, at = offset_in_block(w);
@@ -361,13 +364,13 @@ static int write_to_blocks(struct write *w, uint64_t pb, size_t n, bool old) {
     return err;
 }
 
-/* how much of the write goes into the mapped blocks */
+/* Returns how much of the write goes into the mapped blocks. */
 static size_t bytes_in(const struct write *w, const struct e4_map *m, uint32_t want) {
     uint64_t room = (uint64_t)e4_min(m->len, want) * w->in->fs->block_size - offset_in_block(w);
     return (size_t)e4_min(room, (uint64_t)w->len);
 }
 
-/* the memory a chunk may need, before its transaction changes anything */
+/* Allocates the buffers that a chunk might need, before its transaction changes anything. */
 static int prepare_buffers(struct write *w) {
     struct e4_inode *in = w->in;
     struct e4_fs *fs = in->fs;
@@ -382,7 +385,8 @@ static int prepare_buffers(struct write *w) {
     return 0;
 }
 
-/* the next chunk, of at most want blocks, with what it changes in the metadata; *n: its bytes */
+/* Writes the next chunk of at most want blocks, including changes to the metadata. *n is set to
+ * its length in bytes. */
 static int write_chunk(struct write *w, uint32_t want, size_t *n) {
     struct e4_inode *in = w->in;
     struct e4_fs *fs = in->fs;
@@ -398,7 +402,8 @@ static int write_chunk(struct write *w, uint32_t want, size_t *n) {
         return err;
     if (in->flags & E4_INLINE_DATA_FL)
         err = e4_inline_convert(&h, in);
-    /* growing from inside a block: the old tail must be zeros */
+    /* The file is growing and its old end isn't on a block boundary, so the rest of that block
+     * has to be zeroed. */
     if (!err && w->off > in->size)
         err = zero_tail(in, in->size, w->scratch);
     if (!err)
@@ -444,7 +449,8 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
         struct e4_map m;
         size_t n = 0;
 
-        /* what overwrites blocks within the size changes no metadata: it needs no transaction and no inode write */
+        /* Overwriting existing blocks within the file's size doesn't change any metadata, so
+         * there's no need for a transaction or for writing the inode. */
         if (!(in->flags & E4_INLINE_DATA_FL) && w.off < in->size &&
             e4_bmap(in, (uint32_t)(w.off >> fs->block_bits), want, &m) == 0 && m.kind == E4_MAP_DATA && m.len > 0 &&
             w.off + bytes_in(&w, &m, want) <= in->size) {
@@ -468,7 +474,7 @@ int e4_write(struct e4_inode *in, uint64_t off, const void *buf, size_t len, siz
     return *done ? 0 : err;
 }
 
-/* the data of an inline file moves to a block of its own */
+/* Moves the data of an inline file to a block. */
 static int inline_to_block(struct e4_inode *in) {
     struct e4_tx h;
     bool nospc_retried = false;
@@ -492,7 +498,8 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
     if (err)
         return err;
     if (size == in->size) {
-        /* like Linux: what's been allocated past the end goes (such as for cached data that wasn't written yet) */
+        /* As in Linux, free anything allocated past the end, for instance for cached data that
+         * hasn't been written yet. */
         if (in->flags & (E4_INLINE_DATA_FL | E4_APPEND_FL))
             return 0;
         return e4_free_range(in, (uint32_t)e4_min((size + fs->block_size - 1) >> fs->block_bits, (uint64_t)UINT32_MAX),
@@ -503,7 +510,7 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
     if (size && ((size - 1) >> fs->block_bits) >= max_blocks(in))
         return E4_ERR_FBIG;
     uint64_t old = in->size;
-    uint8_t *scratch = NULL; /* (zero_tail's, before the transaction changes anything) */
+    uint8_t *scratch = NULL; /* for zero_tail, allocated before the transaction changes anything */
     if ((e4_min(size, old) & (fs->block_size - 1)) && !(scratch = e4_os_alloc(fs->block_size)))
         return E4_ERR_NOMEM;
     if (in->flags & E4_INLINE_DATA_FL)
@@ -518,7 +525,7 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
     e4_os_free(scratch);
     bool shrink = size < old;
     if (!err && shrink)
-        err = e4_orphan_add(&h, in); /* a crash in the middle: the mount finishes it */
+        err = e4_orphan_add(&h, in); /* if there's a crash partway through, the next mount finishes the job */
     if (!err) {
         e4_inode_set_size(in, size);
         e4_inode_touch(in, E4_T_MTIME | E4_T_CTIME);
@@ -534,7 +541,7 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
     if (err)
         return err;
     if (e4_inode_links(in) == 0)
-        return 0;   /* deleted but open: an orphan until it's closed */
+        return 0;   /* it was deleted while open, so it stays an orphan until it's closed */
     err = e4_tx_begin(fs, 8, &h);
     if (err)
         return err;
@@ -542,7 +549,8 @@ int e4_truncate(struct e4_inode *in, uint64_t size) {
     return e4_tx_end_err(&h, err);
 }
 
-/* off to end becomes holes: whole blocks are freed, the partial ones at the ends zeroed in place */
+/* Turns the range from off to end into a hole. Whole blocks are freed, and partial ones at
+ * either end are zeroed in place. */
 static int free_and_zero(struct e4_inode *in, uint64_t off, uint64_t end) {
     struct e4_fs *fs = in->fs;
     uint64_t mask = fs->block_size - 1, first = off >> fs->block_bits, last = end >> fs->block_bits;
@@ -567,8 +575,9 @@ static int free_and_zero(struct e4_inode *in, uint64_t off, uint64_t end) {
     return whole < last ? e4_free_range(in, (uint32_t)whole, (uint32_t)e4_min(last, (uint64_t)UINT32_MAX)) : 0;
 }
 
-/* The hole at lblk, of at most want blocks, gets blocks: unwritten extents, or zeroed ones in block maps (zero: 1 MiB
- * at most). grow_to: the size the file may grow to with it. *step: how many blocks are done */
+/* Allocates up to want blocks for the hole at lblk. These are unwritten extents, or for block
+ * maps zeroed blocks, of which at most 1 MiB if zero is set. grow_to is the size that the file
+ * is allowed to grow to. *step is set to the number of blocks done. */
 static int fill_hole(struct e4_inode *in, uint32_t lblk, uint32_t want, const uint8_t *zero, uint64_t grow_to,
                      uint32_t *step) {
     struct e4_fs *fs = in->fs;
@@ -600,8 +609,9 @@ static bool can_fallocate(const struct e4_inode *in, uint64_t end, unsigned mode
         return true;
     if (in->flags & E4_INLINE_DATA_FL)
         return in->fs->incompat & E4_INCOMPAT_EXTENTS;
-    /* block-mapped files can't hold blocks past their size or unwritten ones: like on Linux,
-     * only punching holes works there, unless the caller takes the time to write zeros */
+    /* Files with block maps can't have blocks past their end or unwritten ones. So as in Linux
+     * only punching holes works for these, unless the caller has asked for zeroes to be written,
+     * which is slow. */
     return (in->flags & E4_EXTENTS_FL) || ((mode & E4_FALLOC_MAPPED) && (!keep || end <= in->size));
 }
 
@@ -626,7 +636,8 @@ int e4_fallocate(struct e4_inode *in, uint64_t off, uint64_t len, unsigned mode)
         err = free_and_zero(in, off, end);
     if (err || ((mode & E4_FALLOC_PUNCH) && !(mode & E4_FALLOC_ZERO)))
         return err;
-    /* growing from inside a block: the old tail must be zeros */
+    /* The file is growing and its old end isn't on a block boundary, so the rest of that block
+     * has to be zeroed. */
     if (grow_to > in->size)
         err = zero_tail(in, in->size, NULL);
     if (err)

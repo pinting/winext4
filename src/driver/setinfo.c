@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * IRP_MJ_SET_INFORMATION: times and attributes, sizes, deleting, renaming and hard links.
+ * IRP_MJ_SET_INFORMATION: times and attributes, sizes, deletion, renaming and hard links.
  *
- * Locks, in order: the file's main resource, the volume's namespace lock (exclusive for
- * renames and links, shared for creating and unlinking), then inode locks: with the
- * namespace shared a directory's before its child's, with it exclusive in ascending inode
- * number. */
+ * The lock order is the file's main, then the volume's namespace lock, and then the inodes'
+ * locks. The namespace lock is taken exclusively for renames and links, and shared for creating
+ * and deleting names. If we hold it shared, a directory's inode is locked before its child's. If
+ * we hold it exclusively, inodes are locked in ascending order of their numbers. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -29,7 +29,7 @@
 #define FILE_LINK_IGNORE_READONLY_ATTRIBUTE 0x40
 #endif
 
-/* FILE_RENAME_INFORMATION and FILE_LINK_INFORMATION, with and without Ex */
+/* FILE_RENAME_INFORMATION and FILE_LINK_INFORMATION, and their Ex versions */
 typedef struct {
     union {
         BOOLEAN ReplaceIfExists;
@@ -64,7 +64,8 @@ static NTSTATUS set_basic(e4_fcb* fcb, e4_ccb* ccb, const FILE_BASIC_INFORMATION
     if ((b->FileAttributes & FILE_ATTRIBUTE_TEMPORARY) && fcb->is_dir)
         return STATUS_INVALID_PARAMETER;
 
-    /* -1: stop updating that time on this handle, -2: resume (both change nothing now) */
+    /* -1 means to stop updating this time for the handle, and -2 to start again. Neither changes
+     * anything now. */
     if (b->LastWriteTime.QuadPart == -1)
         ccb->user_mtime = true;
     else if (b->LastWriteTime.QuadPart == -2)
@@ -95,14 +96,14 @@ static NTSTATUS set_basic(e4_fcb* fcb, e4_ccb* ccb, const FILE_BASIC_INFORMATION
         e4_from_nt_time(b->CreationTime.QuadPart, &sa.crtime);
         sa.mask |= E4_SET_CRTIME;
     }
-    /* (0: they stay as they are; FILE_ATTRIBUTE_NORMAL: none of them) */
+    /* 0 means no change, and FILE_ATTRIBUTE_NORMAL means no attributes. */
     if (b->FileAttributes) {
         ULONG want = b->FileAttributes & ~FILE_ATTRIBUTE_SPARSE_FILE;
         uint32_t before = fcb->attr.dos;
         NTSTATUS Status;
 
         if (e4_is_sparse(&fcb->attr))
-            want |= FILE_ATTRIBUTE_SPARSE_FILE;     /* (that one has its own request) */
+            want |= FILE_ATTRIBUTE_SPARSE_FILE;     /* there's a separate request for changing this one */
         Status = e4_keep_attributes(fcb, ccb->dot_name, want);
         if (!NT_SUCCESS(Status))
             return Status;
@@ -120,7 +121,7 @@ static NTSTATUS set_basic(e4_fcb* fcb, e4_ccb* ccb, const FILE_BASIC_INFORMATION
     }
     e4_ilock_excl(fcb->inode);
     err = e4_setattr(fcb->inode, &sa);
-    /* newer than the last write's */
+    /* this replaces the time of the last write */
     if (!err && (sa.mask & E4_SET_MTIME))
         fcb->wrote_mtime = 0;
     if (!err && (sa.mask & E4_SET_CTIME))
@@ -135,8 +136,9 @@ static NTSTATUS set_basic(e4_fcb* fcb, e4_ccb* ccb, const FILE_BASIC_INFORMATION
  * ------------------------------------------------------------------------ */
 
 static void notify_dir_delete(e4_vcb* vcb, e4_fcb* fcb) {
-    /* When NotifyIrp is NULL, FsRtl matches Notify->StreamID (FileObject->FsContext == fcb)
-     * and completes all pending change-notify IRPs on the directory with STATUS_DELETE_PENDING. */
+    /* If NotifyIrp is NULL, FsRtl looks for entries whose StreamID (FileObject->FsContext) is
+     * fcb, and completes any pending change notifications for the directory with
+     * STATUS_DELETE_PENDING. */
     FsRtlNotifyFullChangeDirectory(vcb->notify_sync, &vcb->notify_list, fcb, NULL, FALSE, FALSE, 0, NULL, NULL, NULL);
 }
 
@@ -161,7 +163,7 @@ static NTSTATUS set_disposition(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_cc
     if (fcb->ino == E4_ROOT_INO)
         return STATUS_CANNOT_DELETE;
     if (ccb->by_id || !ccb->parent)
-        return STATUS_INVALID_PARAMETER;    /* (as NTFS: which name would it be?) */
+        return STATUS_INVALID_PARAMETER;    /* same as NTFS, as it's not clear which name this would be for */
     if (e4_is_readonly(&fcb->attr) && !(flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE))
         return STATUS_CANNOT_DELETE;
     if (fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
@@ -173,7 +175,8 @@ static NTSTATUS set_disposition(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_cc
     } else if (((flags & FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK) || e4_fcb_links(fcb) <= 1) &&
                (!(flags & FILE_DISPOSITION_POSIX_SEMANTICS) || fcb->sop.ImageSectionObject) &&
                !MmFlushImageSection(&fcb->sop, MmFlushForDelete))
-        /* a running program (one of its several names may go), or, without POSIX semantics, a mapped file */
+        /* It's a program that's running, unless this is only one of several names, or it's
+         * mapped and this isn't a POSIX delete. */
         return STATUS_CANNOT_DELETE;
 
     if (flags & FILE_DISPOSITION_ON_CLOSE) {
@@ -194,7 +197,7 @@ static NTSTATUS set_disposition(e4_vcb* vcb, e4_fcb* fcb, PFILE_OBJECT fo, e4_cc
  * Sizes
  * ------------------------------------------------------------------------ */
 
-/* a named stream has room for its data, and no more */
+/* A named stream has enough space for its data and nothing more. */
 static NTSTATUS set_stream_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     NTSTATUS Status = e4_stream_resize(fcb, fo, size);
 
@@ -207,7 +210,8 @@ static NTSTATUS set_eof(e4_fcb* fcb, PFILE_OBJECT fo, PIO_STACK_LOCATION sl, uin
     uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
     NTSTATUS Status;
 
-    /* the lazy writer telling the size it has written: the paging writes moved it */
+    /* This is the lazy writer telling us how much it has written. The paging writes have already
+     * updated the size on disk. */
     if (sl->Parameters.SetFile.AdvanceOnly && !fcb->is_dir)
         return STATUS_SUCCESS;
     if (fcb->base)
@@ -231,8 +235,9 @@ static NTSTATUS set_eof(e4_fcb* fcb, PFILE_OBJECT fo, PIO_STACK_LOCATION sl, uin
     return Status;
 }
 
-/* blocks past the end up to reserved (whole blocks), which an open file keeps; block maps can't, which only costs the
- * guarantee */
+/* Allocates whole blocks past the end of the file, up to reserved. The file keeps these while
+ * it's open. This doesn't work for block maps, in which case there's no guarantee that the space
+ * is there. */
 static NTSTATUS reserve_space(e4_fcb* fcb, uint64_t size, uint64_t reserved) {
     NTSTATUS Status = STATUS_SUCCESS;
     int err;
@@ -250,7 +255,7 @@ static NTSTATUS reserve_space(e4_fcb* fcb, uint64_t size, uint64_t reserved) {
     return Status;
 }
 
-/* the blocks from one offset to another, past the end, go */
+/* Frees the blocks between two offsets past the end of the file. */
 static NTSTATUS free_space(e4_fcb* fcb, uint64_t from, uint64_t to) {
     int err;
 
@@ -288,7 +293,8 @@ static NTSTATUS set_allocation(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t alloc) {
         return STATUS_DISK_FULL;
     wanted = (alloc + mask) & ~mask;
     had = e4_fcb_alloc_size(fcb);
-    /* (also if there are as many blocks already, which a write has got in advance: it's this that is told then) */
+    /* Do this even if there are already enough blocks because of a write preallocating them, as
+     * this is the size that gets reported. */
     if (wanted > used && wanted > fcb->prealloc_end)
         Status = reserve_space(fcb, size, wanted);
     if (NT_SUCCESS(Status) && wanted < had)
@@ -305,7 +311,7 @@ static int cmp_ino(const void* a, const void* b) {
     return x < y ? -1 : x > y;
 }
 
-/* locks up to four inodes (duplicates once) in ascending order */
+/* Locks up to four inodes in ascending order, and any duplicates only once. */
 static ULONG lock_inodes(struct e4_inode** in, ULONG n, struct e4_inode** locked) {
     ULONG i, j, m = 0;
 
@@ -318,7 +324,7 @@ static ULONG lock_inodes(struct e4_inode** in, ULONG n, struct e4_inode** locked
         if (j == m)
             locked[m++] = in[i];
     }
-    /* insertion sort: four at most */
+    /* insertion sort, as there are four at most */
     for (i = 1; i < m; i++)
         for (j = i; j > 0 && cmp_ino(&locked[j - 1], &locked[j]) > 0; j--) {
             struct e4_inode* t = locked[j];
@@ -335,14 +341,14 @@ static void unlock_inodes(struct e4_inode** locked, ULONG m) {
         e4_iunlock(locked[--m]);
 }
 
-/* the parent part of a path ("\" for top-level names) */
+/* Returns the parent of a path, which is "\" for names in the root. */
 static void parent_path(const UNICODE_STRING* path, UNICODE_STRING* out) {
     USHORT n = path->Length / sizeof(WCHAR);
 
     while (n > 0 && path->Buffer[n - 1] != L'\\')
         n--;
     if (n > 1)
-        n--;    /* without the separator, unless it's the root's */
+        n--;    /* leave out the separator, except for the root */
     out->Buffer = path->Buffer;
     out->Length = out->MaximumLength = (USHORT)(n * sizeof(WCHAR));
 }
@@ -377,12 +383,12 @@ static bool path_under(const UNICODE_STRING* p, const UNICODE_STRING* dir) {
     return RtlEqualUnicodeString(&head, dir, TRUE);
 }
 
-/* A file or folder that somebody has open under the folder path, with a reference, or NULL ([MS-FSA] 2.1.4.2). ns held
- * exclusively: no name changes. */
+/* Finds an open file or directory below the directory at path. Returns it with a reference, or
+ * NULL ([MS-FSA] 2.1.4.2). Called with ns held exclusively, so names can't change. */
 static e4_fcb* find_open_inside(e4_vcb* vcb, const UNICODE_STRING* path) {
     e4_fcb* found = NULL;
 
-    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);   /* (as a reference takes it) */
+    ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);   /* exclusive because we're taking a reference */
     for (LIST_ENTRY* le = vcb->ccbs.Flink; le != &vcb->ccbs && !found; le = le->Flink) {
         e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, list);
 
@@ -395,7 +401,7 @@ static e4_fcb* find_open_inside(e4_vcb* vcb, const UNICODE_STRING* path) {
     return found;
 }
 
-/* after a rename: the names of the handles to the file, and of everything under it */
+/* After a rename, updates the names of all handles to the file, and to anything below it. */
 static void rename_handles(e4_vcb* vcb, e4_fcb* fcb, const UNICODE_STRING* old, const UNICODE_STRING* new_path,
                            uint32_t oparent, const char* oname, unsigned olen, uint32_t nparent, const char* nname,
                            unsigned nlen) {
@@ -417,7 +423,8 @@ static void rename_handles(e4_vcb* vcb, e4_fcb* fcb, const UNICODE_STRING* old, 
             c->name8_len = (UCHAR)nlen;
             RtlCopyMemory(c->name8, nname, nlen);
         }
-        /* (what follows the renamed part stays: the names under it, and that of a stream) */
+        /* Keep whatever comes after the renamed part, i.e. the names below it or a stream's
+         * name. */
         tail = c->name.Length > old->Length ? c->name.Length - old->Length : 0;
         len = (ULONG)new_path->Length + tail;
         if (len > 0xFFF0)
@@ -426,7 +433,7 @@ static void rename_handles(e4_vcb* vcb, e4_fcb* fcb, const UNICODE_STRING* old, 
         if (same)
             c->dot_name = nlen >= 2 && nname[0] == '.' && !(nlen == 2 && nname[1] == '.');
         if (!buf)
-            continue;   /* the old name stays: only shown, never used to find the file */
+            continue;   /* Keep the old name. It's only for display, and we don't use it to find the file. */
         RtlCopyMemory(buf, new_path->Buffer, new_path->Length);
         RtlCopyMemory((uint8_t*)buf + new_path->Length, (uint8_t*)c->name.Buffer + old->Length, tail);
         ExAcquireResourceExclusiveLite(&vcb->name_lock, TRUE);
@@ -438,7 +445,7 @@ static void rename_handles(e4_vcb* vcb, e4_fcb* fcb, const UNICODE_STRING* old, 
     ExReleaseResourceLite(&vcb->resource);
 }
 
-/* ":name" renames an open stream */
+/* Renames an open stream, for a new name of the form ":name". */
 static NTSTATUS rename_stream(PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, bool* renamed) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     const E4_RENAME_INFO* ri = Irp->AssociatedIrp.SystemBuffer;
@@ -453,7 +460,7 @@ static NTSTATUS rename_stream(PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, bool* renamed)
         return STATUS_SUCCESS;
     *renamed = true;
     if (!fcb->base)
-        return STATUS_INVALID_PARAMETER;    /* the file's own data doesn't become a stream */
+        return STATUS_INVALID_PARAMETER;    /* the main data of the file can't be turned into a named stream */
     replace = sl->Parameters.SetFile.FileInformationClass == FileRenameInformationEx
                   ? (ri->Flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0
                   : ri->ReplaceIfExists;
@@ -462,7 +469,7 @@ static NTSTATUS rename_stream(PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, bool* renamed)
     return e4_stream_rename(fcb, ccb, &to, replace);
 }
 
-/* a rename or a new hard link */
+/* A rename, or the creation of a hard link. */
 struct rename {
     e4_vcb* vcb;
     PIRP Irp;
@@ -470,24 +477,24 @@ struct rename {
     e4_ccb* ccb;
     bool link, replace, posix, ignore_readonly;
 
-    UNICODE_STRING name;        /* the new one, in the folder new_dir */
-    e4_ccb* target;             /* the handle of that folder, or NULL: the file's own folder */
+    UNICODE_STRING name;        /* new name in directory new_dir */
+    e4_ccb* target;             /* handle of that directory, or NULL if it's the one that the file is already in */
     uint32_t new_dir;
     UNICODE_STRING new_path;
-    char* text;                 /* the room of the next two */
-    char* name8;                /* the new name in UTF-8 */
-    char* other8;               /* that of the file that it's the name of now: as it's stored */
+    char* text;                 /* buffer containing the next two */
+    char* name8;                /* new name in UTF-8 */
+    char* other8;               /* name as stored of the file currently using the new name */
     WCHAR* found;
     int name8_len, other8_len;
 
-    struct e4_inode *from, *to; /* the folders */
-    struct e4_inode* victim;    /* the file that is replaced */
-    e4_fcb* victim_fcb;         /* if it's in use */
-    bool exact;                 /* the victim has just this name, not another spelling */
+    struct e4_inode *from, *to; /* source and target directories */
+    struct e4_inode* victim;    /* file being replaced */
+    e4_fcb* victim_fcb;         /* its FCB, if it's in use */
+    bool exact;                 /* the victim's name is the same as the new one, including case */
     bool nothing_to_do;
 };
 
-/* what is asked for, and whether this handle can be asked */
+/* Reads the request, and checks whether this is possible for the handle. */
 static NTSTATUS read_rename(struct rename* r) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(r->Irp);
     FILE_INFORMATION_CLASS cls = sl->Parameters.SetFile.FileInformationClass;
@@ -509,13 +516,14 @@ static NTSTATUS read_rename(struct rename* r) {
     if (r->fcb->deleted || r->fcb->ino == E4_ROOT_INO)
         return STATUS_ACCESS_DENIED;
     if (!r->ccb->parent || (r->ccb->by_id && !r->link))
-        return STATUS_INVALID_PARAMETER;    /* (as NTFS: which name would it be?) */
+        return STATUS_INVALID_PARAMETER;    /* same as NTFS, as it's not clear which name this would be for */
     if (r->link && r->fcb->is_dir)
         return STATUS_FILE_IS_A_DIRECTORY;
     if (r->fcb->attr.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
         return STATUS_ACCESS_DENIED;
 
-    /* the target: an opened directory and the last component, or a name in the same one */
+    /* The target is either an open directory plus the last component, or a name in the same
+     * directory. */
     if (target) {
         const e4_fcb* dir = target->FsContext;
 
@@ -524,7 +532,7 @@ static NTSTATUS read_rename(struct rename* r) {
             return STATUS_INVALID_PARAMETER;
         if (dir->vcb != r->vcb)
             return STATUS_NOT_SAME_DEVICE;
-        if (!dir->is_dir || !dir->inode || dir->ino == r->fcb->ino)     /* (a directory into itself) */
+        if (!dir->is_dir || !dir->inode || dir->ino == r->fcb->ino)     /* we can't move a directory into itself */
             return STATUS_INVALID_PARAMETER;
         r->name = target->FileName;
         r->new_dir = dir->ino;
@@ -539,7 +547,7 @@ static NTSTATUS read_rename(struct rename* r) {
     return r->name.Length ? STATUS_SUCCESS : STATUS_OBJECT_NAME_INVALID;
 }
 
-/* the room for names, and the new one in UTF-8 */
+/* Allocates the buffers for names, and converts the new one to UTF-8. */
 static NTSTATUS convert_name(struct rename* r) {
     const uint16_t* chars = (const uint16_t*)r->name.Buffer;
     unsigned n = r->name.Length / sizeof(WCHAR);
@@ -554,7 +562,8 @@ static NTSTATUS convert_name(struct rename* r) {
     return r->name8_len < 0 || !e4_name_allowed(chars, n) ? STATUS_OBJECT_NAME_INVALID : STATUS_SUCCESS;
 }
 
-/* The two folders and the new path. ns held exclusively, as for all that follows: the handles' names change under it only */
+/* Opens both directories and works out the new path. ns has to be held exclusively for this and
+ * everything that follows, as that's what protects the names of handles. */
 static NTSTATUS open_folders(struct rename* r) {
     UNICODE_STRING dir;
     NTSTATUS Status;
@@ -575,8 +584,10 @@ static NTSTATUS open_folders(struct rename* r) {
     return err ? core_status(err) : STATUS_SUCCESS;
 }
 
-/* A file that is in the way, because it's open. If its holder may only be keeping the handle for later (an oplock), it's
- * asked for it, by the caller with no lock held: STATUS_RETRY with the file in busy, unless that is NULL. */
+/* Called for a file that prevents the operation because it's open. If this could be because its
+ * holder is caching the handle (an oplock), returns STATUS_RETRY and sets busy to the file. The
+ * caller then releases all locks and asks the holder to close it. We don't do this if busy is
+ * NULL. */
 static NTSTATUS in_the_way(e4_fcb* open, e4_fcb** busy) {
     if (!busy || !(FsRtlCurrentOplockH(&open->oplock) || FsRtlCurrentBatchOplock(&open->oplock)))
         return STATUS_ACCESS_DENIED;
@@ -585,7 +596,8 @@ static NTSTATUS in_the_way(e4_fcb* open, e4_fcb** busy) {
     return STATUS_RETRY;
 }
 
-/* what the new name is of already: exactly, or (a case-insensitive open) the one match; ino 0: of nothing */
+/* Finds the file currently using the new name, either exactly or, for a case-insensitive open,
+ * as the only match. ino is set to 0 if there isn't one. */
 static NTSTATUS look_for_victim(struct rename* r, uint32_t* ino) {
     unsigned type;
     int err;
@@ -612,7 +624,7 @@ static NTSTATUS look_for_victim(struct rename* r, uint32_t* ino) {
     return err ? core_status(err) : STATUS_SUCCESS;
 }
 
-/* whether the file that has the new name may be replaced */
+/* Checks whether the file with the new name can be replaced. */
 static NTSTATUS check_victim(struct rename* r, uint32_t ino, e4_fcb** busy) {
     struct e4_attr a;
     bool is_dir;
@@ -628,7 +640,8 @@ static NTSTATUS check_victim(struct rename* r, uint32_t ino, e4_fcb** busy) {
     is_dir = (a.mode & E4_S_IFMT) == E4_S_IFDIR;
     if (r->posix && is_dir != r->fcb->is_dir)
         return is_dir ? STATUS_FILE_IS_A_DIRECTORY : STATUS_NOT_A_DIRECTORY;
-    /* only POSIX semantics replace a directory, if it's empty (e4_rename says so) */
+    /* A directory can only be replaced with POSIX semantics, and has to be empty. e4_rename
+     * checks the latter. */
     if ((!r->posix && (r->fcb->is_dir || is_dir)) || (a.flags & (E4_IMMUTABLE_FL | E4_APPEND_FL)) ||
         (!is_dir && e4_is_readonly(&a) && !r->ignore_readonly) || !e4_may_replace(r->Irp, r->to, r->victim))
         return STATUS_ACCESS_DENIED;
@@ -648,17 +661,17 @@ static NTSTATUS check_victim(struct rename* r, uint32_t ino, e4_fcb** busy) {
                ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
-/* whether the file can get the name */
+/* Checks whether the file can be given the new name. */
 static NTSTATUS check_rename(struct rename* r, e4_fcb** busy) {
     uint32_t ino;
     NTSTATUS Status;
 
-    /* a folder stays where it is while something in it is open */
+    /* We can't move a directory if anything inside it is open. */
     if (r->fcb->is_dir) {
         e4_fcb* inside = find_open_inside(r->vcb, &r->ccb->name);
 
         if (inside) {
-            r->victim_fcb = inside;     /* (its reference is given back with the others) */
+            r->victim_fcb = inside;     /* this way its reference is dropped along with the others */
             return in_the_way(inside, busy);
         }
     }
@@ -667,17 +680,18 @@ static NTSTATUS check_rename(struct rename* r, e4_fcb** busy) {
         return Status;
     if (ino != r->fcb->ino)
         return check_victim(r, ino, busy);
-    /* the name is the file already: a case change (rename) or nothing to do */
+    /* The name already belongs to this file. For a rename, this might be a change of case.
+     * Otherwise there's nothing to do. */
     if (r->link && !r->replace)
         return STATUS_OBJECT_NAME_COLLISION;
-    /* (another link of this file with that spelling: both are left alone) */
+    /* if it's a different link to the file which only differs in case, leave both of them alone */
     r->nothing_to_do = r->exact || r->link || r->new_dir != r->ccb->parent || r->other8_len != r->ccb->name8_len ||
                        !RtlEqualMemory(r->other8, r->ccb->name8, r->other8_len);
     return STATUS_SUCCESS;
 }
 
-/* A victim with another spelling is replaced under its own, and the file takes the new spelling then: a crash in between
- * leaves the file, not just the victim gone */
+/* If the victim's name differs in case, replace that name first, and then change the case. If
+ * there's a crash in between, there's still a file, rather than the victim having disappeared. */
 static int change_names(struct rename* r) {
     e4_vcb* vcb = r->vcb;
     struct e4_inode *all[4] = { r->from, r->to, r->fcb->inode, r->victim }, *locked[4];
@@ -703,7 +717,7 @@ static int change_names(struct rename* r) {
         e4_ci_cache_del_utf8(vcb, e4_ino(r->to), r->other8, (unsigned)r->other8_len);
         e4_ci_cache_add(vcb, e4_ino(r->to), r->name.Buffer, r->name.Length / sizeof(WCHAR));
     } else {
-        /* (no room for the new one) the old spelling stays */
+        /* there's no space for the new name, so keep the case of the old one */
         RtlCopyMemory(r->name8, r->other8, r->other8_len);
         r->name8_len = r->other8_len;
     }
@@ -712,18 +726,18 @@ out:
     return err;
 }
 
-/* the handles have the new name, and who watches the folders is told */
+/* Updates the names of all handles, and sends change notifications for the directories. */
 static void announce_rename(struct rename* r) {
     UNICODE_STRING old = r->ccb->name, copy;
     ULONG filter = r->fcb->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
     bool same_dir = r->from == r->to;
 
-    /* the old name for the notification: the handle's buffer is replaced below */
+    /* Copy the old name for the notification, as the handle's buffer is about to be replaced. */
     copy.Buffer = e4_alloc(PagedPool, old.Length ? old.Length : 2);
     copy.Length = copy.MaximumLength = old.Length;
     if (copy.Buffer)
         RtlCopyMemory(copy.Buffer, old.Buffer, old.Length);
-    /* (and its name: the other handles are found by it) */
+    /* we need its name as well, for finding the other handles */
     r->other8_len = r->ccb->name8_len;
     RtlCopyMemory(r->other8, r->ccb->name8, r->other8_len);
     rename_handles(r->vcb, r->fcb, copy.Buffer ? &copy : &old, &r->new_path, r->ccb->parent, r->other8,
@@ -765,7 +779,7 @@ static NTSTATUS do_rename(struct rename* r, e4_fcb** busy) {
     return STATUS_SUCCESS;
 }
 
-/* busy: see in_the_way; the caller tries again then */
+/* For busy see in_the_way. The caller then tries again. */
 static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, bool link, e4_fcb** busy) {
     struct rename r = { .vcb = vcb, .Irp = Irp, .fcb = fcb, .ccb = ccb, .link = link };
     NTSTATUS Status = read_rename(&r);
@@ -803,7 +817,7 @@ static NTSTATUS set_position(e4_vcb* vcb, PFILE_OBJECT fo, const FILE_POSITION_I
     return STATUS_SUCCESS;
 }
 
-/* case-insensitive (+F) needs the casefold feature and an empty folder */
+/* Changing to case-insensitive (+F) needs the casefold feature and an empty directory. */
 static NTSTATUS set_case_sensitive(e4_fcb* fcb, bool sensitive) {
     struct e4_setattr sa = { .mask = E4_SET_FLAGS };
     int err;
@@ -823,7 +837,7 @@ static NTSTATUS set_case_sensitive(e4_fcb* fcb, bool sensitive) {
                                   : STATUS_SUCCESS;
 }
 
-/* (renames and links look at their buffers themselves: read_rename) */
+/* renames and links check their buffers themselves, see read_rename */
 static ULONG least_length(FILE_INFORMATION_CLASS class) {
     switch (class) {
     case FilePositionInformation:        return sizeof(FILE_POSITION_INFORMATION);
@@ -838,12 +852,13 @@ static ULONG least_length(FILE_INFORMATION_CLASS class) {
     }
 }
 
-/* the lazy writer telling how much of the file it has written */
+/* Whether this is the lazy writer telling us how much of the file it has written. */
 static bool is_advance(PIO_STACK_LOCATION sl) {
     return sl->Parameters.SetFile.FileInformationClass == FileEndOfFileInformation && sl->Parameters.SetFile.AdvanceOnly;
 }
 
-/* whether the holders of oplocks hear of it: other contents, another name, a deletion */
+/* Whether holders of oplocks have to be told, i.e. if this changes the file's contents or name,
+ * or deletes it. */
 static bool concerns_holders(PIRP Irp, PIO_STACK_LOCATION sl) {
     if (Irp->Flags & IRP_PAGING_IO)
         return false;
@@ -864,7 +879,8 @@ static bool concerns_holders(PIRP Irp, PIO_STACK_LOCATION sl) {
     }
 }
 
-/* fcb: the stream's, if one is open. Its main is held exclusively, and its file's. busy: see in_the_way */
+/* fcb is the stream's FCB if this is for a stream. Its main and the file's are both held
+ * exclusively. For busy see in_the_way. */
 static NTSTATUS set_locked(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_fcb** busy) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
@@ -889,7 +905,8 @@ static NTSTATUS set_locked(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_fcb** busy) {
         size = ((FILE_END_OF_FILE_INFORMATION*)buf)->EndOfFile.QuadPart;
         if (size < 0)
             return STATUS_INVALID_PARAMETER;
-        /* (a paging request that doesn't come from the lazy writer: CreateFileMapping makes the file longer) */
+        /* if this is a paging request but not from the lazy writer, CreateFileMapping is
+         * extending the file */
         Status = set_eof(fcb, fo, sl, (uint64_t)size, (Irp->Flags & IRP_PAGING_IO) != 0);
         if (NT_SUCCESS(Status) && !is_advance(sl))
             e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED);
@@ -898,7 +915,7 @@ static NTSTATUS set_locked(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_fcb** busy) {
         size = ((FILE_ALLOCATION_INFORMATION*)buf)->AllocationSize.QuadPart;
         return size < 0 ? STATUS_INVALID_PARAMETER : set_allocation(fcb, fo, (uint64_t)size);
     case FileValidDataLengthInformation:
-        /* everything up to the size reads as written or as zeros already */
+        /* Everything up to the size already reads as written data or zeroes. */
         size = ((FILE_VALID_DATA_LENGTH_INFORMATION*)buf)->ValidDataLength.QuadPart;
         return fcb->is_dir || size < 0 || size > fcb->header.FileSize.QuadPart ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
     case FileRenameInformation:
@@ -917,7 +934,8 @@ static NTSTATUS set_locked(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_fcb** busy) {
     }
 }
 
-/* until nobody is in the way any more: whoever is gets asked to close the file, with no lock held */
+/* Repeat this until nobody is preventing it any more. In between we ask them to close the file,
+ * without holding any locks. */
 static NTSTATUS set_info(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb) {
     bool asks = concerns_holders(Irp, IoGetCurrentIrpStackLocation(Irp)), underway;
     e4_fcb* file = e4_file_of(fcb);
@@ -978,12 +996,13 @@ NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
     if (too_short)
         return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
 
-    /* (a link may be meant to be beside the file's own name) */
+    /* a link can be created in the same directory as the file */
     if (class == FileLinkInformation || class == FileLinkInformationEx)
         e4_find_own_name(file, fo->FsContext2, Irp, true);
     Status = set_info(vcb, Irp, fcb);
-    /* a write-through handle (MOVEFILE_WRITE_THROUGH, say): the change is on the disk when the call returns.
-     * (The lazy writer's requests, which come with its own locks held, promise nothing.) */
+    /* For a write-through handle, such as with MOVEFILE_WRITE_THROUGH, the change has to be on
+     * disk before we return. This doesn't apply to requests from the lazy writer, for which it's
+     * already holding locks. */
     if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH) && !(Irp->Flags & IRP_PAGING_IO) && !is_advance(sl) &&
         e4_commit_pending(vcb->fs)) {
         int err = e4_commit(vcb->fs);

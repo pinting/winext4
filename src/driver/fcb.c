@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * FCBs (one per inode in use, shared by its hard links) and CCBs (one per open file
- * object), and the conversions of ext4 attributes to Windows ones. */
+ * FCBs and CCBs, and the conversion of ext4 attributes to those of Windows. There's one FCB for
+ * each inode in use, which its hard links share, and one CCB for each open file object. */
 
 #include "winext4.h"
 #include "ondisk.h"
 
 LONGLONG e4_nt_time(const struct e4_time* t) {
-    /* 100 ns units since 1601; earlier times clamp to 1601 */
+    /* units of 100 ns since 1601, with anything earlier becoming 1601 */
     LONGLONG s = t->sec + 11644473600LL;
     if (s < 0)
         return 0;
@@ -18,7 +18,7 @@ LONGLONG e4_nt_time(const struct e4_time* t) {
 }
 
 void e4_from_nt_time(LONGLONG nt, struct e4_time* t) {
-    /* floor division: times before 1970 have a negative second and a positive nsec */
+    /* Round down, so that times before 1970 have negative seconds and positive nanoseconds. */
     LONGLONG rel = nt - 116444736000000000LL;
     LONGLONG sec = rel / 10000000, rem = rel % 10000000;
     if (rem < 0) {
@@ -35,23 +35,26 @@ void e4_now(struct e4_time* t) {
     e4_from_nt_time(now.QuadPart, t);
 }
 
-/* The file was written through fo now: its times say so from here on, unless fo's user looks after
- * them. The inode gets them at the handle's cleanup (e4_store_write_time): not the time of that, which
- * can be long after the last write, and after somebody else has set the times. */
+/* Records that the file has been written to through fo, which updates its times unless fo's user
+ * has set them explicitly. The inode gets them when the handle is cleaned up
+ * (e4_store_write_time). We can't use the time of the cleanup, as that can be long after the
+ * last write, and somebody else might have set the times by then. */
 void e4_note_write(e4_fcb* fcb, PFILE_OBJECT fo) {
     e4_ccb* ccb = fo->FsContext2;
     LARGE_INTEGER now;
 
     InterlockedOr((volatile LONG*)&fo->Flags, FO_FILE_MODIFIED);
     KeQuerySystemTime(&now);
-    /* (many writes to a tick, and other processors read these) */
+    /* Avoid storing the same value again, as there can be many writes per tick and other
+     * processors read these. */
     if ((!ccb || !ccb->user_mtime) && fcb->wrote_mtime != now.QuadPart)
         fcb->wrote_mtime = now.QuadPart;
     if ((!ccb || !ccb->user_ctime) && fcb->wrote_ctime != now.QuadPart)
         fcb->wrote_ctime = now.QuadPart;
 }
 
-/* whether the inode's time is that of the write at nt already: the core sets it a little earlier or later */
+/* Whether the inode's time is already that of the write at nt. The core sets it a little earlier
+ * or later. */
 static bool time_is_fresh(const struct e4_time* have, LONGLONG nt, bool has_nsec) {
     struct e4_time t;
     int64_t dsec, dns;
@@ -63,7 +66,7 @@ static bool time_is_fresh(const struct e4_time* have, LONGLONG nt, bool has_nsec
     if (dsec < -1 || dsec > 1)
         return false;
     dns = dsec * 1000000000LL + ((int64_t)have->nsec - (int64_t)t.nsec);
-    /* (the clock's tick, ~15.6 ms, may have come between them) */
+    /* the clock's tick of around 15.6 ms might have happened in between */
     return dns >= -16000000LL && dns <= 16000000LL;
 }
 
@@ -77,7 +80,7 @@ LONGLONG e4_fcb_ctime(e4_fcb* fcb) {
     return nt && !time_is_fresh(&fcb->attr.ctime, nt, fcb->attr.has_crtime) ? nt : e4_nt_time(&fcb->attr.ctime);
 }
 
-/* puts what e4_note_write noted into the inode */
+/* Updates the inode with the times recorded by e4_note_write. */
 void e4_store_write_time(e4_fcb* fcb) {
     LONGLONG mtime = InterlockedExchange64(&fcb->wrote_mtime, 0), ctime = InterlockedExchange64(&fcb->wrote_ctime, 0);
     struct e4_setattr sa;
@@ -142,14 +145,15 @@ static void fcb_free(e4_fcb* fcb) {
     e4_free(fcb);
 }
 
-/* the attributes from the inode (the sizes Windows sees are the header's) */
+/* Updates the attributes from the inode. The sizes seen by Windows are in the header. */
 void e4_fcb_refresh(e4_fcb* fcb) {
     struct e4_attr attr;
 
     if (!fcb->inode)
         return;
-    /* made aside: e4_getattr zeroes what it fills, and other threads look at the type and the
-     * flags with no lock held (a write by one had the other's fail, the file being "no file") */
+    /* Read these into a separate variable first, as e4_getattr zeroes its output, and other
+     * threads read the type and flags without a lock. Otherwise a write by one thread could make
+     * another's fail, because it doesn't look like a regular file. */
     e4_getattr(fcb->inode, &attr);
     fcb->attr = attr;
     fcb->is_dir = (fcb->attr.mode & E4_S_IFMT) == E4_S_IFDIR;
@@ -171,7 +175,8 @@ NTSTATUS e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
         sizes.AllocationSize = fcb->header.AllocationSize;
         sizes.FileSize = fcb->header.FileSize;
         sizes.ValidDataLength = fcb->header.ValidDataLength;
-        /* raises when it can't extend the section: the caller's locks must go all the same */
+        /* This raises an exception if it can't extend the section, and the caller still has to
+         * release its locks. */
         __try {
             CcSetFileSizes(fo, &sizes);
         } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
@@ -185,7 +190,8 @@ NTSTATUS e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     return Status;
 }
 
-/* the file has space up to end, whatever its size is (0: none beyond that) */
+/* Reserves space for the file up to end, regardless of its size. 0 means nothing beyond the
+ * size. */
 void e4_fcb_reserve(e4_fcb* fcb, uint64_t end) {
     fcb->prealloc_end = end;
     e4_set_open_space(fcb->inode, end);
@@ -200,7 +206,7 @@ NTSTATUS e4_init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
     sizes.AllocationSize = fcb->header.AllocationSize;
     sizes.FileSize = fcb->header.FileSize;
     sizes.ValidDataLength = fcb->header.ValidDataLength;
-    /* (raises when memory is short) */
+    /* this raises an exception if there isn't enough memory */
     __try {
         CcInitializeCacheMap(fo, &sizes, FALSE, &g_e4.cc_callbacks, fcb);
         CcSetReadAheadGranularity(fo, 256 * 1024);
@@ -217,7 +223,7 @@ uint64_t e4_fcb_alloc_size(e4_fcb* fcb) {
     return a > h ? a : h;
 }
 
-/* the FCB of inode ino, referenced; vcb->resource must not be held */
+/* Returns the FCB for inode ino with a reference. Don't call this with vcb->resource held. */
 NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out) {
     e4_fcb* fcb;
     struct e4_inode* inode;
@@ -262,18 +268,21 @@ NTSTATUS e4_fcb_get(e4_vcb* vcb, uint32_t ino, e4_fcb** out) {
     return STATUS_SUCCESS;
 }
 
-/* the size Windows sees of an open file (its cached data may not be on disk yet) and its
- * handles (may be NULL); false if the inode has no FCB, or is a directory */
+/* Returns the size of an open file as seen by Windows, as there might be cached data that isn't
+ * on disk yet. Also returns the number of handles unless that's NULL. Returns false if the inode
+ * has no FCB or is a directory. */
 bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size, LONG* handles) {
     LIST_ENTRY* bucket = &vcb->fcb_hash[ino & (E4_FCB_BUCKETS - 1)];
     LIST_ENTRY* le;
     bool found = false;
 
-    /* most buckets are empty (a listing asks for every entry): a racing insert is no
-     * different from an FCB made just after the look, and the read dereferences nothing */
+    /* Directory listings call this for every entry, and most buckets are empty. We can check for
+     * that without the lock. If an FCB is added at the same time, that's no different from it
+     * being created just afterwards. This doesn't dereference anything from the list. */
     if (*(LIST_ENTRY* volatile*)&bucket->Flink == bucket)
         return false;
-    /* an FCB leaves the table under the lock before it is freed: shared is enough to look */
+    /* FCBs are removed from the table under this lock before they're freed, so holding it shared
+     * is enough for a lookup. */
     KeEnterCriticalRegion();
     ExAcquirePushLockSharedEx(&vcb->fcb_hash_lock, 0);
     for (le = bucket->Flink; le != bucket; le = le->Flink) {
@@ -291,7 +300,7 @@ bool e4_fcb_open_size(e4_vcb* vcb, uint32_t ino, uint64_t* size, LONG* handles) 
     return found;
 }
 
-/* the FCB of an inode if one exists (referenced), else NULL */
+/* Returns the FCB for an inode with a reference, or NULL if there isn't one. */
 e4_fcb* e4_fcb_find(e4_vcb* vcb, uint32_t ino) {
     LIST_ENTRY* bucket = &vcb->fcb_hash[ino & (E4_FCB_BUCKETS - 1)];
     LIST_ENTRY* le;
@@ -328,7 +337,7 @@ static bool same_stream(const e4_stream_name* a, const e4_stream_name* b) {
     return a->len == b->len && RtlEqualMemory(a->name, b->name, a->len);
 }
 
-/* the FCB of a file's stream, if it's in use; vcb->resource held */
+/* Returns the FCB of a file's stream if it's in use. Called with vcb->resource held. */
 static e4_fcb* find_stream(e4_fcb* file, const e4_stream_name* stream) {
     LIST_ENTRY* le;
 
@@ -341,7 +350,8 @@ static e4_fcb* find_stream(e4_fcb* file, const e4_stream_name* stream) {
     return NULL;
 }
 
-/* the FCB of a file's named stream, referenced; the file's main held exclusively */
+/* Returns the FCB of a file's named stream with a reference. Called with the file's main held
+ * exclusively. */
 NTSTATUS e4_fcb_stream(e4_fcb* file, const e4_stream_name* stream, e4_fcb** out) {
     e4_vcb* vcb = file->vcb;
     e4_fcb* fcb;
@@ -367,7 +377,8 @@ NTSTATUS e4_fcb_stream(e4_fcb* file, const e4_stream_name* stream, e4_fcb** out)
     return fcb ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
-/* the stream goes: false if somebody has it open, who then keeps it unless there's no mercy */
+/* Called when a stream is being deleted. Returns false if somebody has it open. In that case
+ * they get to keep it, unless even_open is set. */
 bool e4_fcb_forget_stream(e4_fcb* file, const e4_stream_name* stream, bool even_open) {
     e4_fcb* fcb;
     bool open;
@@ -376,7 +387,7 @@ bool e4_fcb_forget_stream(e4_fcb* file, const e4_stream_name* stream, bool even_
     fcb = find_stream(file, stream);
     open = fcb && fcb->handles;
     if (fcb && (!open || even_open))
-        fcb->deleted = true;    /* (its name is free now) */
+        fcb->deleted = true;    /* its name can now be used again */
     ExReleaseResourceLite(&file->vcb->resource);
     return !open;
 }
@@ -387,7 +398,8 @@ void e4_fcb_rename_stream(e4_fcb* fcb, const e4_stream_name* to) {
     ExReleaseResourceLite(&fcb->vcb->resource);
 }
 
-/* whether a named stream is open to somebody who doesn't share its deletion: the file goes with all its streams */
+/* Whether anybody has a named stream open without allowing deletion. Deleting the file would
+ * delete all of its streams. */
 bool e4_fcb_streams_refuse_delete(e4_fcb* file) {
     bool refused = false;
     LIST_ENTRY* le;
@@ -434,7 +446,7 @@ void e4_fcb_put(e4_fcb* fcb) {
 }
 
 void e4_fcb_each(e4_vcb* vcb, bool (*want)(e4_fcb* fcb), void (*fn)(e4_fcb* fcb, void* ctx), void* ctx) {
-    e4_fcb* batch[32];      /* no allocation: walks don't fail when memory is short */
+    e4_fcb* batch[32];      /* use a fixed size, so that this can't fail because of memory */
     LIST_ENTRY* le;
     ULONG n, i;
 
@@ -473,7 +485,8 @@ static int any_entry(void* ctx, const char* name, unsigned len, uint32_t ino, un
     return 1;
 }
 
-/* whether a directory has no names but . and .. (an error counts as not empty) */
+/* Checks whether a directory has any names other than "." and "..". If there's an error it
+ * counts as not empty. */
 NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir) {
     bool found = false;
     int err;
@@ -485,11 +498,12 @@ NTSTATUS e4_fsd_dir_empty(struct e4_inode* dir) {
         return e4_status(err);
     if (found)
         return STATUS_DIRECTORY_NOT_EMPTY;
-    return err ? STATUS_FILE_CORRUPT_ERROR : STATUS_SUCCESS; /* (what can't be read may have names) */
+    return err ? STATUS_FILE_CORRUPT_ERROR : STATUS_SUCCESS; /* there might be names in a block that we can't read */
 }
 
 e4_ccb* e4_ccb_new(void) {
-    /* (nonpaged: a write's completion, at DISPATCH_LEVEL, looks at it in e4_note_write) */
+    /* This has to be nonpaged, as e4_note_write accesses it from the completion of a write at
+     * DISPATCH_LEVEL. */
     e4_ccb* ccb = e4_zalloc(NonPagedPoolNx, sizeof(e4_ccb));
     if (ccb) {
         ccb->type = E4_NODE_CCB;
@@ -498,7 +512,7 @@ e4_ccb* e4_ccb_new(void) {
     return ccb;
 }
 
-/* a new handle's name; buf is the CCB's from now on */
+/* Sets the name of a new handle. The CCB takes ownership of buf. */
 void e4_ccb_set_name(e4_ccb* ccb, WCHAR* buf, USHORT len, USHORT max) {
     USHORT n = len / sizeof(WCHAR), i = n;
 

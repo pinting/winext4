@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * IRP_MJ_CLEANUP (the last handle of a file object is closed) and IRP_MJ_CLOSE (the
- * file object goes away). */
+ * IRP_MJ_CLEANUP, sent when the last handle of a file object is closed, and IRP_MJ_CLOSE, sent
+ * when the file object goes away. */
 
 #include "winext4.h"
 #include "ondisk.h"
 
-/* discards cached data of a deleted file (nothing left to write back) */
+/* Discards a deleted file's cached data, as there's no need to write it. */
 static void purge_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
     if (!fcb->is_dir && fcb->sop.DataSectionObject) {
         LARGE_INTEGER zero = { 0 };
@@ -22,8 +22,9 @@ static void purge_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
     }
 }
 
-/* The blocks of a deleted file that nobody has open go at once, as programs expect that look for free space next.
- * The inode goes with its FCB, at the close: Windows may keep a file object of the file for seconds. */
+/* Frees the blocks of a deleted file as soon as nobody has it open, as programs expect to see
+ * the free space straight away. The inode is freed along with its FCB when the file object is
+ * closed, and Windows can keep that for several seconds. */
 static void free_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
     purge_deleted(fcb, fo);
     if (fcb->is_dir || fcb->is_volume || !fcb->inode || (fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG ||
@@ -31,7 +32,7 @@ static void free_deleted(e4_fcb* fcb, PFILE_OBJECT fo) {
         return;
     e4_fcb_refresh(fcb);
     if (fcb->attr.alloc_bytes) {
-        NTSTATUS Status = e4_truncate_file(fcb, fo, 0); /* (what fails is done at the close) */
+        NTSTATUS Status = e4_truncate_file(fcb, fo, 0); /* if this fails, closing the file object does it */
         if (!NT_SUCCESS(Status))
             WARN("freeing deleted inode %u: %08lx, %llu bytes, size %llu\n", fcb->ino, Status, fcb->attr.alloc_bytes,
                  fcb->header.FileSize.QuadPart);
@@ -48,16 +49,16 @@ static void purge_unlinked(e4_fcb* fcb, void* ctx) {
     ExReleaseResourceLite(&fcb->main);
 }
 
-/* A file deleted while it was mapped keeps its data for as long as it is, and one replaced by a rename may be
- * cached. Windows keeps their pages, and with them the file and its blocks, until memory runs short: discard them
- * once nobody uses them any more. */
+/* If a file is deleted while it's mapped, or replaced by a rename while it's cached, Windows
+ * holds on to its pages until memory runs low. The file and its blocks can't be freed until
+ * then. So discard them once nobody is using them any more. */
 void e4_purge_unlinked(e4_vcb* vcb) {
     if (InterlockedExchange(&vcb->unpurged, 0))
         e4_fcb_each(vcb, want_unlinked, purge_unlinked, NULL);
 }
 
-/* The name of the handle goes. (What's cached stays until that has worked: if a rename has put another file in its place,
- * this one may live on by its other names.) */
+/* Deletes the handle's name. We keep the cached data until this has succeeded. If a rename has
+ * put another file in its place, this file might still have other names. */
 static void delete_name(e4_vcb* vcb, e4_fcb* file, e4_ccb* ccb) {
     UNICODE_STRING path = e4_file_path(ccb);
     NTSTATUS Status;
@@ -65,7 +66,7 @@ static void delete_name(e4_vcb* vcb, e4_fcb* file, e4_ccb* ccb) {
     Status = e4_unlink_name(vcb, file, ccb->parent, ccb->name8, ccb->name8_len);
     if (!NT_SUCCESS(Status)) {
         e4_name_stays(file, ccb);
-        /* (a rename has replaced it) */
+        /* a rename has replaced it */
         if (Status != STATUS_MEDIA_WRITE_PROTECTED && Status != STATUS_OBJECT_NAME_NOT_FOUND)
             WARN("deleting inode %u at close failed: %08lx\n", file->ino, Status);
         return;
@@ -76,9 +77,10 @@ static void delete_name(e4_vcb* vcb, e4_fcb* file, e4_ccb* ccb) {
     e4_notify(vcb, &path, file->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
 }
 
-/* A handle of the file (fo) or of one of its streams (fo NULL) has gone, and doesn't count any more: with the last one
- * by a name that is to be deleted goes that name, and with the last one of all what a deleted file has. Whether a name
- * went; main held exclusively */
+/* Called when a handle to the file (fo) or one of its streams (fo is NULL) has been closed, and
+ * is no longer included in the count. If the name is to be deleted and this was the last handle
+ * using it, delete it. If this was the last handle to a deleted file, free its data. Returns
+ * true if a name was deleted. Called with main held exclusively. */
 bool e4_let_go(e4_vcb* vcb, e4_fcb* file, PFILE_OBJECT fo, e4_ccb* ccb) {
     bool goes;
 
@@ -96,17 +98,18 @@ bool e4_let_go(e4_vcb* vcb, e4_fcb* file, PFILE_OBJECT fo, e4_ccb* ccb) {
     return goes;
 }
 
-/* what the handle's user has done is committed, as far as somebody counts on that */
+/* Commits what was done through the handle, if somebody is relying on that. */
 static NTSTATUS finish_cleanup(e4_vcb* vcb, PIRP Irp, bool unlinked) {
     PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
 
-    /* a write-through handle: the deletion is on the disk when CloseHandle returns */
+    /* For a write-through handle, the deletion has to be on disk before CloseHandle returns. */
     if (unlinked && (fo->Flags & FO_WRITE_THROUGH) && e4_commit_pending(vcb->fs)) {
         int err = e4_commit(vcb->fs);
         if (err)
             WARN("committing a deletion failed: %s\n", e4_strerror(err));
     }
-    /* quick removal: the metadata soon after the data, together with what else changes meanwhile */
+    /* For quick removal, write the metadata shortly after the data, together with any other
+     * changes made in the meantime. */
     if (!(vcb->flags & VCB_READONLY) && vcb->quick_removal && vcb->fs && e4_commit_pending(vcb->fs))
         e4_commit_soon(vcb);
 
@@ -149,7 +152,8 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
 
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     e4_fcb_async_drain(fcb);
-    /* this handle's oplock goes, or its answer to a break is this */
+    /* Drop this handle's oplock. If the oplock was being broken, this counts as the
+     * acknowledgement. */
     if (!fcb->is_dir && !fcb->is_volume) {
         FsRtlCheckOplock(&fcb->oplock, Irp, NULL, NULL, NULL);
         e4_fast_io_update(fcb);
@@ -186,7 +190,7 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
     }
     if (!fcb->is_dir && !fcb->is_volume) {
         LARGE_INTEGER zero = { 0 };
-        /* quick removal: the data goes now, while the cache map still exists */
+        /* For quick removal, write the data now, while the cache map still exists. */
         if (writable && vcb->quick_removal && !fcb->deleted && (fo->Flags & FO_FILE_MODIFIED) &&
             fcb->sop.DataSectionObject) {
             IO_STATUS_BLOCK iosb;
@@ -196,7 +200,8 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         }
         CcUninitializeCacheMap(fo, (fcb->deleted && fcb->handles == 0) ? &zero : NULL, NULL);
     }
-    /* a deleted file's inode goes with its FCB, at the close: requests on it may still run */
+    /* A deleted file's inode is freed along with its FCB when the file object is closed, as
+     * there might still be requests using it. */
     ExReleaseResourceLite(&fcb->main);
 
     return finish_cleanup(vcb, Irp, unlinked);
@@ -215,7 +220,7 @@ NTSTATUS e4_close(e4_vcb* vcb, PIRP Irp) {
     e4_ccb_free(ccb);
     e4_fcb_put(fcb);
     e4_complete(Irp, STATUS_SUCCESS, 0);
-    /* last: the VCB may be gone then */
+    /* do this last, as the VCB might no longer exist afterwards */
     e4_vcb_release(vcb);
     return STATUS_SUCCESS;
 }

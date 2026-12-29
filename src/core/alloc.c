@@ -1,14 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Block (cluster) and inode allocation: bitmaps, group descriptor counters and
- * checksums, lazily initialized groups (uninit_bg / metadata_csum: Linux's
- * ext4_init_block_bitmap and ext4_init_inode_bitmap in fs/ext4/balloc.c, ialloc.c),
- * flex_bg and bigalloc. The placement policy is a simple relative of Linux's: data near
- * the file's last block or its inode's group, new directories spread over groups with
- * room (after the Orlov allocator), files in their directory's group.
+ * Allocation of blocks (clusters) and inodes. This covers bitmaps, the group descriptors'
+ * counters and checksums, flex_bg, bigalloc, and groups that get initialized lazily (uninit_bg
+ * or metadata_csum). The last is based on Linux's ext4_init_block_bitmap and
+ * ext4_init_inode_bitmap in fs/ext4/balloc.c and ialloc.c.
  *
- * Everything here runs under fs->alloc_lock (exclusive), inside a handle. */
+ * The placement policy is a simplified version of the one in Linux. Data goes near the file's
+ * last block or its inode's group. New directories are spread over groups with enough room, as
+ * in the Orlov allocator, and files go into the group of their directory.
+ *
+ * Everything here runs inside a handle, with fs->alloc_lock held exclusively. */
 
 #include "e4_int.h"
 
@@ -33,8 +35,9 @@ static void gd_set_used_dirs(struct e4_fs *fs, struct e4_group_desc *gd, uint32_
     if (gd64(fs))
         gd->bg_used_dirs_count_hi = (uint16_t)(v >> 16);
 }
-/* e4_inode_loc reads this one and the flags without the lock: it only falls, and the high half
- * goes first, so that what is read between the two is never too large */
+/* e4_inode_loc reads this and the flags without a lock. The value only ever decreases, and
+ * changing the high half first means that anybody reading in between never gets one that's too
+ * large. */
 static void gd_set_itable_unused(struct e4_fs *fs, struct e4_group_desc *gd, uint32_t v) {
     if (gd64(fs))
         __atomic_store_n((uint16_t *)(void *)&gd->bg_itable_unused_hi, (uint16_t)(v >> 16), __ATOMIC_RELEASE);
@@ -47,7 +50,7 @@ static void gd_clear_flag(struct e4_group_desc *gd, uint16_t f) {
 
 static bool lazy_groups(struct e4_fs *fs) { return fs->csum || fs->gdt_csum; }
 
-/* the descriptor changed: checksum and journal its block */
+/* Called when a descriptor has changed. Updates its checksum and adds its block to the journal. */
 static int gd_dirty(struct e4_tx *h, uint32_t group) {
     struct e4_fs *fs = h->fs;
     struct e4_group_desc *gd = e4_gd(fs, group);
@@ -89,14 +92,15 @@ uint32_t e4_group_clusters(struct e4_fs *fs, uint32_t group) {
     return (uint32_t)((blocks + (1u << fs->cluster_bits) - 1) >> fs->cluster_bits);
 }
 
-/* descriptor blocks of a meta_bg group (Linux: ext4_bg_num_gdb_meta) */
+/* Returns the number of descriptor blocks in a meta_bg group, like ext4_bg_num_gdb_meta in
+ * Linux. */
 static uint32_t meta_bg_gdb(struct e4_fs *fs, uint32_t group) {
     uint32_t idx = group % fs->desc_per_block;
     return (idx == 0 || idx == 1 || idx == fs->desc_per_block - 1) ? 1 : 0;
 }
 
-/* the blocks at the start of a group that hold a superblock and descriptors (Linux:
- * ext4_num_base_meta_blocks) */
+/* Returns the number of blocks used by the superblock and descriptors at the start of a group,
+ * like ext4_num_base_meta_blocks in Linux. */
 static uint32_t base_meta_blocks(struct e4_fs *fs, uint32_t group) {
     uint32_t n = e4_group_has_super(fs, group) ? 1 : 0;
     if (!(fs->incompat & E4_INCOMPAT_META_BG) || group / fs->desc_per_block < fs->sb.s_first_meta_bg) {
@@ -105,7 +109,7 @@ static uint32_t base_meta_blocks(struct e4_fs *fs, uint32_t group) {
     } else
         n += meta_bg_gdb(fs, group);
     if (group == 0 && fs->block_size == 1024 && fs->first_data_block == 0)
-        n++; /* bigalloc with 1 KiB blocks: block 0 is in group 0 too */
+        n++; /* with bigalloc and 1 KiB blocks, block 0 is also part of group 0 */
     return n;
 }
 
@@ -116,7 +120,7 @@ static void mark_blocks(struct e4_fs *fs, uint8_t *bm, uint32_t group, uint64_t 
             bm_set(bm, (uint32_t)((b - start) >> fs->cluster_bits));
 }
 
-/* the block bitmap of a BLOCK_UNINIT group (Linux: ext4_init_block_bitmap) */
+/* Creates the block bitmap of a BLOCK_UNINIT group, like ext4_init_block_bitmap in Linux. */
 static void init_block_bitmap(struct e4_fs *fs, uint32_t group, uint8_t *bm) {
     struct e4_group_desc *gd = e4_gd(fs, group);
     e4_memset(bm, 0, fs->block_size);
@@ -129,7 +133,7 @@ static void init_block_bitmap(struct e4_fs *fs, uint32_t group, uint8_t *bm) {
         bm_set(bm, i);
 }
 
-/* reads (or creates) a group's block bitmap; *fresh when it was just initialized */
+/* Reads or creates a group's block bitmap. *fresh is set if it has just been initialized. */
 static int block_bitmap(struct e4_tx *h, uint32_t group, struct e4_buf **out) {
     struct e4_fs *fs = h->fs;
     struct e4_group_desc *gd = e4_gd(fs, group);
@@ -222,7 +226,7 @@ int e4_alloc_init(struct e4_fs *fs) {
     if (!fs->alloc_lock)
         return E4_ERR_NOMEM;
     fs->free_clusters = fs->free_inodes = fs->dirs = 0;
-    /* (as many as Linux: 2%, not more than 4096) */
+    /* the same as in Linux: 2%, up to 4096 */
     fs->tree_clusters = e4_min((fs->blocks >> fs->cluster_bits) / 50, (uint64_t)4096);
     for (uint32_t g = 0; g < fs->groups; g++) {
         struct e4_group_desc *gd = e4_gd(fs, g);
@@ -239,14 +243,16 @@ void e4_alloc_free(struct e4_fs *fs) {
     fs->alloc_lock = NULL;
 }
 
-/* what isn't for everyone: the root reserve, and what is kept for the trees */
+/* Returns the number of clusters which aren't available to everybody, i.e. the root reserve and
+ * the ones kept for trees. */
 uint64_t e4_held_back(struct e4_fs *fs) {
     return (e4_sb_r_blocks(&fs->sb) >> fs->cluster_bits) + fs->tree_clusters;
 }
 
-/* clusters an allocation may still use: minus those held back and those promised to cached data,
- * unless it's for a tree; alloc_lock held. at_once: also minus those that wait for a commit, or the free ones that
- * are left for the trees would be just these, and be of no use to them */
+/* Returns the number of clusters available for an allocation. This excludes any that are held
+ * back or reserved for cached data, unless the allocation is for a tree. at_once also excludes
+ * those waiting for a commit. Otherwise these might be the only ones left for the trees, which
+ * couldn't use them. Called with alloc_lock held. */
 static uint64_t usable_clusters(struct e4_fs *fs, bool tree, bool at_once) {
     uint64_t used = tree ? 0 : e4_held_back(fs) + fs->reserved_clusters + (at_once ? e4_frees_pending(fs) : 0);
     return fs->free_clusters > used ? fs->free_clusters - used : 0;
@@ -275,7 +281,7 @@ void e4_unreserve_clusters(struct e4_fs *fs, uint64_t n) {
  * Blocks
  * ------------------------------------------------------------------------ */
 
-/* i_blocks in 512-byte units (or blocks with HUGE_FILE_FL) */
+/* i_blocks in units of 512 bytes, or in blocks with HUGE_FILE_FL */
 uint64_t e4_inode_iblocks(struct e4_inode *in) {
     struct e4_inode_raw *r = e4_raw(in);
     uint64_t b = r->i_blocks_lo;
@@ -316,8 +322,9 @@ static void charge(struct e4_inode *in, int64_t clusters) {
     e4_quota_charge(in, sectors * 512, 0);
 }
 
-/* finds a run of free clusters in a bitmap: the first free one at or after start (wrapping),
- * extended up to want; skips clusters freed by uncommitted transactions */
+/* Finds a run of free clusters in a bitmap. It begins at the first free one from start on,
+ * wrapping around at the end, and is up to want clusters long. Skips clusters freed by
+ * uncommitted transactions. */
 static bool find_run(struct e4_fs *fs, uint32_t group, const uint8_t *bm, uint32_t n, uint32_t start, uint32_t want,
                      uint32_t *first, uint32_t *len) {
     const uint8_t *p0 = NULL, *p1 = NULL, *p2 = NULL;
@@ -327,7 +334,7 @@ static bool find_run(struct e4_fs *fs, uint32_t group, const uint8_t *bm, uint32
         e4_os_lock_shared(fs->txlist_lock);
         uint8_t gbit = (uint8_t)(1u << (group & 7));
         if ((fs->pend_all[0][group >> 3] | fs->pend_all[1][group >> 3] | fs->pend_all[2][group >> 3]) & gbit) {
-            /* every free cluster of the group waits (e4_tx_pending_free) */
+            /* all free clusters in this group are blocked, see e4_tx_pending_free */
             e4_os_unlock(fs->txlist_lock);
             return false;
         }
@@ -398,9 +405,10 @@ static uint32_t block_group(struct e4_fs *fs, uint64_t blk) {
     return (uint32_t)((blk - fs->first_data_block) / fs->blocks_per_group);
 }
 
-/* allocates up to want blocks (whole clusters with bigalloc: pblk is then cluster-aligned
- * plus the offset of goal in its cluster) near goal; *got >= 1 on success. tree: a block of the
- * file's extent tree or block map, which may use what is held back */
+/* Allocates up to want blocks near goal. *got is at least 1 on success. With bigalloc this
+ * allocates whole clusters, and pblk has the same offset within its cluster as goal. tree means
+ * that this is for the file's extent tree or block map, which are allowed to use the clusters
+ * held back for them. */
 int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t want, bool tree, uint64_t *pblk,
                   uint32_t *got) {
     struct e4_fs *fs = h->fs;
@@ -410,13 +418,14 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
     if (want == 0)
         want = 1;
     uint32_t in_cluster = (uint32_t)((goal - fs->first_data_block) & cmask);
-    /* (far behind the last block of a sparse file, the goal is out of the volume: the offset
-     * in the cluster still counts) */
+    /* The goal can be past the end of the volume, if the offset is far beyond the last block of
+     * a sparse file. We still need its offset within the cluster. */
     if (goal < fs->first_data_block || goal >= fs->blocks)
         goal = fs->first_data_block + in_cluster;
     uint32_t want_c = (in_cluster + want + cmask) >> cbits;
 
-    /* quota: the whole request, or else one cluster at a time up to the limit */
+    /* Check the quota for the whole request. If that's too much, go up to the limit one cluster
+     * at a time. */
     if (in && fs->quota_on) {
         int64_t csize = (int64_t)1 << (cbits + fs->block_bits);
         if (e4_quota_check(in, want_c * csize, 0)) {
@@ -444,13 +453,13 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
         err = block_bitmap(h, g, &b);
         if (err == E4_ERR_CORRUPT) {
             err = 0;
-            continue; /* skip a damaged group */
+            continue; /* skip damaged groups */
         }
         if (err)
             break;
         uint32_t n = e4_group_clusters(fs, g), start = 0, first, len;
         if (n && e4_group_first_block(fs, g) + ((uint64_t)n << cbits) > fs->blocks)
-            n--; /* half a cluster at the end of the volume */
+            n--; /* the volume ends partway through a cluster */
         if (k == 0)
             start = (uint32_t)((goal - e4_group_first_block(fs, g)) >> cbits);
         if (start >= n)
@@ -473,8 +482,8 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
         if (err)
             break;
         uint64_t cstart = e4_group_first_block(fs, g) + ((uint64_t)first << cbits);
-        /* with bigalloc a block keeps its offset in the cluster (lblk and pblk agree modulo
-         * the cluster size) */
+        /* With bigalloc, a block keeps its offset within the cluster, i.e. lblk and pblk are the
+         * same modulo the cluster size. */
         uint32_t off = (first == (uint32_t)((goal - e4_group_first_block(fs, g)) >> cbits) || cbits) ? in_cluster : 0;
         *pblk = cstart + off;
         uint64_t avail = ((uint64_t)len << cbits) - off;
@@ -489,8 +498,8 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
     return err ? err : E4_ERR_NOSPC;
 }
 
-/* frees the clusters covering [pblk, pblk + count) (the caller decides about partially used
- * clusters with bigalloc) */
+/* Frees the clusters covering [pblk, pblk + count). With bigalloc it's up to the caller to deal
+ * with partially used clusters. */
 int e4_free_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t pblk, uint64_t count) {
     struct e4_fs *fs = h->fs;
     uint32_t cbits = fs->cluster_bits;
@@ -514,8 +523,8 @@ int e4_free_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t pblk, uint64_t
         if (err)
             break;
         uint32_t cleared = 0;
-        /* first what can fail: a cluster free in the bitmap but not held back here could be
-         * reused too early */
+        /* Do this first as it can fail. A cluster marked as free in the bitmap but not blocked
+         * here could be reused too early. */
         err = e4_tx_pending_free(h, g, i0, n);
         if (err) {
             e4_brelse(b);
@@ -540,7 +549,7 @@ int e4_free_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t pblk, uint64_t
         c0 += n;
     }
     e4_os_unlock(fs->alloc_lock);
-    /* forget cached copies: the blocks may become data of another file */
+    /* Drop cached copies, as the blocks might end up as another file's data. */
     e4_bforget(fs, pblk, count);
     charge(in, -freed);
     return err;
@@ -550,15 +559,16 @@ int e4_free_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t pblk, uint64_t
  * Inodes
  * ------------------------------------------------------------------------ */
 
-/* the group for a new inode (after Linux's find_group_orlov / find_group_other) */
+/* Chooses the group for a new inode, based on Linux's find_group_orlov and find_group_other. */
 static uint32_t pick_group(struct e4_fs *fs, uint32_t parent_group, bool dir, bool top) {
     uint32_t ng = fs->groups;
     uint64_t avg_inodes = fs->free_inodes / ng, avg_clusters = fs->free_clusters / ng;
     uint64_t avg_dirs = fs->dirs / ng;
 
     if (dir && top) {
-        /* spread top-level directories: the group with the fewest directories among those
-         * with at least average free inodes and clusters, starting after the last pick */
+        /* Spread out top-level directories. Out of the groups with at least the average number
+         * of free inodes and clusters, use the one with the fewest directories. Start after the
+         * last one chosen. */
         uint32_t best = UINT32_MAX;
         uint64_t best_dirs = UINT64_MAX;
         for (uint32_t k = 0; k < ng; k++) {
@@ -578,7 +588,7 @@ static uint32_t pick_group(struct e4_fs *fs, uint32_t parent_group, bool dir, bo
             return best;
         }
     } else if (dir) {
-        /* near the parent, in a group not crowded with directories */
+        /* Stay near the parent, but avoid groups with too many directories. */
         for (uint32_t k = 0; k < ng; k++) {
             uint32_t g = (parent_group + k) % ng;
             struct e4_group_desc *gd = e4_gd(fs, g);
@@ -591,7 +601,7 @@ static uint32_t pick_group(struct e4_fs *fs, uint32_t parent_group, bool dir, bo
         struct e4_group_desc *gd = e4_gd(fs, parent_group);
         if (e4_gd_free_inodes(fs, gd) && e4_gd_free_blocks(fs, gd))
             return parent_group;
-        /* Linux's quadratic hash over the groups, then a linear scan */
+        /* Try a quadratic hash over the groups, as in Linux, and then all of them in order. */
         uint32_t g = parent_group;
         for (uint32_t i = 1; i < ng; i <<= 1) {
             g = (g + i) % ng;
@@ -651,8 +661,8 @@ int e4_new_inode_nr(struct e4_tx *h, struct e4_inode *dir, bool is_dir, uint32_t
             e4_brelse(b);
             continue;
         }
-        /* a group gets its block bitmap before its first inode (Linux does the same so its
-         * free block count is right) */
+        /* Initialize a group's block bitmap before its first inode. Linux does this as well, so
+         * that the count of free blocks is correct. */
         if (lazy_groups(fs) && (gd->bg_flags & E4_BG_BLOCK_UNINIT)) {
             struct e4_buf *bb = NULL;
             err = block_bitmap(h, g, &bb);
@@ -721,7 +731,7 @@ out:
     return err;
 }
 
-/* Decrements bg_used_dirs_count when an empty directory is converted into a symlink. */
+/* Decrements bg_used_dirs_count when an empty directory is converted to a symlink. */
 int e4_dir_count_dec(struct e4_tx *h, uint32_t ino) {
     struct e4_fs *fs = h->fs;
     uint32_t g = (ino - 1) / fs->inodes_per_group;
@@ -738,14 +748,14 @@ int e4_dir_count_dec(struct e4_tx *h, uint32_t ino) {
     return err;
 }
 
-/* the first block for a new file's data: after its group's inode table (flex_bg puts the
- * tables of several groups together; data then starts after the flex group's tables) */
+/* Returns where a new file's data should start, i.e. after the inode table of its group. flex_bg
+ * puts the tables of several groups together, so in that case use the end of all of them. */
 uint64_t e4_data_goal(struct e4_inode *in) {
     struct e4_fs *fs = in->fs;
     uint32_t g = (in->ino - 1) / fs->inodes_per_group;
     if ((fs->incompat & E4_INCOMPAT_FLEX_BG) && fs->sb.s_log_groups_per_flex < 31) {
         uint32_t per = 1u << fs->sb.s_log_groups_per_flex;
-        /* directories at the flex group's start, files spread a bit further */
+        /* directories go to the start of the flex group, and files are spread out */
         g = g / per * per + (e4_is_dir(in) ? 0 : (in->ino % per));
         if (g >= fs->groups)
             g = fs->groups - 1;

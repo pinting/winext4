@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Object IDs ([MS-FSA] 2.1.5.10.1, .2, .13, .35, .36): 16 bytes by which Windows' link tracking knows a file again, and
- * 48 more that say where it came from. They are kept as Windows has them, in an extended attribute of our own.
- *
- * There's no index of them on the volume, as Linux wouldn't keep it right: files can't be opened by their object ID, and
- * the volume doesn't claim to support that (FILE_SUPPORTS_OBJECT_IDS). */
+ * Object IDs ([MS-FSA] 2.1.5.10.1, .2, .13, .35 and .36). These are 16 bytes which Windows' link
+ * tracking uses to identify a file, plus 48 bytes saying where it came from. We store them
+ * unchanged in an xattr of our own. There's no index of these on the volume, as Linux wouldn't
+ * update it. This means that files can't be opened by object ID, and we don't claim to support
+ * that (FILE_SUPPORTS_OBJECT_IDS). */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -30,7 +30,7 @@ static NTSTATUS load(e4_fcb* file, FILE_OBJECTID_BUFFER* id) {
     return err ? e4_status(err) : STATUS_SUCCESS;
 }
 
-/* id NULL: it has none any more */
+/* Stores the ID, or removes it if id is NULL. */
 static NTSTATUS store(e4_fcb* file, const FILE_OBJECTID_BUFFER* id) {
     int err;
 
@@ -41,7 +41,7 @@ static NTSTATUS store(e4_fcb* file, const FILE_OBJECTID_BUFFER* id) {
     return err && err != E4_ERR_NODATA ? e4_xattr_status(file, err) : STATUS_SUCCESS;
 }
 
-/* The volume it was made on has no ID of its own: that part stays zero */
+/* Creates an ID. The volume doesn't have one, so the part for that stays zero. */
 static NTSTATUS make(e4_fcb* file, FILE_OBJECTID_BUFFER* id) {
     UUID made;
     NTSTATUS Status = ExUuidCreate(&made);
@@ -70,7 +70,7 @@ static NTSTATUS give(e4_fcb* file, bool make_one, FILE_OBJECTID_BUFFER* out, ULO
     return Status;
 }
 
-/* the whole ID, which only a program that restores files may choose */
+/* Sets the whole ID. This is only allowed for backup programs restoring a file. */
 static NTSTATUS set(e4_fcb* file, KPROCESSOR_MODE mode, const FILE_OBJECTID_BUFFER* id, ULONG len) {
     FILE_OBJECTID_BUFFER now;
     LUID restore = { SE_RESTORE_PRIVILEGE, 0 };
@@ -86,7 +86,7 @@ static NTSTATUS set(e4_fcb* file, KPROCESSOR_MODE mode, const FILE_OBJECTID_BUFF
     return store(file, id);
 }
 
-/* what follows the ID itself */
+/* Sets the part after the ID itself. */
 static NTSTATUS set_extended(e4_fcb* file, const void* data, ULONG len) {
     FILE_OBJECTID_BUFFER id;
     NTSTATUS Status;
@@ -100,7 +100,7 @@ static NTSTATUS set_extended(e4_fcb* file, const void* data, ULONG len) {
     return store(file, &id);
 }
 
-/* one of the five requests, by a handle of the file or of one of its streams */
+/* Handles the five requests, for a handle to the file or to one of its streams. */
 NTSTATUS e4_object_id_fsctl(PIRP Irp, ULONG_PTR* written) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     ULONG code = sl->Parameters.FileSystemControl.FsControlCode;

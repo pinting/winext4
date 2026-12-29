@@ -1,17 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Mounting: the file system recognizer path (IRP_MN_MOUNT_VOLUME on the control device),
- * verify, lock/unlock/dismount, PnP on mounted volumes, and the VCB's teardown.
+ * Mounting volumes (IRP_MN_MOUNT_VOLUME on the control device), verifying, locking, unlocking
+ * and dismounting them, handling PnP requests, and freeing VCBs.
  *
- * VPB lifetime (as FastFAT): a mounted VCB holds one reference on its VPB. At dismount
- * with files still open, the real device gets a fresh VPB (so the volume can be mounted
- * again) and the old one stays with the VCB until its last file object is closed.
+ * VPBs work as in FastFAT. A mounted VCB has a reference to its VPB. If the volume is dismounted
+ * with open files, the device gets a new VPB so that it can be mounted again. The old one stays
+ * with the VCB until the last file object is closed.
  *
- * A dismounted VCB is freed by the commit thread (e4_reap), once no file object or internal
- * reference (open_files) and no open in progress (which has the VPB referenced) is left:
- * freed by whoever dropped the last reference, it could go under an open that the I/O
- * manager has already sent on its way. */
+ * Dismounted VCBs are freed by the commit thread (e4_reap). It waits until there are no file
+ * objects or internal references (open_files), and no opens in progress, for which the VPB has a
+ * reference. If the VCB were freed by whoever drops the last reference, the I/O manager could
+ * already be sending an open to it. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -50,9 +50,9 @@ static NTSTATUS query_device(PDEVICE_OBJECT dev, uint64_t* length, ULONG* sector
     return STATUS_SUCCESS;
 }
 
-/* Windows' "quick removal" policy (the default for USB disks): the disk may be pulled
- * at any time, so nothing waits in a cache after the last handle goes. "Better
- * performance" sets WriteCacheEnableOverride. */
+/* Whether the disk uses Windows' "quick removal" policy, which is the default for USB disks. It
+ * could then be pulled out at any time, so nothing should stay in the cache after the last
+ * handle is closed. "Better performance" sets WriteCacheEnableOverride. */
 static bool quick_removal(PDEVICE_OBJECT dev, bool removable) {
     STORAGE_HOTPLUG_INFO hp;
     ULONG_PTR ret;
@@ -65,10 +65,11 @@ static bool quick_removal(PDEVICE_OBJECT dev, bool removable) {
     return (hp.MediaRemovable || hp.DeviceHotplug || removable) && !hp.WriteCacheEnableOverride;
 }
 
-/* Volumes on disks that are made to be pulled out can be left alone (Parameters\AllowRemovable,
- * which install.bat asks for): what isn't written yet when that happens is lost. That is disks on
- * USB or FireWire, and media that can be changed. Not all that is hot-pluggable: internal disks can
- * be, and WinLUKS says so of all its volumes, for which it decides itself what it opens. */
+/* The user can choose not to mount volumes on removable disks, as anything not yet written is
+ * lost when they're pulled out. This is Parameters\AllowRemovable, which install.bat asks about.
+ * It applies to disks connected by USB or FireWire, and to removable media. It doesn't apply to
+ * everything that's hot-pluggable, as this includes some internal disks. WinLUKS also reports
+ * this for all of its volumes, and decides for itself which ones to open. */
 bool e4_removable_refused(PDEVICE_OBJECT dev, PFILE_OBJECT fo) {
     STORAGE_PROPERTY_QUERY q;
     STORAGE_DEVICE_DESCRIPTOR dd;
@@ -88,7 +89,7 @@ bool e4_removable_refused(PDEVICE_OBJECT dev, PFILE_OBJECT fo) {
            (dd.RemovableMedia || dd.BusType == BusTypeUsb || dd.BusType == BusType1394);
 }
 
-/* reads the superblock area (bytes 0..4095, at least one sector) */
+/* Reads the area containing the superblock. This is bytes 0 to 4095, or at least one sector. */
 static NTSTATUS read_super(e4_kdev* kd, ULONG sector, uint8_t** out, ULONG* outlen) {
     ULONG len = sector > 4096 ? sector : 4096;
     uint8_t* buf = e4_alloc(NonPagedPoolNx, len);
@@ -108,13 +109,13 @@ static NTSTATUS read_super(e4_kdev* kd, ULONG sector, uint8_t** out, ULONG* outl
 
 static USHORT label_utf16(const char* label, WCHAR* out, USHORT max_chars);
 
-/* the VPB's label; its spin lock is held */
+/* Copies the label to the VPB. Called with the VPB spinlock held. */
 static void copy_label(e4_vcb* vcb) {
     vcb->vpb->VolumeLabelLength = min(vcb->label_len, (USHORT)MAXIMUM_VOLUME_LABEL_LENGTH);
     RtlCopyMemory(vcb->vpb->VolumeLabel, vcb->label, vcb->vpb->VolumeLabelLength);
 }
 
-/* after the label changed on disk: the VCB's and the VPB's copies */
+/* Called after the label has been changed on disk. Updates the copies in the VCB and VPB. */
 void e4_vcb_label_changed(e4_vcb* vcb) {
     struct e4_statfs st;
     KIRQL irql;
@@ -126,7 +127,7 @@ void e4_vcb_label_changed(e4_vcb* vcb) {
     IoReleaseVpbSpinLock(irql);
 }
 
-/* the label (UTF-8, up to 16 bytes) as UTF-16 for the VPB */
+/* Converts the label, which is up to 16 bytes of UTF-8, to UTF-16 for the VPB. */
 static USHORT label_utf16(const char* label, WCHAR* out, USHORT max_chars) {
     unsigned n = 0;
     int r;
@@ -141,7 +142,8 @@ static USHORT label_utf16(const char* label, WCHAR* out, USHORT max_chars) {
  * Mount
  * ------------------------------------------------------------------------ */
 
-/* what a VCB has besides its volume; the VCB goes with its device */
+/* Frees everything that belongs to a VCB except for its volume. The VCB itself is freed along
+ * with its device. */
 static void free_vcb(e4_vcb* vcb) {
     for (int i = 0; i < 2; i++)
         if (vcb->kdev.verify_dev[i])
@@ -165,14 +167,14 @@ typedef struct {
     struct e4_probe probe;
 } device_info;
 
-/* whether a file system of ours may be on real at all, before anything is read from it */
+/* Checks whether we could mount this device at all, before reading anything from it. */
 static NTSTATUS check_device(PDEVICE_OBJECT real, PVPB vpb) {
-    /* our own volume devices are mounted on; the devices under them never are (the
-     * provider holds them, RAW is mounted there) */
+    /* We mount our own volume devices, but never the devices below them. The provider keeps
+     * those open, with RAW mounted on them. */
     if (real->DriverObject == g_e4.drvobj) {
         e4_voldev* vd = real->DeviceExtension;
 
-        if (!vd || *(ULONG*)vd != E4_NODE_VOLDEV || vd->state != VD_ACTIVE) /* (or it's being torn down) */
+        if (!vd || *(ULONG*)vd != E4_NODE_VOLDEV || vd->state != VD_ACTIVE) /* or if it's about to be deleted */
             return STATUS_UNRECOGNIZED_VOLUME;
     }
     if (e4_is_lower_of_voldev(real) || g_e4.shutting_down)
@@ -180,7 +182,7 @@ static NTSTATUS check_device(PDEVICE_OBJECT real, PVPB vpb) {
     return (vpb->Flags & VPB_LOCKED) ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
-/* whether there's an ext4 on it that we mount */
+/* Checks whether the device contains an ext4 filesystem that we can mount. */
 static NTSTATUS look_for_ext4(PDEVICE_OBJECT target, PDEVICE_OBJECT real, device_info* d) {
     e4_kdev kd = { .target = target, .override_verify = TRUE };
     int err;
@@ -198,7 +200,7 @@ static NTSTATUS look_for_ext4(PDEVICE_OBJECT target, PDEVICE_OBJECT real, device
         WARN("not mounting an ext4 volume: %s\n", d->probe.why);
         return STATUS_UNRECOGNIZED_VOLUME;
     }
-    /* (our own volume devices are only made for disks that passed this) */
+    /* our own volume devices are only created for disks that pass this check */
     if (real->DriverObject != g_e4.drvobj && e4_removable_refused(target, NULL)) {
         WARN("not mounting an ext4 volume on a removable disk (AllowRemovable is 0)\n");
         return STATUS_UNRECOGNIZED_VOLUME;
@@ -246,7 +248,7 @@ static NTSTATUS create_vcb(PDEVICE_OBJECT target, PVPB vpb, const device_info* d
     if (d->removable)
         e4_vcb_set(vcb, VCB_REMOVABLE);
     vcb->quick_removal = quick_removal(target, d->removable);
-    /* dismounting can't fail for want of memory */
+    /* Allocate this now, so that dismounting can't fail because of memory. */
     vcb->spare_vpb = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(VPB), E4_TAG);
     if (!vcb->spare_vpb) {
         free_vcb(vcb);
@@ -256,7 +258,8 @@ static NTSTATUS create_vcb(PDEVICE_OBJECT target, PVPB vpb, const device_info* d
     return STATUS_SUCCESS;
 }
 
-/* the core's part. st: what it says of the volume; why: why it's read-only or can't be mounted */
+/* Mounts the volume in the core. st is set to its statistics, and why to the reason if it's
+ * read-only or can't be mounted. */
 static NTSTATUS open_fs(e4_vcb* vcb, const device_info* d, struct e4_statfs* st, char* why, size_t why_len) {
     struct e4_mount_opts opts = { .nodiscard = !g_e4.discard };
     int err;
@@ -287,7 +290,7 @@ static NTSTATUS open_fs(e4_vcb* vcb, const device_info* d, struct e4_statfs* st,
     return STATUS_SUCCESS;
 }
 
-/* the FCBs that every volume has */
+/* Creates the FCBs that every volume needs. */
 static NTSTATUS open_first_fcbs(e4_vcb* vcb, uint64_t length) {
     NTSTATUS Status = e4_fcb_get(vcb, E4_ROOT_INO, &vcb->root_fcb);
 
@@ -301,7 +304,8 @@ static NTSTATUS open_first_fcbs(e4_vcb* vcb, uint64_t length) {
     return STATUS_SUCCESS;
 }
 
-/* what tells a medium that can be changed from another one: its superblock as the mount left it */
+/* Remembers the superblock as it is after mounting, so that we can tell if the medium has been
+ * changed. */
 static NTSTATUS remember_medium(e4_vcb* vcb) {
     e4_kdev kd = { .target = vcb->target, .sector = vcb->kdev.sector, .override_verify = TRUE };
     PDEVICE_OBJECT real = vcb->real;
@@ -322,7 +326,7 @@ static NTSTATUS remember_medium(e4_vcb* vcb) {
     return STATUS_SUCCESS;
 }
 
-/* from here on the volume is used */
+/* Makes the volume available for use. */
 static void publish(e4_vcb* vcb) {
     const uint8_t* id = vcb->uuid;
     KIRQL irql;
@@ -331,7 +335,7 @@ static void publish(e4_vcb* vcb) {
     vcb->vpb->DeviceObject = vcb->vdo;
     vcb->vpb->SerialNumber = (ULONG)id[0] << 24 | (ULONG)id[1] << 16 | (ULONG)id[2] << 8 | id[3];
     copy_label(vcb);
-    vcb->vpb->ReferenceCount++;     /* the VCB's */
+    vcb->vpb->ReferenceCount++;     /* this one is for the VCB */
     IoReleaseVpbSpinLock(irql);
 
     e4_lock_global_excl();
@@ -412,7 +416,8 @@ static NTSTATUS verify_volume(PIRP Irp) {
     if (vcb->flags & VCB_DISMOUNTED)
         return STATUS_WRONG_VOLUME;
     if (!vcb->kdev.override_verify)
-        /* (if it isn't, the commit thread dismounts it: here the I/O manager has the device) */
+        /* If not, the commit thread dismounts it. We can't do it here as the I/O manager has
+         * locked the device. */
         return e4_kdev_same_medium(&vcb->kdev) ? STATUS_SUCCESS : STATUS_WRONG_VOLUME;
 
     Status = read_super(&vcb->kdev, vcb->kdev.sector, &sb, &sblen);
@@ -434,8 +439,8 @@ static NTSTATUS verify_volume(PIRP Irp) {
  * Lock, dismount, teardown
  * ------------------------------------------------------------------------ */
 
-/* purges the cache of every file nobody has a handle to (the cache manager keeps its own
- * file object references; lock and dismount want them gone), or of every file */
+/* Purges the cache for files without handles, or for all files. The cache manager keeps its own
+ * references to file objects, which have to go away for locking and dismounting. */
 static bool want_all(e4_fcb* fcb) {
     UNREFERENCED_PARAMETER(fcb);
     return true;
@@ -458,8 +463,8 @@ static void purge_one(e4_fcb* fcb, void* ctx) {
 
 static void purge_all(e4_vcb* vcb, bool force) { e4_fcb_each(vcb, force ? want_all : want_closed, purge_one, NULL); }
 
-/* waits for a file's direct I/O, started by requests that saw the volume writable (they
- * look at VCB_READONLY under the inode's lock, or hold main all along) */
+/* Waits for direct I/O to a file, by requests that started while the volume was writable. These
+ * check VCB_READONLY while holding the inode's lock, or hold main throughout. */
 static void drain_one(e4_fcb* fcb, void* ctx) {
     UNREFERENCED_PARAMETER(ctx);
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
@@ -471,7 +476,7 @@ static void drain_one(e4_fcb* fcb, void* ctx) {
     ExReleaseResourceLite(&fcb->main);
 }
 
-/* everything to disk, the volume left clean; nothing is written after this */
+/* Writes everything to disk and marks the volume as clean. Nothing gets written after this. */
 static int leave_clean(e4_vcb* vcb) {
     e4_flush_volume(vcb, false);
     e4_vcb_set(vcb, VCB_READONLY);
@@ -486,11 +491,13 @@ static NTSTATUS lock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
     if (fo)
         FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_LOCK);
     purge_all(vcb, false);
-    /* a locked volume is consistent on disk (raw readers and writers come next) */
+    /* The disk has to be consistent while the volume is locked, as the holder can read and write
+     * it directly. */
     if (!(vcb->flags & VCB_READONLY))
         e4_flush_volume(vcb, true);
 
-    /* give Explorer/Defender a moment to close handles after FSRTL_VOLUME_LOCK */
+    /* Give programs such as Explorer and Defender some time to close their handles after
+     * FSRTL_VOLUME_LOCK. */
     for (int tries = 0;; tries++) {
         ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
         if (vcb->flags & VCB_LOCKED)
@@ -529,7 +536,7 @@ static NTSTATUS unlock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
     NTSTATUS Status = STATUS_NOT_LOCKED;
     KIRQL irql;
 
-    /* what was written to the volume behind the file system's back is for a new mount */
+    /* If the volume was written to directly, it has to be mounted again. */
     if ((vcb->flags & VCB_RAW) && (vcb->flags & VCB_LOCKED) && (!fo || vcb->locker == fo))
         e4_dismount(vcb);
 
@@ -551,13 +558,13 @@ static NTSTATUS unlock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
     return Status;
 }
 
-/* a locked volume's lock goes with the handle that took it */
+/* Closing the handle that locked a volume also unlocks it. */
 void e4_unlock_on_cleanup(e4_vcb* vcb, PFILE_OBJECT fo) {
     if ((vcb->flags & VCB_LOCKED) && vcb->locker == fo)
         unlock_volume(vcb, NULL);
 }
 
-/* frees a dismounted VCB that nothing uses any more */
+/* Frees a dismounted VCB that's no longer in use. */
 static void reap_vcb(e4_vcb* vcb) {
     PDEVICE_OBJECT target = vcb->target;
     bool free_vpb = false;
@@ -582,7 +589,8 @@ static void reap_vcb(e4_vcb* vcb) {
         IoAcquireVpbSpinLock(&irql);
         if (vpb->DeviceObject == vcb->vdo)
             vpb->DeviceObject = NULL;
-        /* a VPB swapped out of the real device is ours to free when nobody references it */
+        /* If we've replaced the device's VPB, it's up to us to free the old one once there are
+         * no references to it. */
         free_vpb = --vpb->ReferenceCount == 0 && vcb->own_vpb;
         IoReleaseVpbSpinLock(irql);
         if (free_vpb)
@@ -591,20 +599,21 @@ static void reap_vcb(e4_vcb* vcb) {
     free_vcb(vcb);
     InterlockedDecrement(&g_e4.mounted);
     LOG("volume freed\n");
-    /* A successful mount owns the reference the I/O manager took on the target device
-     * (IopMountVolume) before sending IRP_MN_MOUNT_VOLUME; it is released with the VCB, as
-     * NTFS and FAT do. Without this every mount left the device under us referenced for
-     * good, so its driver could never unload. */
+    /* Before sending IRP_MN_MOUNT_VOLUME, the I/O manager takes a reference to the target device
+     * (IopMountVolume). If mounting succeeds the filesystem has to drop this, which we do along
+     * with the VCB, like NTFS and FAT. If we didn't, the driver of the lower device could never
+     * be unloaded. */
     ObDereferenceObject(target);
 }
 
-/* whether a dismounted VCB has no users left: none can come any more then */
+/* Whether a dismounted VCB is no longer in use. After that nobody else can start using it. */
 static bool unused(e4_vcb* vcb) {
     bool idle = true;
     KIRQL irql;
 
     if (vcb->vpb) {
-        /* opens in progress and file objects reference the VPB, besides the VCB */
+        /* Apart from the VCB, the VPB has references from opens in progress and from file
+         * objects. */
         IoAcquireVpbSpinLock(&irql);
         idle = vcb->vpb->ReferenceCount <= 1;
         IoReleaseVpbSpinLock(irql);
@@ -636,7 +645,7 @@ bool e4_reap(void) {
 }
 
 void e4_vcb_release(e4_vcb* vcb) {
-    /* looked at first: the VCB may be freed as soon as the count drops */
+    /* Read this first, as the VCB can be freed as soon as we decrement the count. */
     bool dismounted = (vcb->flags & VCB_DISMOUNTED) != 0;
 
     if (InterlockedDecrement(&vcb->open_files) == 0 && dismounted)
@@ -662,8 +671,8 @@ e4_vcb* e4_vcb_next(e4_vcb* prev) {
     return next;
 }
 
-/* Takes the volume off its device: new opens mount anew, open files fail from now on. The
- * caller has the VCB referenced. */
+/* Dismounts a volume. After this a new open mounts it again, and any files that are still open
+ * return errors. The caller has to have a reference to the VCB. */
 NTSTATUS e4_dismount(e4_vcb* vcb) {
     PVPB vpb = vcb->vpb;
     KIRQL irql;
@@ -676,8 +685,8 @@ NTSTATUS e4_dismount(e4_vcb* vcb) {
 
     FsRtlNotifyCleanupAll(vcb->notify_sync, &vcb->notify_list);
     purge_all(vcb, true);
-    /* the volume is left clean now, while the device is surely there (the VCB itself may
-     * live on for a long time with files open; they can't change anything any more) */
+    /* Mark the volume as clean now, while the device is still there. The VCB can stay around for
+     * a long time if there are files open, but they can't change anything any more. */
     if (!(vcb->flags & VCB_READONLY)) {
         int err = leave_clean(vcb);
         if (err)
@@ -693,8 +702,8 @@ NTSTATUS e4_dismount(e4_vcb* vcb) {
     if (vcb->real->Vpb != vpb)
         vcb->own_vpb = true;
     else if (vpb->ReferenceCount > 1) {
-        /* files are open: give the device a fresh VPB, keep the old one for them.
-         * Preserve VPB_LOCKED so nothing remounts while the lock holder still owns it. */
+        /* There are files open, so give the device a new VPB and keep the old one for them. Copy
+         * VPB_LOCKED, so that nothing gets mounted while somebody has the volume locked. */
         PVPB fresh = vcb->spare_vpb;
 
         vcb->spare_vpb = NULL;
@@ -706,7 +715,7 @@ NTSTATUS e4_dismount(e4_vcb* vcb) {
         vcb->real->Vpb = fresh;
         vcb->own_vpb = true;
     } else {
-        /* nobody else uses it: it stays the device's */
+        /* nobody else is using it, so it stays with the device */
         if (!(vcb->flags & (VCB_LOCKED | VCB_POWER)))
             vpb->Flags &= ~VPB_LOCKED;
         vpb->DeviceObject = NULL;
@@ -727,9 +736,9 @@ NTSTATUS e4_dismount(e4_vcb* vcb) {
     return STATUS_SUCCESS;
 }
 
-/* Whether the volume's medium isn't there any more (looked at only if Windows has a doubt):
- * the volume is dismounted then, without a write. The caller has the VCB referenced and holds
- * no lock. */
+/* Whether the volume's medium is gone. This only checks if Windows asks us to. If it's gone, we
+ * dismount the volume without writing anything. The caller has to have a reference to the VCB,
+ * and can't hold any locks. */
 bool e4_medium_lost(e4_vcb* vcb) {
     e4_kdev* d = &vcb->kdev;
 
@@ -774,7 +783,7 @@ NTSTATUS e4_volume_fsctl(e4_vcb* vcb, PIRP Irp, ULONG code, bool* handled) {
             return STATUS_ACCESS_DENIED;
         FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_DISMOUNT);
         Status = e4_dismount(vcb);
-        /* tells the file system filters the dismount is over, as FAT does */
+        /* Like FAT, tell filesystem filters that the dismount has completed. */
         FsRtlDismountComplete(vcb->target, Status);
         if (!NT_SUCCESS(Status))
             FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_DISMOUNT_FAILED);
@@ -807,7 +816,7 @@ NTSTATUS e4_fs_control(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 }
 
 /* ------------------------------------------------------------------------
- * PnP on a mounted volume (the device under it is going away)
+ * PnP requests for a mounted volume, whose device is being removed
  * ------------------------------------------------------------------------ */
 
 static NTSTATUS pnp_done(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
@@ -842,9 +851,10 @@ static NTSTATUS fsd_pnp(e4_vcb* vcb, PIRP Irp) {
         Status = pass_down_sync(vcb, Irp);
         if (NT_SUCCESS(Status))
             e4_dismount(vcb);
-        /* Dismounted or not: if something else refuses the removal, only the device hears that it was cancelled,
-         * and a lock left on its VPB would keep the volume shut until it's plugged in again. Until it's decided
-         * the I/O manager lets nothing mount (VPB_REMOVE_PENDING). */
+        /* Unlock it whether it's been dismounted or not. If something else prevents the removal,
+         * only the device gets told that it was cancelled. A lock left on its VPB would make the
+         * volume inaccessible until it's plugged in again. Until this has been decided, the I/O
+         * manager doesn't allow any mounts (VPB_REMOVE_PENDING). */
         unlock_volume(vcb, NULL);
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return Status;
@@ -868,15 +878,15 @@ static NTSTATUS fsd_pnp(e4_vcb* vcb, PIRP Irp) {
 NTSTATUS e4_fsd_pnp(e4_vcb* vcb, PIRP Irp) {
     NTSTATUS Status;
 
-    /* dismounting may free the VCB: not before we're done with it */
+    /* Take a reference, as otherwise the dismount might free the VCB before we're done with it. */
     InterlockedIncrement(&vcb->open_files);
     Status = fsd_pnp(vcb, Irp);
     e4_vcb_release(vcb);
     return Status;
 }
 
-/* IRP_MJ_SHUTDOWN: every volume's cached data and metadata to disk, the volumes left
- * clean; nothing is written after this */
+/* IRP_MJ_SHUTDOWN. Writes all data and metadata of every volume to disk and marks them as clean.
+ * Nothing gets written after this. */
 void e4_shutdown_all(void) {
     e4_vcb* vcb;
 

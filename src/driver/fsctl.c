@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * IRP_MJ_FILE_SYSTEM_CONTROL from users: volume state (mount.c), reparse points,
- * allocated ranges, retrieval pointers, dirty state. */
+ * IRP_MJ_FILE_SYSTEM_CONTROL from programs: the volume's state (mount.c), reparse points,
+ * allocated ranges, retrieval pointers and the dirty state. */
 
 #include "winext4.h"
 #include "ondisk.h"
 
-/* how much of a caller's buffer one call fills: who gets "more data" asks again from there */
+/* maximum amount to return at once, after which the caller gets told that there's more data */
 #define MAX_RANGES_OUT (1u << 20)
 
-/* METHOD_NEITHER buffers are the caller's addresses */
+/* For METHOD_NEITHER, the buffers are at addresses supplied by the caller. */
 static NTSTATUS neither_in(PIRP Irp, void* user, ULONG len, void* copy) {
     NTSTATUS Status = STATUS_SUCCESS;
 
@@ -64,8 +64,9 @@ static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* 
     if (!out)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    /* written, but still without blocks (in ext2/3's block maps, and through a mapping): not
-     * holes for whoever copies only what this returns */
+    /* There can be data without blocks, for block maps or if it was written through a mapping.
+     * Don't report these as holes, as a program copying the file might only copy the ranges
+     * returned here. */
     if (!(vcb->flags & VCB_READONLY) && !fcb->base && fcb->alloc_valid_end < (uint64_t)fcb->header.FileSize.QuadPart) {
         Status = e4_flush_file(fcb);
         if (!NT_SUCCESS(Status)) {
@@ -80,7 +81,7 @@ static NTSTATUS allocated_ranges(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR* 
 
     e4_ilock_shared(in);
     if (fcb->base || e4_read_needs_core(in)) {
-        /* inline data, or a named stream: all of it is "allocated" */
+        /* For inline data and named streams, everything counts as allocated. */
         if (start < end) {
             out[0].FileOffset.QuadPart = (LONGLONG)start;
             out[0].Length.QuadPart = (LONGLONG)(end - start);
@@ -203,7 +204,7 @@ static NTSTATUS retrieval_pointers(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG_PTR
     return Status;
 }
 
-/* FSCTL_SET_ZERO_DATA: the range is freed (whole blocks) and zeroed (the rest) */
+/* FSCTL_SET_ZERO_DATA. Frees whole blocks in the range, and zeroes the rest. */
 static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     FILE_ZERO_DATA_INFORMATION* z = Irp->AssociatedIrp.SystemBuffer;
@@ -233,7 +234,7 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
     start = (uint64_t)z->FileOffset.QuadPart;
     end = min((uint64_t)z->BeyondFinalZero.QuadPart, size);
     if (start < end) {
-        /* the cache's copy of the range goes to disk and away first */
+        /* First write out the cached data in the range and purge it. */
         if (fcb->sop.DataSectionObject) {
             CcFlushCache(&fcb->sop, NULL, 0, &iosb);
             Status = iosb.Status;
@@ -272,11 +273,12 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
     return Status;
 }
 
-/* each entry's size: a multiple of 64, as the interface wants it */
+/* size of each entry, which has to be a multiple of 64 */
 #define STATISTICS_SIZE ((sizeof(FILESYSTEM_STATISTICS) + sizeof(FAT_STATISTICS) + 63) & ~63u)
 
-/* FSCTL_FILESYSTEM_GET_STATISTICS: an entry for each processor, as much of them as fits. There's no type for other file
- * systems than Microsoft's: FAT's has the shortest part of its own, which stays zero. */
+/* FSCTL_FILESYSTEM_GET_STATISTICS. Returns as many entries as fit, one for each processor. There
+ * are only types for Microsoft's own filesystems, so we use FAT, whose specific part is the
+ * shortest. We leave that as zeroes. */
 static NTSTATUS get_statistics(e4_vcb* vcb, void* out, ULONG room, ULONG_PTR* written) {
     ULONG entries = min(KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS), E4_STATISTICS), all = entries * STATISTICS_SIZE;
     uint8_t* list;
@@ -304,7 +306,8 @@ static NTSTATUS get_statistics(e4_vcb* vcb, void* out, ULONG room, ULONG_PTR* wr
     return room < all ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
 
-/* what changes a file, refused as a whole on a volume that is read-only. (A stream's handle does as well as the file's.) */
+/* Requests that change a file. These all fail if the volume is read-only. A handle to a stream
+ * works as well as one to the file. */
 static NTSTATUS change_by_fsctl(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG code) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     ULONG inlen = sl->Parameters.FileSystemControl.InputBufferLength;
@@ -320,7 +323,7 @@ static NTSTATUS change_by_fsctl(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG code) 
     if (code == FSCTL_SET_ZERO_DATA)
         return file->inode ? zero_data(fcb, Irp) : STATUS_INVALID_PARAMETER;
     if (code == FSCTL_SET_SPARSE) {
-        if (fcb->base)          /* (it has no holes, whatever it is called) */
+        if (fcb->base)          /* a stream never has any holes, whatever its attributes are */
             return STATUS_SUCCESS;
         if (fcb->is_dir || !fcb->inode || (inlen && (inlen < sizeof(FILE_SET_SPARSE_BUFFER) || !buf)))
             return STATUS_INVALID_PARAMETER;
@@ -339,7 +342,7 @@ static NTSTATUS change_by_fsctl(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG code) 
     else if (code == FSCTL_DELETE_REPARSE_POINT)
         Status = e4_delete_reparse(file, ccb, buf, inlen);
     else {
-        /* every ext4 file can have holes: only whether it's called so is kept */
+        /* Any file can have holes on ext4, so we only need to store the attribute. */
         Status = e4_keep_sparse(file, ccb && ccb->dot_name, sparse);
         if (NT_SUCCESS(Status))
             file->sparse = sparse;
@@ -379,7 +382,7 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
         Status = allocated_ranges(vcb, fcb, Irp, &info);
         break;
     case FSCTL_GET_RETRIEVAL_POINTERS:
-        if (fcb->base)  /* (a small file's data has no clusters on NTFS either) */
+        if (fcb->base)  /* on NTFS, the data of small files doesn't have clusters either */
             return e4_complete(Irp, STATUS_END_OF_FILE, 0);
         if (!fcb->inode)
             return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);

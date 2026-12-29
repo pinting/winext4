@@ -17,7 +17,8 @@ set "INSTALL_DIR=%SystemDrive%\opt\bin"
 
 echo Uninstalling WinExt4 driver...
 if exist "%INSTALL_DIR%\winext4.inf" (
-    rem no quotes around the path: with them InstallHinfSection does nothing, and says so nowhere
+    rem Don't put quotes around the path. InstallHinfSection would then do nothing, without giving
+    rem an error.
     rundll32.exe setupapi.dll,InstallHinfSection DefaultUninstall.NTamd64 128 %INSTALL_DIR%\winext4.inf
 ) else (
     sc delete winext4 >nul 2>&1
@@ -44,5 +45,6 @@ if /I not "%~f0"=="%INSTALL_DIR%\uninstall-winext4.bat" (
     if exist "%INSTALL_DIR%\uninstall-winext4.bat" del /F /Q "%INSTALL_DIR%\uninstall-winext4.bat" >nul 2>&1
     exit /b 0
 )
-rem the installed copy deletes itself: the goto ends the batch file, the line is already read
+rem The installed copy deletes itself. The goto ends the batch file, and the rest of the line has
+rem already been read.
 (goto) 2>nul & del /F /Q "%~f0" & ver >nul

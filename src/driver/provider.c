@@ -1,24 +1,27 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The volume provider. Windows gives no drive letter to partitions it doesn't know (MBR
- * type 0x83, GPT "Linux filesystem": hidden volumes) and no volume at all to a fixed
- * disk without a partition table. For those holding ext4, the provider creates a volume
- * device \Device\WinExt4Volume<n> on top, announces it to the mount manager (unique ID
- * "WINEXT4:" + the ext4 UUID, so the letter is remembered) and asks for a drive letter;
- * the file system then mounts on it like on any volume.
+ * The volume provider. Windows doesn't give drive letters to partitions of a type that it
+ * doesn't know (MBR type 0x83 or GPT "Linux filesystem"), and creates hidden volumes for them.
+ * For a fixed disk without a partition table it doesn't create a volume at all.
  *
- * The device underneath is opened exclusively (RAW gets mounted there), so nothing else
- * can write under the file system. Safe removal of the disk dismounts cleanly or is
- * vetoed while files are open; surprise removal fails everything and tears down.
+ * If one of these contains an ext4 filesystem, we create a volume device
+ * \Device\WinExt4Volume<n> on top of it, tell the mount manager about it and ask for a drive
+ * letter. The filesystem then gets mounted on this as on any other volume. The unique ID is
+ * "WINEXT4:" plus the ext4 UUID, so that the letter can be remembered.
  *
- * Adapted from WinLUKS' volume.c (same author, LGPL-2.1-or-later). */
+ * We open the lower device exclusively, which causes RAW to be mounted there, so nothing else
+ * can write to it underneath the filesystem. If the disk is safely removed, we dismount cleanly,
+ * or refuse if there are open files. After a surprise removal all I/O fails and the volume
+ * device gets deleted.
+ *
+ * Adapted from volume.c in WinLUKS (same author, LGPL-2.1-or-later). */
 
 #include "winext4.h"
 #include <initguid.h>
 #include <wdmguid.h>
 
-/* defined here: ntddstor.h, already included, only declares them */
+/* Define this here, as ntddstor.h has already been included and only declares it. */
 DEFINE_GUID(E4_GUID_DEVINTERFACE_DISK, 0x53f56307L, 0xb6bf, 0x11d0, 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b);
 DEFINE_GUID(E4_GUID_DEVINTERFACE_HIDDEN_VOLUME, 0x7f108a28L, 0x9833, 0x4b3b, 0xb7, 0x80, 0x2c, 0x6b, 0x5f, 0xa5, 0xc0, 0x62);
 
@@ -65,11 +68,11 @@ static NTSTATUS mountmgr_arrival(e4_voldev* vd) {
 /* ------------------------------------------------------------------------
  * Drive letters
  *
- * The mount manager keeps a volume's letter in its database (by unique ID) only while the
- * volume is there: deleting the points at teardown deletes the database entries too. So
- * WinExt4 remembers letters itself, by ext4 UUID, in Parameters\DriveLetters (value: the
- * UUID, data: "X" or "" for a volume whose letter was removed), updated whenever a volume
- * gets a letter and when it goes away (a letter changed in Disk Management sticks).
+ * The mount manager stores a volume's letter in its database by unique ID, but only for as long
+ * as the volume exists, as removing its mount points also removes the database entries. So we
+ * remember letters ourselves in Parameters\DriveLetters, with the ext4 UUID as the value's name.
+ * The data is "X", or "" if the user has removed the letter. We update this when a volume gets a
+ * letter and when it goes away, so that changes made in Disk Management are kept.
  * ------------------------------------------------------------------------ */
 
 static void uuid_text(const uint8_t* u, WCHAR* out) {
@@ -104,7 +107,8 @@ static NTSTATUS letters_key(HANDLE* h) {
     return Status;
 }
 
-/* the remembered letter: false if there is none; *letter 0 for "no letter" */
+/* Looks up the remembered letter. Returns false if there isn't one. *letter is set to 0 if the
+ * volume isn't supposed to have a letter. */
 static bool remembered_letter(e4_voldev* vd, WCHAR* letter) {
     WCHAR name[40];
     UNICODE_STRING us;
@@ -143,7 +147,7 @@ static void remember_letter(e4_voldev* vd, WCHAR letter) {
     ZwClose(h);
 }
 
-/* the drive letter among mount points (0: none) */
+/* Returns the drive letter from a list of mount points, or 0 if there isn't one. */
 static WCHAR letter_of(const MOUNTMGR_MOUNT_POINTS* mps, ULONG len) {
     static const WCHAR dos[] = L"\\DosDevices\\";
 
@@ -161,8 +165,8 @@ static WCHAR letter_of(const MOUNTMGR_MOUNT_POINTS* mps, ULONG len) {
     return 0;
 }
 
-/* IOCTL_MOUNTMGR_QUERY_POINTS or _DELETE_POINTS for the volume device; *letter gets the
- * drive letter among the points */
+/* Sends IOCTL_MOUNTMGR_QUERY_POINTS or IOCTL_MOUNTMGR_DELETE_POINTS for the volume device.
+ * *letter is set to the drive letter among its mount points. */
 static NTSTATUS mountmgr_points(e4_voldev* vd, ULONG code, WCHAR* letter) {
     ULONG inlen = sizeof(MOUNTMGR_MOUNT_POINT) + vd->devname.Length;
     ULONG outlen = 4096;
@@ -223,8 +227,9 @@ static NTSTATUS mountmgr_create_letter(e4_voldev* vd, WCHAR letter) {
     return Status;
 }
 
-/* a drive letter: the one the mount manager restored, the one we remember, or the next
- * free one (unless automount is off or the volume's letter was removed) */
+/* Assigns a drive letter. This is the one restored by the mount manager, the one that we've
+ * remembered, or the next free one. If automount is off or the user has removed the letter, we
+ * don't assign one. */
 static void mountmgr_letter(e4_voldev* vd) {
     MOUNTMGR_QUERY_AUTO_MOUNT am;
     MOUNTMGR_DRIVE_LETTER_INFORMATION dli;
@@ -275,7 +280,7 @@ static void mountmgr_letter(e4_voldev* vd) {
 }
 
 /* ------------------------------------------------------------------------
- * The device list
+ * The list of devices
  * ------------------------------------------------------------------------ */
 
 bool e4_is_lower_of_voldev(PDEVICE_OBJECT dev) {
@@ -295,15 +300,15 @@ bool e4_is_lower_of_voldev(PDEVICE_OBJECT dev) {
 }
 
 /* ------------------------------------------------------------------------
- * Work items (PnP callbacks can't do everything themselves)
+ * Work items, for things that can't be done from within a PnP callback
  * ------------------------------------------------------------------------ */
 
 typedef struct {
     PIO_WORKITEM item;
-    e4_voldev* vd;          /* teardown / unregister */
+    e4_voldev* vd;          /* for teardown and unregistering */
     bool teardown, unregister;
     PVOID notify;
-    UNICODE_STRING path;    /* arrival */
+    UNICODE_STRING path;    /* for new devices */
     bool is_disk;
 } e4_work;
 
@@ -348,7 +353,8 @@ static e4_work* alloc_work(void) {
     return w;
 }
 
-/* the volume's preallocated work item: removal paths can't fail for want of memory */
+/* Uses the work item that was allocated along with the volume, so that a removal can't fail
+ * because of memory. */
 static bool queue_vd_work(e4_voldev* vd, bool td, bool unregister, PVOID notify) {
     e4_work* w = InterlockedExchangePointer((PVOID*)&vd->work, NULL);
 
@@ -366,12 +372,13 @@ static bool queue_vd_work(e4_voldev* vd, bool td, bool unregister, PVOID notify)
 }
 
 /* ------------------------------------------------------------------------
- * PnP on the device underneath
+ * PnP notifications from the lower device
  * ------------------------------------------------------------------------ */
 
-/* What became of the removal this volume was closed for (teardown left vd->query). If something
- * else on the disk wouldn't let go (a file open on another partition), the volume comes back: the
- * disk stays, and nothing would announce it again. */
+/* Called when we know whether the removal that we closed this volume for has gone ahead
+ * (teardown left vd->query). If something else prevented it, such as an open file on another
+ * partition, open the volume again. The disk is staying, so there won't be another notification
+ * for it. */
 static bool removal_decided(e4_voldev* vd, bool cancelled, bool complete) {
     e4_work* w;
 
@@ -405,7 +412,7 @@ static NTSTATUS __stdcall target_callback(PVOID NotificationStructure, PVOID Con
         }
     } else if (removal_decided(vd, IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_CANCELLED) != 0,
                                IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE) != 0)) {
-        /* (the volume was closed already) */
+        /* we've already closed the volume */
     } else if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE)) {
         if (InterlockedCompareExchange(&vd->teardown_started, 0, 0))
             return STATUS_SUCCESS;
@@ -426,7 +433,7 @@ static NTSTATUS __stdcall target_callback(PVOID NotificationStructure, PVOID Con
  * Teardown
  * ------------------------------------------------------------------------ */
 
-/* dismounts whatever is mounted on the volume device; *h keeps it locked until deletion */
+/* Dismounts whatever is mounted on the volume device. *h keeps it locked until it's deleted. */
 static NTSTATUS dismount_fs(e4_voldev* vd, bool force, HANDLE* h) {
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
@@ -440,7 +447,7 @@ static NTSTATUS dismount_fs(e4_voldev* vd, bool force, HANDLE* h) {
     vpb = vd->devobj->Vpb;
     mounted = vpb && (vpb->Flags & VPB_MOUNTED);
     if (!mounted && vpb)
-        vpb->Flags |= VPB_LOCKED;      /* nothing may mount from now on */
+        vpb->Flags |= VPB_LOCKED;      /* this prevents any further mounts */
     IoReleaseVpbSpinLock(irql);
     if (!mounted)
         return STATUS_SUCCESS;
@@ -482,12 +489,13 @@ static NTSTATUS dismount_fs(e4_voldev* vd, bool force, HANDLE* h) {
     return STATUS_SUCCESS;
 }
 
-/* Nothing mounts on the volume any more (or may again: the close didn't go ahead). What PnP
- * does to the volume of a device that is being removed; a file system that dismounts keeps it.
- * VPB_LOCKED alone leaves gaps: it can be set only once the dismount is over, and a mount that
- * follows a failed verification (IoVerifyVolume: the RAW file system takes any device) doesn't
- * look at it. A mount on a device that is deleted keeps it for good, and Windows crashes when
- * it shuts down (PopFlushVolumes finds the device in its list of volumes). */
+/* Prevents mounts on the volume, or allows them again if it's not being closed after all. PnP
+ * does the same to volumes on a device that's being removed, and dismounting doesn't clear it.
+ *
+ * VPB_LOCKED isn't enough for this. It can only be set once the dismount is over, and a mount
+ * following a failed verification doesn't check it (IoVerifyVolume, where RAW accepts any
+ * device). If something is mounted on a device when it's deleted, the device never goes away.
+ * Windows then crashes when shutting down, as PopFlushVolumes finds it in the list of volumes. */
 static void forbid_mounts(PDEVICE_OBJECT devobj, bool forbid) {
     KIRQL irql;
 
@@ -501,10 +509,11 @@ static void forbid_mounts(PDEVICE_OBJECT devobj, bool forbid) {
     IoReleaseVpbSpinLock(irql);
 }
 
-/* The last thing before the device is deleted: nothing is mounted on it, unless the file
- * system won't let go, and nothing will be. The I/O manager mounts and verifies with the
- * DeviceLock held: waits out the one that does so now, and keeps others away until the device
- * is deleted (end_mounts_done). *h: the handle of the dismount. Returns whether it has the lock. */
+/* This is the last step before deleting the device. Afterwards nothing is mounted on it, unless
+ * the filesystem has refused to dismount, and nothing can be. The I/O manager holds the
+ * DeviceLock while mounting and verifying. By taking it, we wait for anybody doing so at the
+ * moment, and keep others out until the device has been deleted (end_mounts_done). *h is the
+ * handle from the dismount. Returns true if we've got the lock. */
 static bool end_mounts(e4_voldev* vd, HANDLE* h) {
     PDEVICE_OBJECT devobj = vd->devobj;
 
@@ -514,7 +523,8 @@ static bool end_mounts(e4_voldev* vd, HANDLE* h) {
         HANDLE again;
         KIRQL irql;
 
-        timeout.QuadPart = -10LL * 10000000;    /* (it can't be held that long: nothing reaches the disk) */
+        /* nothing can legitimately hold it for this long, as there's no way to reach the disk */
+        timeout.QuadPart = -10LL * 10000000;
         KeEnterCriticalRegion();
         locked = KeWaitForSingleObject(&devobj->DeviceLock, Executive, KernelMode, FALSE, &timeout) == STATUS_SUCCESS;
 
@@ -567,9 +577,9 @@ static void free_resources(e4_voldev* vd) {
     vd->lower_path.Buffer = NULL;
 }
 
-/* force: dismount even with open files. device_gone: the device underneath is gone.
- * in_pnp_callback: called from our own notification callback, which can't unregister
- * itself. */
+/* Removes the volume device. force means to dismount even if there are open files. device_gone
+ * means that the lower device no longer exists. in_pnp_callback means that we've been called by
+ * our own notification callback, and so can't unregister it. */
 static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pnp_callback) {
     WCHAR letter = 0;
     PDEVICE_OBJECT devobj = vd->devobj;
@@ -613,7 +623,7 @@ static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pn
     if (!NT_SUCCESS(Status))
         LOG("volume %lu: IOCTL_MOUNTMGR_DELETE_POINTS returned %08lx\n", vd->number, Status);
     else if (vd->lettered)
-        remember_letter(vd, letter);    /* what it had: a letter changed or removed meanwhile sticks */
+        remember_letter(vd, letter);    /* remember the letter that it had, in case it was changed or removed */
 
     ExWaitForRundownProtectionRelease(&vd->rundown);
     locked = end_mounts(vd, &dh);
@@ -632,7 +642,8 @@ static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pn
 
     if (notify) {
         if (in_pnp_callback) {
-            /* registered until it's known whether the device really goes (removal_decided) */
+            /* Stay registered until we know whether the device is really going away, see
+             * removal_decided. */
             e4_work* w = InterlockedExchangePointer((PVOID*)&vd->work, NULL);
 
             if (w) {
@@ -656,11 +667,11 @@ static NTSTATUS teardown(e4_voldev* vd, bool force, bool device_gone, bool in_pn
 }
 
 /* ------------------------------------------------------------------------
- * Arrival: probe, then a volume device
+ * New devices: check what's on them, and create a volume device if necessary
  * ------------------------------------------------------------------------ */
 
-/* makes the device underneath ours alone (see WinLUKS' lock_lower: an exclusive open,
- * not FSCTL_LOCK_VOLUME, which deadlocks during a safe removal) */
+/* Gets exclusive access to the lower device. This opens it exclusively rather than using
+ * FSCTL_LOCK_VOLUME, which causes deadlocks during a safe removal. See lock_lower in WinLUKS. */
 static NTSTATUS lock_lower(e4_voldev* vd) {
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
@@ -719,7 +730,7 @@ static void format_devname(ULONG number, WCHAR* buf, PUNICODE_STRING us) {
     us->MaximumLength = E4_MAX_DEVNAME * sizeof(WCHAR);
 }
 
-/* a device that may hold a volume of ours */
+/* A device that might contain an ext4 volume. */
 typedef struct {
     PUNICODE_STRING path;
     PFILE_OBJECT fo;
@@ -729,12 +740,12 @@ typedef struct {
     struct e4_probe probe;
 } candidate;
 
-/* disks that have just arrived */
+/* Whether this status means that a new disk isn't ready yet. */
 static bool is_getting_ready(NTSTATUS Status) {
     return Status == STATUS_DEVICE_NOT_READY || Status == STATUS_VERIFY_REQUIRED || Status == STATUS_NO_MEDIA_IN_DEVICE;
 }
 
-/* directly: nothing gets mounted for it */
+/* Opens it directly, so that this doesn't cause anything to be mounted. */
 static bool open_candidate(candidate* c) {
     NTSTATUS Status;
 
@@ -751,8 +762,8 @@ static bool open_candidate(candidate* c) {
     return false;
 }
 
-/* Of whole disks, only fixed ones without a partition table are looked at (removable media without one get a volume
- * from Windows) */
+/* For whole disks, we only want fixed ones without a partition table. Windows creates a volume
+ * by itself for removable media without one. */
 static bool is_unpartitioned(candidate* c) {
     DRIVE_LAYOUT_INFORMATION_EX* dl;
     ULONG dllen = 4096;
@@ -766,7 +777,7 @@ static bool is_unpartitioned(candidate* c) {
         return false;
     if (NT_SUCCESS(e4_dev_ioctl(c->dev, c->fo, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, dl, dllen, &ret))) {
         parts = dl->PartitionStyle == PARTITION_STYLE_GPT;
-        /* an MBR without partitions is as good as none */
+        /* an MBR without any partitions counts as not having one */
         for (ULONG i = 0; dl->PartitionStyle == PARTITION_STYLE_MBR && i < dl->PartitionCount; i++)
             if (dl->PartitionEntry[i].Mbr.PartitionType != PARTITION_ENTRY_UNUSED)
                 parts = true;
@@ -800,7 +811,7 @@ static bool read_dimensions(candidate* c) {
     return gli.Length.QuadPart >= 65536;
 }
 
-/* whether there's an ext4 on it that we may mount */
+/* Whether it contains an ext4 filesystem that we're allowed to mount. */
 static bool has_our_volume(candidate* c) {
     e4_kdev kd = { .target = c->dev, .fo = c->fo, .sector = c->sector, .override_verify = TRUE };
     int err;
@@ -823,7 +834,8 @@ static bool has_our_volume(candidate* c) {
     return false;
 }
 
-/* the volume device for it, which nobody knows of yet; the candidate's file object is its own then */
+/* Creates the volume device, without telling anybody about it yet. On success this takes over
+ * the candidate's file object. */
 static e4_voldev* create_voldev(candidate* c, bool is_disk) {
     ULONG number = (ULONG)InterlockedIncrement(&g_e4.next_voldev);
     WCHAR devname_buf[E4_MAX_DEVNAME];
@@ -872,7 +884,8 @@ static e4_voldev* create_voldev(candidate* c, bool is_disk) {
     return NULL;
 }
 
-/* vd gets on the list, unless there's a volume for the same device or with the same UUID. *dying: but that one is going */
+/* Adds vd to the list, unless there's already a volume with the same device or UUID. *dying is
+ * set if that one is about to go away. */
 static NTSTATUS try_enlist(e4_voldev* vd, bool* dying) {
     NTSTATUS Status = STATUS_SUCCESS;
 
@@ -894,13 +907,14 @@ static NTSTATUS try_enlist(e4_voldev* vd, bool* dying) {
     return Status;
 }
 
-/* The device underneath becomes vd's alone. vd is on the list before the exclusive open: that open mounts, and the file
- * system must see the device as taken. */
+/* Gets exclusive access to the lower device. vd has to be in the list before this, as opening it
+ * causes a mount, and the filesystem has to know that we're using the device. */
 static bool claim_device(e4_voldev* vd) {
     NTSTATUS Status;
     bool dying;
 
-    /* (a volume that is being torn down is waited for: the disk was unplugged and plugged in again quickly) */
+    /* if an old volume is still being removed, wait for it, as somebody might have unplugged the
+     * disk and plugged it back in quickly */
     for (int tries = 0;; tries++) {
         Status = try_enlist(vd, &dying);
         if (NT_SUCCESS(Status) || !dying || tries == 60)
@@ -936,7 +950,8 @@ static void start_voldev(e4_voldev* vd) {
     InterlockedIncrement(&g_e4.volume_devices);
 }
 
-/* the mount manager hears of the volume, and we of what happens to the device underneath */
+/* Tells the mount manager about the volume, and registers for notifications about the lower
+ * device. */
 static NTSTATUS announce_voldev(e4_voldev* vd) {
     NTSTATUS Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, vd->lower_fo, g_e4.drvobj,
                                                      target_callback, vd, &vd->pnp_notify);
@@ -947,7 +962,8 @@ static NTSTATUS announce_voldev(e4_voldev* vd) {
         return Status;
     }
     if (vd->state == VD_DEAD) {
-        /* gone before vd->pnp_notify was set: its teardown may not have seen it */
+        /* The device went away before vd->pnp_notify was set, so its teardown might not have
+         * seen that. */
         PVOID notify = InterlockedExchangePointer(&vd->pnp_notify, NULL);
         if (notify)
             IoUnregisterPlugPlayNotificationEx(notify);
@@ -976,7 +992,8 @@ static void add_volume(candidate* c, bool is_disk) {
         return;
     }
     start_voldev(vd);
-    /* from here on the device underneath may go, and its teardown with it: vd stays */
+    /* The lower device can go away from here on, which causes a teardown. Take a reference so
+     * that vd stays valid. */
     ObReferenceObject(devobj);
     if (NT_SUCCESS(announce_voldev(vd))) {
         LOG("volume %lu: ext4 \"%s\" on %wZ (%llu bytes, %lu-byte sectors%s)\n", vd->number, c->probe.label, c->path,
@@ -1061,7 +1078,7 @@ static NTSTATUS fwd_complete(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
     return STATUS_CONTINUE_COMPLETION;
 }
 
-/* passes the IRP to the device underneath */
+/* Passes the IRP on to the lower device. */
 static NTSTATUS forward(e4_voldev* vd, PIRP Irp) {
     if (!ExAcquireRundownProtection(&vd->rundown))
         return e4_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
@@ -1085,8 +1102,9 @@ static NTSTATUS rw(e4_voldev* vd, PIRP Irp, bool write) {
     return forward(vd, Irp);
 }
 
-/* len bytes for the mount manager: a structure of size fixed whose variable part begins at offset, after its length
- * (a USHORT, the first field of all of them) */
+/* Returns data to the mount manager. All of its structures begin with the length as a USHORT,
+ * and have a variable part beginning at offset. len is the length of that, and fixed is the size
+ * of the structure. */
 static NTSTATUS answer_mountdev(PIRP Irp, const void* data, USHORT len, ULONG fixed, ULONG offset) {
     ULONG room = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength;
     uint8_t* out = Irp->AssociatedIrp.SystemBuffer;
@@ -1100,7 +1118,7 @@ static NTSTATUS answer_mountdev(PIRP Irp, const void* data, USHORT len, ULONG fi
     return e4_complete(Irp, STATUS_SUCCESS, offset + len);
 }
 
-/* (a structure with gaps between its fields is to be zeroed first: the caller sees those, too) */
+/* If the structure has any padding the caller needs to zero it first, as it gets copied as well. */
 static NTSTATUS answer_ioctl(PIRP Irp, const void* data, ULONG len) {
     if (IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength < len)
         return e4_complete(Irp, STATUS_BUFFER_TOO_SMALL, 0);
@@ -1108,7 +1126,7 @@ static NTSTATUS answer_ioctl(PIRP Irp, const void* data, ULONG len) {
     return e4_complete(Irp, STATUS_SUCCESS, len);
 }
 
-/* what the mount manager asks; false: it's none of that */
+/* Handles requests from the mount manager. Returns false if this isn't one. */
 static bool mountdev_ioctl(e4_voldev* vd, PIRP Irp, ULONG code, NTSTATUS* Status) {
     switch (code) {
     case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME:
@@ -1171,7 +1189,7 @@ static NTSTATUS vd_ioctl(e4_voldev* vd, PIRP Irp) {
     case IOCTL_DISK_CHECK_VERIFY:
     case IOCTL_STORAGE_CHECK_VERIFY:
     case IOCTL_STORAGE_CHECK_VERIFY2:
-        /* (who has no room for the number of media changes doesn't ask for it) */
+        /* If there isn't enough room for the media change count, the caller doesn't want it. */
         if (IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(changes))
             return answer_ioctl(Irp, &changes, sizeof(changes));
         return e4_complete(Irp, STATUS_SUCCESS, 0);
@@ -1195,20 +1213,22 @@ static NTSTATUS vd_ioctl(e4_voldev* vd, PIRP Irp) {
     case IOCTL_DISK_SET_DRIVE_LAYOUT_EX:
     case IOCTL_DISK_CREATE_DISK:
     case IOCTL_DISK_DELETE_DRIVE_LAYOUT:
-        /* a volume, not a disk with partitions */
+        /* this is a volume rather than a disk with partitions */
         return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
-    /* the rest (geometry, storage properties, extents, device number, ...) is the
-     * device underneath's business */
+    /* Pass on everything else to the lower device, including geometry, storage properties,
+     * extents and the device number. */
     return forward(vd, Irp);
 }
 
-/* IRP_MN_QUERY_DEVICE_RELATIONS / TargetDeviceRelation: we aren't a PnP device, so we
- * name the PDO underneath; handle notifications (Explorer) and the file system's volume
- * events go there (see WinLUKS' io.c). Only for a file: attaching a virtual disk (VHDX) kept
- * on our volume, Windows' vhdmp.sys asks without one and never gives the reference back. Here
- * that would be the disk itself, whose driver then couldn't unload after the disk's removal:
- * no NVMe disk started again until the next boot. */
+/* Handles IRP_MN_QUERY_DEVICE_RELATIONS for TargetDeviceRelation. As we're not a PnP device we
+ * return the PDO below us. This receives notifications for handles (used by Explorer) and the
+ * filesystem's volume events, see io.c in WinLUKS.
+ *
+ * We only do this if there's a file object. When attaching a virtual disk stored on our volume,
+ * vhdmp.sys asks without one and never drops the reference that it gets. In our case this would
+ * be a reference to the actual disk, whose driver then couldn't be unloaded after the disk is
+ * removed. No NVMe disk would start again until the next reboot. */
 static NTSTATUS query_target_relation(e4_voldev* vd, PIRP Irp) {
     PDEVICE_OBJECT top;
     PIRP Irp2;
@@ -1256,10 +1276,11 @@ NTSTATUS e4_voldev_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
     switch (sl->MajorFunction) {
     case IRP_MJ_CREATE:
-        /* Direct opens only: a name (or an open relative to a direct handle) belongs to a
-         * mounted file system; one that reaches us bypassed it. Allowed in every state:
-         * during teardown the mount manager must still open us to find our points (and
-         * nothing mounts any more: the VPB is locked; reads and writes fail). */
+        /* Only allow the device itself to be opened. A name, or an open relative to one of these
+         * handles, belongs to a mounted filesystem, and has bypassed it if it gets here. This
+         * has to work in any state, as the mount manager opens us during teardown to find our
+         * mount points. Nothing can be mounted at that point as the VPB is locked, and reads and
+         * writes fail. */
         if (sl->FileObject && (sl->FileObject->FileName.Length || sl->FileObject->RelatedFileObject))
             return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
         return e4_complete(Irp, STATUS_SUCCESS, FILE_OPENED);

@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * IRP_MJ_DIRECTORY_CONTROL: enumeration (every information class Windows uses) and
- * change notification. The enumeration position is the core's readdir cookie, kept in
- * the CCB; patterns match case-insensitively, like on NTFS. */
+ * IRP_MJ_DIRECTORY_CONTROL: directory listings, in all of the information classes that Windows
+ * uses, and change notifications. The position in a listing is a readdir cookie from the core,
+ * which we store in the CCB. As on NTFS, patterns are case-insensitive. */
 
 #include "winext4.h"
 #include "ondisk.h"
 
 #define MAX_NAME_UNITS 256
 
-/* symlinks in one answer: with more of them it ends */
+/* maximum number of symlinks to return at once */
 #define MAX_LINKS 64
 
 struct fill_ctx {
@@ -21,19 +21,22 @@ struct fill_ctx {
     uint8_t* buf;
     ULONG len;
     ULONG used;             /* end of the last entry */
-    ULONG last;             /* offset of the last entry (for NextEntryOffset) */
+    ULONG last;             /* offset of the last entry, for NextEntryOffset */
     ULONG count;
     bool single;
     bool skip_dots;
-    bool stopped;           /* fill stopped the walk (buffer full, single entry): not the end */
+    /* set if fill stopped because the buffer was full or only one entry was wanted, rather than
+     * because of the end */
+    bool stopped;
     NTSTATUS status;
-    NTSTATUS fault;         /* an exception caught in fill (the walk stopped there) */
-    WCHAR* name;            /* MAX_NAME_UNITS */
-    UNICODE_STRING upat;    /* upcased pattern */
+    NTSTATUS fault;         /* exception caught in fill, which ended the listing */
+    WCHAR* name;            /* MAX_NAME_UNITS characters */
+    UNICODE_STRING upat;    /* pattern in uppercase */
     struct {
         uint32_t ino;
-        ULONG at;           /* the entry */
-    } links[MAX_LINKS];     /* symlinks: whether they lead to folders is found out when no lock is held any more */
+        ULONG at;           /* offset of the entry */
+    /* symlinks, for which we find out whether they lead to directories after releasing all locks */
+    } links[MAX_LINKS];
     ULONG link_count;
 };
 
@@ -51,7 +54,7 @@ static ULONG fixed_size(FILE_INFORMATION_CLASS cls) {
     }
 }
 
-/* what is told of an entry; of the name alone if only names are asked for */
+/* Information about an entry, which is just the name if only names are wanted. */
 struct entry {
     uint32_t ino;
     UNICODE_STRING name;
@@ -64,7 +67,8 @@ struct entry {
 
 static bool wants_ea_size(FILE_INFORMATION_CLASS cls) { return cls != FileNamesInformation && cls != FileDirectoryInformation; }
 
-/* the attributes of the folder's own inode, or of another one. SKIP: the entry is damaged */
+/* Gets an entry's attributes, either from the directory's own inode or another one. Returns SKIP
+ * if the entry is damaged. */
 #define SKIP 1
 
 static int read_attributes(struct fill_ctx* c, struct entry* e, bool is_parent) {
@@ -79,23 +83,23 @@ static int read_attributes(struct fill_ctx* c, struct entry* e, bool is_parent) 
             e->ea_size = e4_ea_size_inode(c->dir->inode, e->a.encrypted, true);
         return 0;
     }
-    /* a cached inode without xattrs (the usual case) needs no reference */
+    /* Usually the inode is cached and has no xattrs, in which case we don't need a reference. */
     if (!e4_cached_attr(c->vcb->fs, e->ino, &e->a, &open, &xattrs) ||
         (xattrs && want_ea && !e->a.encrypted && !e4_reparse_tag(&e->a))) {
         err = e4_iget(c->vcb->fs, e->ino, &in);
         if (err == E4_ERR_NOMEM)
-            return err; /* (the next call starts with this entry) */
+            return err; /* the next call starts with this entry */
         if (err) {
-            /* leave it out rather than fail the listing */
+            /* Leave it out rather than fail the whole listing. */
             WARN("directory %u: entry %u: %s\n", c->dir->ino, e->ino, e4_strerror(err));
             return SKIP;
         }
         e4_getattr(in, &e->a);
         open = e4_open_sizes(in);
         if (want_ea && !e4_reparse_tag(&e->a)) {
-            /* waiting for a child's lock is fine (whoever has it doesn't wait for its
-             * directory's), for the parent's it isn't: a removal of this directory
-             * has it and waits for ours */
+            /* We can wait for a child's lock, as nobody holding that waits for its directory's.
+             * We can't do that for the parent, as anybody removing this directory holds the
+             * parent's lock while waiting for ours. */
             if (e->ino > c->dir->ino && !is_parent)
                 e->ea_size = e4_ea_size_inode(in, e->a.encrypted, false);
             else if (e4_ilock_tryshared(in)) {
@@ -112,8 +116,8 @@ static int read_attributes(struct fill_ctx* c, struct entry* e, bool is_parent) 
     return 0;
 }
 
-/* All classes but the names' begin like FILE_DIRECTORY_INFORMATION, and all end with the name, of which there's room for
- * name_bytes. */
+/* Apart from the classes with only names, all of them begin like FILE_DIRECTORY_INFORMATION. All
+ * of them end with the name, for which there are name_bytes. */
 static void write_entry(FILE_INFORMATION_CLASS cls, uint8_t* out, const struct entry* e, ULONG name_bytes) {
     ULONG ea_or_tag = e->tag ? e->tag : e->ea_size, fixed = fixed_size(cls);
     FILE_DIRECTORY_INFORMATION* d = (void*)out;
@@ -168,25 +172,26 @@ static void write_entry(FILE_INFORMATION_CLASS cls, uint8_t* out, const struct e
     RtlCopyMemory(out + fixed, e->name.Buffer, name_bytes);
 }
 
-/* the entry goes behind those that are there already; 1: the answer ends before it, or with it */
+/* Appends an entry to the buffer. Returns 1 if the listing has to end, with or without this
+ * entry. */
 static int append_entry(struct fill_ctx* c, const struct entry* e) {
     ULONG fixed = fixed_size(c->cls), start = c->count ? (c->used + 7) & ~7UL : 0, name_bytes = e->name.Length;
     bool leads_somewhere = e->tag == IO_REPARSE_TAG_SYMLINK && !e->a.reparse && !e4_is_folder_link(&e->a);
 
     if (leads_somewhere && c->link_count == MAX_LINKS)
-        return 1;       /* next time */
+        return 1;       /* return it next time */
     if (start > c->len || c->len - start < fixed + name_bytes) {
         if (c->count)
-            return 1;   /* next time */
+            return 1;   /* return it next time */
         c->status = STATUS_BUFFER_OVERFLOW;
         if (c->len < fixed)
             return 1;
-        /* the first entry doesn't fit whole: as much of the name as fits */
+        /* If the first entry doesn't fit, return as much of its name as possible. */
         name_bytes = (c->len - fixed) & ~1UL;
     }
     write_entry(c->cls, c->buf + start, e, name_bytes);
     if (c->count)
-        *(ULONG*)(c->buf + c->last) = start - c->last;     /* NextEntryOffset */
+        *(ULONG*)(c->buf + c->last) = start - c->last;     /* sets NextEntryOffset */
     if (leads_somewhere) {
         c->links[c->link_count].ino = e->ino;
         c->links[c->link_count++].at = start;
@@ -231,13 +236,14 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
     return c->status == STATUS_BUFFER_OVERFLOW ? 1 : 0;
 }
 
-/* the core returns 0 both at the end and when fill stops it: remember which */
+/* The core returns 0 both at the end and if fill stops it, so we have to remember which it was. */
 static int fill(void* ctx, const char* name, unsigned len, uint32_t ino, unsigned type, uint64_t next) {
     struct fill_ctx* c = ctx;
     int r;
 
-    /* FsRtlIsNameInExpression raises when memory is short, the buffer (if it's the caller's
-     * own) when it's bad: not through the core, which has buffers and locks to let go */
+    /* FsRtlIsNameInExpression raises an exception if there isn't enough memory, and so does
+     * accessing the caller's buffer if it's invalid. We can't let this through the core, as it
+     * has buffers and locks to release. */
     __try {
         r = fill_one(ctx, name, len, ino, type, next);
     } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
@@ -263,7 +269,8 @@ static NTSTATUS set_pattern(e4_ccb* ccb, PUNICODE_STRING pat) {
     return STATUS_SUCCESS;
 }
 
-/* symlinks to folders are folders for Windows. No lock is held: where they lead can be anywhere */
+/* For Windows, symlinks to directories are directories. Called without any locks, as these can
+ * lead anywhere. */
 static NTSTATUS mark_folder_links(struct fill_ctx* c) {
     NTSTATUS Status = STATUS_SUCCESS;
 
@@ -354,8 +361,8 @@ static NTSTATUS query_directory(e4_vcb* vcb, PIRP Irp) {
     e4_iunlock(fcb->inode);
     e4_free(c.name);
 
-    /* the cookie is past the entries that are in the buffer: they are returned, and the next
-     * call meets the error again */
+    /* The cookie is already past the entries in the buffer. So return those, and the next call
+     * encounters the same error. */
     if (!NT_SUCCESS(c.fault) && !(c.count && c.fault == STATUS_INSUFFICIENT_RESOURCES))
         Status = c.fault;
     if (!NT_SUCCESS(Status))
@@ -365,7 +372,7 @@ static NTSTATUS query_directory(e4_vcb* vcb, PIRP Irp) {
         goto out;
     }
     if (err == 0 && !c.stopped)
-        ccb->enum_done = true;      /* ran to the end */
+        ccb->enum_done = true;      /* we reached the end */
     if (ccb->cookie == E4_COOKIE_EOF)
         ccb->enum_done = true;
 
@@ -392,10 +399,11 @@ static NTSTATUS notify_change(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, fcb->is_dir ? STATUS_NOTIFY_CLEANUP : STATUS_INVALID_PARAMETER, 0);
     if (e4_is_going(fcb, ccb))
         return e4_complete(Irp, STATUS_DELETE_PENDING, 0);
-    /* FsRtl keeps the name's address and reads it under its own lock, when changes are
-     * reported (e4_notify): renames replace it when none are */
+    /* FsRtl keeps a pointer to the name and reads it under its own lock when we report changes
+     * (e4_notify). A rename only replaces the name while nobody is doing that. */
     ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);
-    /* (raises when memory is short; the IRP is still ours then) */
+    /* this raises an exception if there isn't enough memory, in which case the IRP still belongs
+     * to us */
     __try {
         FsRtlNotifyFullChangeDirectory(vcb->notify_sync, &vcb->notify_list, ccb, (PSTRING)&ccb->name,
                                        (sl->Flags & SL_WATCH_TREE) != 0, FALSE,
@@ -424,13 +432,13 @@ NTSTATUS e4_dir_control(e4_vcb* vcb, PIRP Irp) {
     return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
-/* reports a change of path to the directory watchers */
+/* Reports a change of path to anybody watching the directory. */
 void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action) {
     USHORT n, off;
 
     if (!path)
         return;
-    ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);     /* path is often a handle's */
+    ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);     /* path often belongs to a handle */
     if (path->Length && path->Buffer) {
         n = path->Length / sizeof(WCHAR);
         off = n;
@@ -440,7 +448,8 @@ void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG acti
             FsRtlNotifyFullReportChange(vcb->notify_sync, &vcb->notify_list, (PSTRING)path,
                                         (USHORT)(off * sizeof(WCHAR)), NULL, NULL, filter, action, NULL);
         } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-            /* out of memory: a lost notification, not a lost lock */
+            /* There isn't enough memory, so this notification is lost. We still have to release
+             * the lock. */
         }
     }
     ExReleaseResourceLite(&vcb->name_lock);

@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * IRP_MJ_READ (writes: write.c). Cached reads go through the cache manager; its paging
- * reads, and non-cached reads, through the core (e4_read: extents, holes, inline data,
- * blocks replayed from the journal into memory). Reads of the volume itself go to the
- * device under it. */
+ * IRP_MJ_READ. For writes see write.c. Cached reads use the cache manager. Its paging reads and
+ * any non-cached reads use the core (e4_read), which handles extents, holes, inline data, and
+ * blocks which were replayed from the journal in memory only. Reads of the volume itself go to
+ * the lower device. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -16,7 +16,7 @@ static NTSTATUS fwd_done(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx) {
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-/* I/O on the volume itself (DASD): straight to the device, synchronously */
+/* I/O to the volume itself (DASD). This goes directly to the device and is synchronous. */
 NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
@@ -37,8 +37,9 @@ NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write) {
         return e4_complete(Irp, write ? STATUS_INVALID_PARAMETER : STATUS_END_OF_FILE, 0);
     if (len > size - (uint64_t)off.QuadPart)
         len = (ULONG)(size - (uint64_t)off.QuadPart);
-    /* a formatter or a checker at work on the locked volume: the file system writes nothing
-     * over it from now on, not even at the dismount, and goes when the lock does */
+    /* This is something like a format utility or filesystem checker, writing to a locked volume.
+     * From now on we can't write anything ourselves, not even when dismounting. The volume goes
+     * away when it's unlocked. */
     if (write && !(vcb->flags & (VCB_RAW | VCB_DISMOUNTED))) {
         e4_abandon(vcb->fs, "the volume is being overwritten");
         e4_vcb_set(vcb, VCB_RAW | VCB_READONLY);
@@ -66,7 +67,7 @@ NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write) {
     return Status;
 }
 
-/* non-cached and paging reads */
+/* Handles non-cached and paging reads. */
 static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo, uint64_t off, ULONG len, bool paging,
                             ULONG_PTR* info, bool* main_locked) {
     uint8_t* buf = NULL;
@@ -83,7 +84,8 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
         return STATUS_INVALID_PARAMETER;
 
     n = (ULONG)min((uint64_t)len, size - off);
-    /* a non-cached reader sees what cached writers wrote: that goes to disk first */
+    /* Non-cached reads have to return what others have written to the cache, so flush that
+     * first. */
     if (!paging && fcb->sop.DataSectionObject) {
         IO_STATUS_BLOCK iosb;
         LARGE_INTEGER lo;
@@ -94,9 +96,9 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
             return iosb.Status;
     }
 
-    /* Fast zero-relock MDL path: block-aligned reads of regular non-inline data without
-     * read-only journal overlay pass the caller's locked MDL directly via IoBuildPartialMdl
-     * (no MmGetSystemAddressForMdlSafe, no MmProbeAndLockPages/MmUnlockPages). */
+    /* Fast path for block-aligned reads of regular files. We pass on the caller's locked MDL
+     * using IoBuildPartialMdl, without having to map it or lock its pages again. This isn't
+     * possible for inline data, or if a read-only mount has replayed journal blocks in memory. */
     uint32_t bs = vcb->block_size;
     if (!e4_read_needs_core(fcb->inode) && (off & (bs - 1)) == 0 && n >= bs) {
         struct e4_attr attr;
@@ -106,8 +108,8 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
         ULONG whole = (ULONG)(disk_avail & ~(uint64_t)(bs - 1));
         if (whole >= bs) {
             uint32_t bbits = e4_block_bits(vcb);
-            /* Async path for OVERLAPPED direct reads and paging reads when the entire
-             * transfer is backed by on-disk E4_MAP_DATA extents. */
+            /* Overlapped direct reads and paging reads can be asynchronous, if the whole range
+             * is in E4_MAP_DATA extents. */
             if (whole == len && (paging || !(fo->Flags & FO_SYNCHRONOUS_IO))) {
                 e4_io_run runs[E4_MAX_ASYNC_RUNS];
                 ULONG nruns = 0, apos = 0;
@@ -195,7 +197,7 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
                 pos += step;
             }
             if (NT_SUCCESS(st) && pos < n) {
-                /* read the remaining partial tail block (if any) via e4_read */
+                /* Use e4_read for a partial block at the end, if there is one. */
                 if (!buf)
                     buf = e4_mdl_address(Irp->MdlAddress);
                 if (!buf)
@@ -237,8 +239,9 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
         return e4_status(err);
     if (done < len)
         RtlZeroMemory(buf + done, len - done);
-    /* the memory manager wants whole pages; a non-cached reader the bytes up to the end
-     * (past the size on disk, up to the one Windows sees, is cached data's room: zeros) */
+    /* The memory manager needs whole pages, while a non-cached read returns the bytes up to the
+     * end of the file. Anything between the size on disk and the one seen by Windows is for
+     * cached data that hasn't been written yet, and reads as zeroes. */
     *info = paging ? len : n;
     return STATUS_SUCCESS;
 }
@@ -256,7 +259,7 @@ static void __stdcall direct_work(PDEVICE_OBJECT dev, PVOID ctx) {
     UNREFERENCED_PARAMETER(dev);
     FsRtlEnterFileSystem();
     IoSetTopLevelIrp(q->Irp);
-    if (q->vcb->flags & VCB_DISMOUNTED)     /* since it was posted */
+    if (q->vcb->flags & VCB_DISMOUNTED)     /* this happened after it was posted */
         e4_complete(q->Irp, STATUS_VOLUME_DISMOUNTED, 0);
     else
         (void)q->fn(q->vcb, q->Irp);
@@ -272,7 +275,8 @@ bool e4_post_direct(e4_vcb* vcb, PIRP Irp, e4_direct_fn fn) {
     e4_fcb* fcb = fo ? fo->FsContext : NULL;
     struct direct_req* q;
 
-    /* only overlapped non-cached I/O of a file with direct I/O in flight: a queue of requests */
+    /* Only do this for overlapped non-cached I/O, if the file already has direct I/O in
+     * progress, i.e. if a program is queueing up requests. */
     if (!fcb || fcb->type != E4_NODE_FCB || fcb->is_volume || !(Irp->Flags & IRP_NOCACHE) ||
         (Irp->Flags & IRP_PAGING_IO) || (fo->Flags & FO_SYNCHRONOUS_IO) || (sl->MinorFunction & IRP_MN_MDL) ||
         !Irp->MdlAddress || fcb->async_io == 0)
@@ -295,9 +299,10 @@ bool e4_post_direct(e4_vcb* vcb, PIRP Irp, e4_direct_fn fn) {
 
 static NTSTATUS read_irp(e4_vcb* vcb, PIRP Irp);
 
-/* Sending a request to the disk and taking its completion costs the CPU that sends it: a
- * program keeping many unbuffered requests in flight from one thread would pay it all on one
- * CPU, so requests that find others in flight go down from worker threads. */
+/* Sending a request to the disk and handling its completion takes up time on the CPU that sends
+ * it. If a program has many unbuffered requests in progress from a single thread, all of this
+ * would happen on the same CPU. So if there are already requests in progress, we send further
+ * ones from worker threads. */
 NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
     e4_fcb* fcb = e4_named_stream(Irp);
 
@@ -314,7 +319,7 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
     return read_irp(vcb, Irp);
 }
 
-/* through the cache; main is held shared */
+/* Reads using the cache. Called with main held shared. */
 static NTSTATUS read_cached(e4_fcb* fcb, PIRP Irp, LARGE_INTEGER off, ULONG len, ULONG_PTR* info) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
@@ -328,7 +333,8 @@ static NTSTATUS read_cached(e4_fcb* fcb, PIRP Irp, LARGE_INTEGER off, ULONG len,
     Status = e4_init_cache(fcb, fo);
     if (!NT_SUCCESS(Status))
         return Status;
-    /* the cache manager raises (a bad buffer, an in-page error): the lock must go */
+    /* The cache manager raises an exception if the buffer is invalid or there's an I/O error,
+     * and we still have to release our lock. */
     __try {
         if (sl->MinorFunction & IRP_MN_MDL)
             CcMdlRead(fo, &off, len, &Irp->MdlAddress, &Irp->IoStatus);
@@ -337,7 +343,8 @@ static NTSTATUS read_cached(e4_fcb* fcb, PIRP Irp, LARGE_INTEGER off, ULONG len,
 
             if (!buf)
                 return STATUS_INSUFFICIENT_RESOURCES;
-            /* always waiting: an asynchronous request blocks its caller a little */
+            /* Always wait. This means that an asynchronous request can block its caller for a
+             * bit. */
             if (!CcCopyRead(fo, &off, len, TRUE, buf, &Irp->IoStatus))
                 return STATUS_UNSUCCESSFUL;
         }
@@ -348,12 +355,12 @@ static NTSTATUS read_cached(e4_fcb* fcb, PIRP Irp, LARGE_INTEGER off, ULONG len,
     }
 }
 
-/* whether a request for so much of a file is one: else what it's told */
+/* Checks whether this is a valid read for the file. */
 static NTSTATUS check_read(e4_fcb* fcb, LARGE_INTEGER off) {
     if (!fcb->inode)
         return STATUS_FILE_DELETED;
     if ((fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
-        return STATUS_INVALID_DEVICE_REQUEST;       /* directories, links, devices */
+        return STATUS_INVALID_DEVICE_REQUEST;       /* directories, symlinks and devices */
     if (fcb->attr.encrypted)
         return STATUS_ACCESS_DENIED;
     return off.QuadPart < 0 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Small helpers: the core has no C library. */
+ * Small helpers, as the core doesn't use a C library. */
 
 #include "e4_int.h"
 
@@ -80,7 +80,7 @@ static void put_num(struct out *o, uint64_t v, unsigned base, bool neg, int widt
         put(o, tmp[--n]);
 }
 
-/* %s %c %d %u %x %llu %lld %llx %lu %ld %lx %zu %p %%, with an optional 0 and width */
+/* Supports %s %c %d %u %x %llu %lld %llx %lu %ld %lx %zu %p %%, optionally with 0 and a width. */
 void e4_snprintf(char *dst, size_t size, const char *fmt, ...) {
     struct out o = {dst, size};
     va_list ap;

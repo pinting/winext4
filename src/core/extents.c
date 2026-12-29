@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Extent trees (the format of Alex Tomas' extents, Linux fs/ext4/extents.c): lookup.
- * Every node read is checked (magic, counts, depth, ordering, checksum). */
+ * Extent trees, in the format of Alex Tomas' extents (Linux fs/ext4/extents.c). This part is for
+ * lookups. Every node we read is checked: magic number, counts, depth, order and checksum. */
 
 #include "e4_int.h"
 
@@ -33,7 +33,8 @@ int e4_ext_check_header(struct e4_inode *in, const struct e4_extent_header *eh, 
     return 0;
 }
 
-/* checks the entries of a node: ordered, inside the file system, extents not overlapping */
+/* Checks that a node's entries are in order and within the filesystem, and that extents don't
+ * overlap. */
 static int check_entries(struct e4_inode *in, const struct e4_extent_header *eh) {
     struct e4_fs *fs = in->fs;
     if (eh->eh_depth == 0) {
@@ -62,7 +63,7 @@ int e4_ext_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map 
     struct e4_fs *fs = in->fs;
     const struct e4_extent_header *eh = (const void *)e4_raw(in)->i_block;
     struct e4_buf *b = NULL;
-    uint32_t next_start = UINT32_MAX; /* first mapped block after lblk seen so far (bounds holes) */
+    uint32_t next_start = UINT32_MAX; /* the first mapped block after lblk found so far, which is where a hole ends */
     int err, depth;
 
     err = e4_ext_check_header(in, eh, sizeof(e4_raw(in)->i_block), -1);
@@ -80,7 +81,8 @@ int e4_ext_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map 
             e4_brelse(b);
             return e4_corrupt(fs, "empty extent index node", in->ino);
         }
-        /* the last index whose start is <= lblk (the first one covers everything before it) */
+        /* Find the last entry starting at or before lblk. The first one covers everything before
+         * it. */
         while (lo <= hi) {
             int mid = (lo + hi) / 2;
             if (x[mid].ei_block <= lblk) {
@@ -147,16 +149,18 @@ int e4_ext_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map 
 }
 
 /* ------------------------------------------------------------------------
- * Writing (after Linux's ext4_ext_insert_extent, ext4_ext_split, ext4_ext_grow_indepth,
- * ext4_ext_remove_space): a path from the root to a leaf, nodes split when full (at the
- * insertion point, so appending fills nodes), the root moved into a new block when it
- * is full, emptied nodes freed, a root with one small child collapsed.
+ * Writing, based on Linux's ext4_ext_insert_extent, ext4_ext_split, ext4_ext_grow_indepth and
+ * ext4_ext_remove_space
+ *
+ * We work on a path from the root to a leaf. A full node is split at the point of insertion, so
+ * that appending fills nodes completely. A full root is moved to a new block, and empty nodes
+ * are freed. A root with a single small child takes over its entries.
  * ------------------------------------------------------------------------ */
 
 struct xnode {
-    struct e4_buf *b;               /* NULL: the root in i_block */
+    struct e4_buf *b;               /* NULL for the root, which is in i_block */
     struct e4_extent_header *eh;
-    int pos;                        /* the entry on the path (-1: before the first) */
+    int pos;                        /* index of the entry on the path, or -1 if it's before the first one */
 };
 
 struct xpath {
@@ -164,7 +168,7 @@ struct xpath {
     int depth;
 };
 
-/* every entry starts with its first logical block */
+/* Every type of entry starts with its first logical block. */
 static inline uint32_t *entry_key(struct e4_extent_header *eh, int i) {
     return (uint32_t *)((uint8_t *)(eh + 1) + (size_t)i * 12);
 }
@@ -176,7 +180,7 @@ static void xpath_release(struct xpath *p) {
     }
 }
 
-/* the last entry whose key is <= lblk, -1 if none */
+/* Returns the last entry whose key is at most lblk, or -1. */
 static int node_search(struct e4_extent_header *eh, uint32_t lblk) {
     int lo = 0, hi = eh->eh_entries - 1, pick = -1;
     while (lo <= hi) {
@@ -242,7 +246,7 @@ static int xpath_find(struct e4_inode *in, uint32_t lblk, struct xpath *p) {
     }
 }
 
-/* the first key after the path's leaf entry in later nodes (UINT32_MAX: none) */
+/* Returns the first key in a later node, after the path's entry in the leaf, or UINT32_MAX. */
 static uint32_t xpath_next_key(struct xpath *p) {
     for (int l = p->depth - 1; l >= 0; l--)
         if (p->n[l].pos + 1 < p->n[l].eh->eh_entries)
@@ -250,7 +254,8 @@ static uint32_t xpath_next_key(struct xpath *p) {
     return UINT32_MAX;
 }
 
-/* a node changed: checksum and journal a block; the root is written with the inode */
+/* Called when a node has changed. Blocks get their checksum updated and are added to the
+ * journal. The root is written along with the inode. */
 static int node_dirty(struct e4_tx *h, struct e4_inode *in, struct xnode *x) {
     if (!x->b)
         return e4_inode_write(h, in);
@@ -258,7 +263,7 @@ static int node_dirty(struct e4_tx *h, struct e4_inode *in, struct xnode *x) {
     return e4_tx_dirty(h, x->b);
 }
 
-/* after the first key of node level changed: the keys above it */
+/* Updates the keys above a node whose first key has changed. */
 static int fix_keys(struct e4_tx *h, struct e4_inode *in, struct xpath *p, int level) {
     for (int l = level; l > 0; l--) {
         struct xnode *up = &p->n[l - 1];
@@ -296,7 +301,7 @@ static uint64_t meta_goal(struct e4_inode *in, struct xpath *p) {
     return e4_data_goal(in);
 }
 
-/* a new, empty node block of depth d */
+/* Creates an empty node of depth d. */
 static int new_node(struct e4_tx *h, struct e4_inode *in, uint64_t goal, int d, struct e4_buf **out) {
     struct e4_fs *fs = in->fs;
     uint64_t blk;
@@ -320,7 +325,7 @@ static int new_node(struct e4_tx *h, struct e4_inode *in, uint64_t goal, int d, 
     return 0;
 }
 
-/* the root is full: its entries move into a new block below it */
+/* The root is full, so move its entries to a new block below it. */
 static int grow_root(struct e4_tx *h, struct e4_inode *in, struct xpath *p) {
     struct e4_extent_header *root = p->n[0].eh;
     struct e4_buf *b;
@@ -347,12 +352,12 @@ static int grow_root(struct e4_tx *h, struct e4_inode *in, struct xpath *p) {
     return err;
 }
 
-/* node level (full, below the root) splits; its parent has room */
+/* Splits a full node other than the root. Its parent has to have room. */
 static int split_node(struct e4_tx *h, struct e4_inode *in, struct xpath *p, int level) {
     struct xnode *x = &p->n[level], *up = &p->n[level - 1];
     struct e4_extent_header *eh = x->eh;
     int n = eh->eh_entries;
-    int at = x->pos + 1; /* where the next entry goes */
+    int at = x->pos + 1; /* the position for the next entry */
     if (at < 1)
         at = 1;
     if (at > n - 1)
@@ -381,8 +386,8 @@ static int split_node(struct e4_tx *h, struct e4_inode *in, struct xpath *p, int
     return err;
 }
 
-/* makes room in the leaf on the path to lblk: splits one level per call; 1 when the caller
- * must look the path up again */
+/* Makes room in the leaf containing lblk. This splits one level per call. Returns 1 if the
+ * caller has to look up the path again. */
 static int make_room(struct e4_tx *h, struct e4_inode *in, struct xpath *p) {
     int l = p->depth;
     while (l >= 0 && p->n[l].eh->eh_entries >= p->n[l].eh->eh_max)
@@ -400,7 +405,8 @@ static int make_room(struct e4_tx *h, struct e4_inode *in, struct xpath *p) {
 }
 
 static bool can_merge(const struct e4_extent *a, const struct e4_extent *b) {
-    /* b directly follows a, logically and physically, same state, fits */
+    /* Whether b directly follows a both logically and on disk, is in the same state, and the
+     * result isn't too long. */
     if (ext_unwritten(a) != ext_unwritten(b))
         return false;
     if ((uint64_t)a->ee_block + ext_len(a) != b->ee_block || ext_pblk(a) + ext_len(a) != ext_pblk(b))
@@ -441,7 +447,7 @@ int e4_ext_insert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint64_t 
                 xpath_release(&p);
                 return e4_corrupt(in->fs, "inserting an extent over a mapped block", in->ino);
             }
-            /* merges */
+            /* they can be merged */
             if (pos >= 0 && can_merge(&e[pos], &ne)) {
                 uint32_t total = ext_len(&e[pos]) + n;
                 if (pos + 1 < cnt && (uint64_t)e[pos].ee_block + total == e[pos + 1].ee_block &&
@@ -490,7 +496,7 @@ int e4_ext_insert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint64_t 
     return 0;
 }
 
-/* a root with a single child that fits into it takes the child's entries */
+/* If the root has a single child whose entries fit into the root, move them there. */
 static int collapse_root(struct e4_tx *h, struct e4_inode *in) {
     struct e4_extent_header *root = (void *)e4_raw(in)->i_block;
     while (root->eh_depth > 0 && root->eh_entries == 1) {
@@ -518,9 +524,10 @@ static int collapse_root(struct e4_tx *h, struct e4_inode *in) {
     return 0;
 }
 
-/* The first *done of the len blocks at lblk, which are unwritten and have been given their data, become data: as many as
- * the extent there holds. Nothing is taken out on the way, and each step leaves a tree that says the same as before, so
- * that any of them may fail (no space for a tree block). */
+/* Marks unwritten blocks as written after they've received their data. This covers the first
+ * *done of the len blocks at lblk, limited to what's in the same extent. Nothing is removed
+ * along the way, and after each step the tree still describes the same data. So any step can
+ * fail, for instance because there's no space for a tree block. */
 int e4_ext_convert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, uint32_t *done) {
     struct xpath p;
     bool grown = false;
@@ -561,7 +568,7 @@ int e4_ext_convert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t
             err = make_room(h, in, &p);
             xpath_release(&p);
             if (err < 0) {
-                /* (what the tree has grown by so far is the inode's) */
+                /* the inode has to include the blocks that the tree has grown by so far */
                 int e1 = grown ? e4_inode_write(h, in) : 0;
                 return e1 ? e1 : err;
             }
@@ -571,7 +578,8 @@ int e4_ext_convert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t
             ext_set(x, end, pblk + n, to - end, true);
             node_insert(leaf->eh, pos, &data);
         } else {
-            /* cut in two before the data; behind it, too, the next time round */
+            /* This splits the extent before the data. The next round splits it after the data as
+             * well, if necessary. */
             whole_step = end == to;
             ext_set(&data, lblk, pblk, to - lblk, !whole_step);
             ext_set(x, from, pblk - (lblk - from), lblk - from, true);
@@ -588,8 +596,8 @@ int e4_ext_convert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t
     }
 }
 
-/* bigalloc: clusters partially freed by a removal, freed at its end if the file no longer
- * maps any block of them */
+/* With bigalloc, clusters that have only been partially freed by a removal. They're freed at the
+ * end if the file no longer maps any of their blocks. */
 struct partial {
     uint32_t lclu[8];
     uint64_t pclu[8];
@@ -601,7 +609,7 @@ static int add_partial(struct partial *pc, uint32_t lc, uint64_t pclu) {
         if (pc->pclu[i] == pclu)
             return 0;
     if (pc->n == 8)
-        return E4_ERR_NOMEM; /* never: flushed before each piece */
+        return E4_ERR_NOMEM; /* can't happen, as these are flushed before each piece */
     pc->lclu[pc->n] = lc;
     pc->pclu[pc->n] = pclu;
     pc->n++;
@@ -614,8 +622,9 @@ static int free_piece(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint6
     uint32_t cb = fs->cluster_bits, cmask = (1u << cb) - 1;
     if (!cb)
         return e4_free_blocks(h, in, pblk, len);
-    /* whole clusters inside the piece go now; a partial one at either end is remembered
-     * (logical and physical clusters correspond: lblk and pblk agree modulo the cluster) */
+    /* Free clusters that are completely inside the piece now, and remember partial ones at
+     * either end. Logical and physical clusters line up, as lblk and pblk have the same offset
+     * within a cluster. */
     int64_t c0 = (int64_t)(pblk >> cb), c1 = (int64_t)((pblk + len - 1) >> cb), f0 = c0, f1 = c1;
     int err = 0;
     if (pblk & cmask) {
@@ -656,7 +665,7 @@ static int free_partials(struct e4_tx *h, struct e4_inode *in, struct partial *p
     return 0;
 }
 
-/* a node emptied below the root: free it and remove its index above */
+/* Frees an empty node below the root, and removes its entry from the parent. */
 static int drop_empty(struct e4_tx *h, struct e4_inode *in, struct xpath *p, int level) {
     int err = 0;
     while (level > 0 && p->n[level].eh->eh_entries == 0) {
@@ -710,15 +719,15 @@ int e4_ext_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t 
         struct e4_extent *e = (void *)(leaf->eh + 1);
         int pos = leaf->pos;
         if (leaf->eh->eh_entries == 0 && p.depth > 0) {
-            err = drop_empty(h, in, &p, p.depth); /* left by an earlier failure */
+            err = drop_empty(h, in, &p, p.depth); /* left behind by an earlier error */
             xpath_release(&p);
             if (err)
                 break;
             continue;
         }
         if (pos < 0 || (uint64_t)e[pos].ee_block + ext_len(&e[pos]) <= from) {
-            /* nothing in range here; with an index key below the leaf's first extent the
-             * previous leaf may still hold some */
+            /* There's nothing in the range here. If the index key is lower than the start of the
+             * leaf's first extent, the previous leaf might still have something. */
             uint32_t key = p.depth ? *entry_key(p.n[p.depth - 1].eh, p.n[p.depth - 1].pos) : 0;
             xpath_release(&p);
             if (pos < 0 && key > from && key < to) {
@@ -748,15 +757,16 @@ int e4_ext_remove(struct e4_tx *h, struct e4_inode *in, uint32_t from, uint32_t 
             ext_set(x, es, ep, s - es, unw);
             err = node_dirty(h, in, leaf);
         } else {
-            /* the tail comes back as an extent next to this one: room for it first (a full
-             * leaf, on a full volume, would lose the tail with the range cut out) */
+            /* The end of this extent gets added back as an extent of its own, so make room for
+             * that first. On a full volume with a full leaf, we would otherwise lose it along
+             * with the range being removed. */
             if (leaf->eh->eh_entries >= leaf->eh->eh_max) {
                 err = make_room(h, in, &p);
                 xpath_release(&p);
                 if (err < 0)
                     break;
                 err = 0;
-                continue; /* the path changed: look again */
+                continue; /* the path has changed, so look it up again */
             }
             ext_set(x, es, ep, s - es, unw);
             err = node_dirty(h, in, leaf);
@@ -810,7 +820,8 @@ int e4_ext_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
             return e4_corrupt(fs, "allocating a mapped block", in->ino);
         }
         goal = ext_pblk(&e[pos]) + (lblk - e[pos].ee_block);
-        /* bigalloc: the cluster of the previous extent's last block may be ours already */
+        /* With bigalloc, the cluster containing the previous extent's last block might already
+         * be ours. */
         if (cb && ((end - 1) >> cb) == (lblk >> cb))
             forced = goal;
     }
@@ -843,8 +854,8 @@ int e4_ext_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
     }
     if (cb) {
         goal = (goal & ~(uint64_t)cmask) | (lblk & cmask);
-        /* a new run must not reach into the cluster the next extent starts inside: that
-         * cluster is the next extent's, and its blocks get mapped there separately */
+        /* A new extent mustn't reach into the cluster in which the next one starts. That cluster
+         * belongs to the next extent, and its blocks get mapped separately. */
         uint32_t nx = pos + 1 < leaf_entries ? next_ext : next_leaf;
         if (!forced && nx != UINT32_MAX && (nx & cmask) && (nx >> cb) != (lblk >> cb) && lblk + len > (nx & ~cmask))
             len = (nx & ~cmask) - lblk;
@@ -853,7 +864,7 @@ int e4_ext_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
     uint64_t pblk;
     uint32_t got;
     if (forced) {
-        /* inside a cluster the file already has: no allocation */
+        /* This is inside a cluster that the file already has, so there's nothing to allocate. */
         pblk = forced;
         got = e4_min(len, (1u << cb) - (lblk & cmask));
     } else {

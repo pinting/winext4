@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Driver entry and unload, the control device, pool accounting.
- * Synchronous IOCTL and device DACL helpers (e4_dev_ioctl, e4_set_device_dacl)
- * adapted from WinLUKS' driver/volume.c (same author, LGPL-2.1-or-later). */
+ * Driver entry and unload, the control device, and counting pool allocations.
+ *
+ * The functions for synchronous IOCTLs and device DACLs (e4_dev_ioctl and e4_set_device_dacl)
+ * are adapted from driver/volume.c in WinLUKS (same author, LGPL-2.1-or-later). */
 
 #include "winext4.h"
 #include "e4_crc.h"
@@ -22,9 +23,9 @@ typedef struct {
     SIZE_T pad;
 } pool_header;
 
-/* Memory the system is short of for a moment doesn't fail a file operation: a small
- * allocation that fails where the thread may wait is tried again for 0.1 s. (Large ones
- * have their own fallbacks.) */
+/* If the system is briefly low on memory, this shouldn't make a file operation fail. If a small
+ * allocation fails and we're allowed to wait, we retry it for 0.1 seconds. For large ones the
+ * callers have their own fallbacks. */
 #define ALLOC_RETRY_MAX     (64 * 1024)
 #define ALLOC_TRIES         10
 #define ALLOC_WAIT_MS       10
@@ -283,8 +284,8 @@ typedef struct {
     ULONG SubAuthority[2];
 } sid2;
 
-/* SYSTEM and Administrators get full access; with world_read_attributes Everyone may open
- * the device to read attributes (as Explorer does with volumes), nothing more. */
+/* Gives full access to SYSTEM and Administrators. If world_read_attributes is set, everyone else
+ * can open the device to read its attributes, as Explorer does for volumes. */
 void e4_set_device_dacl(PDEVICE_OBJECT devobj, bool world_read_attributes) {
     static sid2 system_sid = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { SECURITY_LOCAL_SYSTEM_RID, 0 } };
     static sid2 admins_sid = { SID_REVISION, 2, { SECURITY_NT_AUTHORITY }, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS } };
@@ -324,7 +325,7 @@ void e4_set_device_dacl(PDEVICE_OBJECT devobj, bool world_read_attributes) {
     e4_free(acl);
 }
 
-/* Control device: SYSTEM and Administrators only. */
+/* Creates the control device, which only SYSTEM and Administrators can access. */
 static NTSTATUS create_control_device(PDRIVER_OBJECT DriverObject) {
     UNICODE_STRING name, dosname;
     NTSTATUS Status;
@@ -349,10 +350,10 @@ static NTSTATUS create_control_device(PDRIVER_OBJECT DriverObject) {
  * Load
  * ------------------------------------------------------------------------ */
 
-/* There's no DriverUnload: once a file system driver has registered (IoRegisterFileSystem),
- * Windows never calls it, even after IoUnregisterFileSystem (tested: the service stays in
- * STOP_PENDING forever). Without one, "sc stop" fails at once (1052) and the driver stays
- * loaded until the next boot, like NTFS and FAT. */
+/* We don't have a DriverUnload. Once a driver has called IoRegisterFileSystem, Windows never
+ * calls it, even after IoUnregisterFileSystem. We've tested this, and the service stays in
+ * STOP_PENDING. Without a DriverUnload, "sc stop" fails immediately with error 1052, and the
+ * driver stays loaded until the next boot, like NTFS and FAT. */
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     NTSTATUS Status;
@@ -386,8 +387,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     g_e4.dir_mode = reg_dword(L"DefaultDirMode", 0777 & ~umask) & 0777;
     g_e4.allow_removable = reg_dword(L"AllowRemovable", 1) != 0;
     g_e4.force_readonly = reg_dword(L"ReadOnly", 0) != 0;
-    /* TRIM as NTFS does: on unless turned off here or system-wide (fsutil behavior set
-     * DisableDeleteNotify 1) */
+    /* As with NTFS, TRIM is enabled unless it's been turned off here or for the whole system
+     * (fsutil behavior set DisableDeleteNotify 1). */
     g_e4.discard = reg_dword(L"Discard", 1) != 0 &&
                    e4_reg_dword_at(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
                                 L"DisableDeleteNotification", 0) == 0;

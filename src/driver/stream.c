@@ -1,18 +1,21 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Named streams ("file:stream"). ext4 has none: a stream is an extended attribute of its file, by the name and in the
- * form that Samba's streams_xattr module gives it: "user.DosStream.<name>:$DATA", its data and one byte more, a zero.
- * So it's as large as an attribute can be: 64 KiB with ext4's feature ea_inode, else what is left of one block for all
- * the file's attributes.
+ * Named streams ("file:stream"). As ext4 doesn't have these, we store them in xattrs, in the
+ * same way as Samba's streams_xattr module. The xattr is called "user.DosStream.<name>:$DATA",
+ * and contains the data followed by a zero byte. This means that a stream can't be larger than
+ * an xattr, which is 64 KiB with the ea_inode feature. Without it, all of a file's xattrs have
+ * to fit into one block.
  *
- * Every change of a stream goes into its attribute at once, with the journal. There's no data that waits in the cache
- * and turns out to be too much later, when nobody is left to be told. The cache is only there for a stream that is
- * mapped into memory.
+ * Any change to a stream is written to its xattr immediately, using the journal. If we kept data
+ * in the cache and it later turned out not to fit, there would be no way to report that. The
+ * cache is only used for streams that are mapped into memory.
  *
- * An open stream has an FCB of its own, which holds its file's (base): locks, oplocks, sharing and the size are the
- * stream's, all the rest is asked of the file. It has no inode, so that nothing takes it for the file itself.
- * Locks: a file's main comes before its streams'. */
+ * An open stream has its own FCB, with a reference to the file's (base). Locks, oplocks, sharing
+ * and the size belong to the stream, and for everything else we use the file's FCB. The stream's
+ * FCB has no inode, so that it can't be mistaken for the file itself.
+ *
+ * A file's main has to be locked before those of its streams. */
 
 #include "winext4.h"
 #include "ondisk.h"
@@ -21,17 +24,17 @@
 #define PREFIX_LEN (sizeof(PREFIX) - 1)
 #define SUFFIX ":$DATA"
 #define SUFFIX_LEN (sizeof(SUFFIX) - 1)
-#define MAX_XATTR_NAME (255 - 5)    /* Linux counts "user." as well */
-#define MAX_SIZE 65535u             /* and takes no value above 64 KiB */
+#define MAX_XATTR_NAME (255 - 5)    /* Linux includes "user." in the length */
+#define MAX_SIZE 65535u             /* Linux doesn't allow values of more than 64 KiB */
 #define MAX_CHARS 255
 
-/* what an error of writing the file's extended attributes is for Windows */
+/* Converts an error from writing a file's xattrs to an NTSTATUS. */
 NTSTATUS e4_xattr_status(const e4_fcb* file, int err) {
     struct e4_statfs st;
 
     switch (err) {
     case E4_ERR_NOSPC:
-        /* it's the file's attributes that are full, more often than the disk */
+        /* It's usually the space for the file's xattrs that has run out, rather than the disk. */
         e4_statfs(file->vcb->fs, &st);
         return st.avail_blocks ? STATUS_FILE_TOO_LARGE : STATUS_DISK_FULL;
     case E4_ERR_RANGE: return STATUS_FILE_TOO_LARGE;
@@ -53,9 +56,9 @@ static bool same_text(const WCHAR* a, ULONG chars, PCWSTR b) {
     return RtlEqualUnicodeString(&x, &y, TRUE);
 }
 
-/* Takes the stream off a path: "file:stream", "file:stream:$DATA", "file::$DATA" (the file's data), or
- * "folder::$INDEX_ALLOCATION" and "folder:$I30:$INDEX_ALLOCATION" (the folder itself). STATUS_OBJECT_TYPE_MISMATCH: it's
- * something else than data. */
+/* Splits the stream off a path. This can be "file:stream", "file:stream:$DATA", "file::$DATA"
+ * (the file's main data), or "folder::$INDEX_ALLOCATION" and "folder:$I30:$INDEX_ALLOCATION"
+ * (the directory itself). Returns STATUS_OBJECT_TYPE_MISMATCH for anything other than data. */
 NTSTATUS e4_stream_split(UNICODE_STRING* path, UNICODE_STRING* stream, enum e4_stream_kind* kind) {
     USHORT n = path->Length / sizeof(WCHAR), colon = 0, second, i;
     const WCHAR* p = path->Buffer;
@@ -93,7 +96,8 @@ NTSTATUS e4_stream_split(UNICODE_STRING* path, UNICODE_STRING* stream, enum e4_s
     return STATUS_SUCCESS;
 }
 
-/* a stream's name as its attribute's, without "user."; its length, or 0 if it can't be one */
+/* Converts a stream's name to the name of its xattr, without "user.". Returns its length, or 0
+ * if it isn't valid. */
 static unsigned attribute_name(const UNICODE_STRING* stream, char out[256]) {
     char name[256];
     int n = e4_name_from_utf16((const uint16_t*)stream->Buffer, stream->Length / sizeof(WCHAR), name, sizeof(name));
@@ -106,12 +110,14 @@ static unsigned attribute_name(const UNICODE_STRING* stream, char out[256]) {
     return (unsigned)(n + PREFIX_LEN + SUFFIX_LEN);
 }
 
-/* whether a "user." attribute is a stream, or belongs to one: such aren't extended attributes to Windows */
+/* Whether a "user." xattr is a stream or belongs to one. We don't show these to Windows as
+ * extended attributes. */
 bool e4_is_stream_attribute(const char* name, unsigned len) {
     return len >= PREFIX_LEN - 1 && RtlEqualMemory(name, PREFIX, PREFIX_LEN - 1);
 }
 
-/* the stream's name (MAX_CHARS at most) of an attribute; its length in characters, or 0 if it's none */
+/* Converts the name of an xattr to the stream's name, of at most MAX_CHARS. Returns its length
+ * in characters, or 0 if it isn't a stream. */
 static ULONG stream_name(const char* name, unsigned len, WCHAR* out) {
     int n;
 
@@ -122,22 +128,23 @@ static ULONG stream_name(const char* name, unsigned len, WCHAR* out) {
     if (len > SUFFIX_LEN && RtlEqualMemory(name + len - SUFFIX_LEN, SUFFIX, SUFFIX_LEN))
         len -= SUFFIX_LEN;
     n = e4_name_to_utf16(name, len, (uint16_t*)out, MAX_CHARS);
-    /* (a stream may have characters in its name that a file can't, but not these) */
+    /* Stream names can contain some characters that aren't allowed in filenames, but not these. */
     for (int i = 0; i < n; i++)
         if (out[i] > 0xF000 && out[i] < 0xF080 && out[i] != 0xF000 + L':' && out[i] != 0xF000 + L'\\')
             out[i] -= 0xF000;
     return n > 0 ? (ULONG)n : 0;
 }
 
-/* Links and devices can't have attributes of the user for Linux, only those of the system */
+/* Linux doesn't allow user xattrs on symlinks and devices, but only trusted ones. */
 static int index_of(const e4_fcb* file) {
     uint16_t type = file->attr.mode & E4_S_IFMT;
 
     return type == E4_S_IFREG || type == E4_S_IFDIR ? E4_XATTR_INDEX_USER : E4_XATTR_INDEX_TRUSTED;
 }
 
-/* (an attribute that would be a stream's, but in the namespace that is for the other files, isn't one: a damaged volume
- * can have those, and they could be found, but not opened or removed) */
+/* We ignore anything that looks like a stream but is in the wrong namespace for this kind of
+ * file. This can happen on a damaged volume. We would be able to find these, but not to open or
+ * remove them. */
 struct search {
     int index;
     const UNICODE_STRING* want;
@@ -161,7 +168,7 @@ static int search_one(void* ctx, int index, const char* name, unsigned len, uint
     return 1;
 }
 
-/* the attribute of a file's stream; STATUS_OBJECT_NAME_NOT_FOUND if there's no such stream */
+/* Finds the xattr of a file's stream. Returns STATUS_OBJECT_NAME_NOT_FOUND if it doesn't exist. */
 NTSTATUS e4_stream_find(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_name* found) {
     struct search* s = e4_alloc(PagedPool, sizeof(*s));
     int err;
@@ -181,7 +188,7 @@ NTSTATUS e4_stream_find(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_na
     return err < 0 ? e4_status(err) : STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-/* an empty stream; the file's main held exclusively */
+/* Creates an empty stream. Called with the file's main held exclusively. */
 NTSTATUS e4_stream_make(e4_fcb* file, const UNICODE_STRING* stream, e4_stream_name* made) {
     unsigned len = attribute_name(stream, made->name);
     int err;
@@ -223,7 +230,7 @@ static int take_first(void* ctx, int index, const char* name, unsigned len, uint
     return 1;
 }
 
-/* the first of the file's streams; its length is 0 if there's none */
+/* Finds the file's first stream. Its length is 0 if there aren't any. */
 static NTSTATUS first_stream(e4_fcb* file, e4_stream_name* found) {
     struct first f = { index_of(file), found };
     int err;
@@ -235,7 +242,7 @@ static NTSTATUS first_stream(e4_fcb* file, e4_stream_name* found) {
     return found->len || err >= 0 ? STATUS_SUCCESS : e4_status(err);
 }
 
-/* whether the file has named streams; without memory to look: yes */
+/* Whether the file has named streams. If there's no memory to find out, returns true. */
 bool e4_stream_any(e4_fcb* file) {
     e4_stream_name* stream;
     bool any = true;
@@ -250,7 +257,7 @@ bool e4_stream_any(e4_fcb* file) {
     return any;
 }
 
-/* "path:stream", to be freed with e4_free */
+/* Returns "path:stream", to be freed with e4_free. */
 static NTSTATUS make_path(const UNICODE_STRING* path, const e4_stream_name* stream, UNICODE_STRING* name) {
     WCHAR* buf = e4_alloc(PagedPool, path->Length + (MAX_CHARS + 1) * sizeof(WCHAR));
     ULONG chars, len;
@@ -270,7 +277,7 @@ static NTSTATUS make_path(const UNICODE_STRING* path, const e4_stream_name* stre
     return STATUS_SUCCESS;
 }
 
-/* who watches the folder is told; without memory for the name, nobody is */
+/* Sends a change notification for the directory, unless there's no memory for the name. */
 static void notify_removal(e4_vcb* vcb, const UNICODE_STRING* path, const e4_stream_name* stream) {
     UNICODE_STRING name;
 
@@ -280,8 +287,9 @@ static void notify_removal(e4_vcb* vcb, const UNICODE_STRING* path, const e4_str
     e4_free(name.Buffer);
 }
 
-/* A file that is emptied loses its streams, whoever has them open: their handles have nothing to read any more. path: the
- * file's; its main held exclusively */
+/* Removes all streams of a file that's being overwritten, even if they're open, in which case
+ * their handles can't be used for reading any more. path is that of the file. Called with the
+ * file's main held exclusively. */
 NTSTATUS e4_stream_remove_all(e4_fcb* file, const UNICODE_STRING* path) {
     e4_stream_name* stream;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -350,7 +358,7 @@ static int list_one(void* ctx, int index, const char* name, unsigned len, uint32
     return !NT_SUCCESS(l->Status);
 }
 
-/* the file's main held */
+/* Called with the file's main held. */
 NTSTATUS e4_stream_list(e4_fcb* file, void* out, ULONG room, ULONG* used) {
     struct listing* l;
     NTSTATUS Status;
@@ -383,7 +391,8 @@ NTSTATUS e4_stream_list(e4_fcb* file, void* out, ULONG room, ULONG* used) {
  * Contents
  * ------------------------------------------------------------------------ */
 
-/* the attribute's value, with room for one of more bytes; the inode locked */
+/* Reads the value of the xattr. The buffer has room for a value of room bytes plus one. Called
+ * with the inode locked. */
 static int load(e4_fcb* fcb, size_t room, uint8_t** value, size_t* size) {
     struct e4_inode* in = fcb->base->inode;
     size_t len = 0;
@@ -411,7 +420,8 @@ static int store(e4_fcb* fcb, uint8_t* value, size_t size) {
                         E4_XATTR_REPLACE);
 }
 
-/* puts data (NULL: zeros) at off; the stream becomes longer if it has to, unless keep_size */
+/* Writes data at off, or zeroes if data is NULL. This extends the stream if necessary, unless
+ * keep_size is set. */
 static NTSTATUS put(e4_fcb* fcb, uint64_t off, const void* data, ULONG len, bool keep_size) {
     struct e4_inode* in = fcb->base->inode;
     uint8_t* value;
@@ -426,7 +436,9 @@ static NTSTATUS put(e4_fcb* fcb, uint64_t off, const void* data, ULONG len, bool
         if (keep_size)
             len = off < size ? (ULONG)min((uint64_t)len, size - off) : 0;
         if (len) {
-            value[size] = 0;    /* (past the end: the value's extra byte, whatever it was) */
+            /* when writing past the end, clear the value's extra byte as well, as it could have
+             * been anything */
+            value[size] = 0;
             if (data)
                 RtlCopyMemory(value + off, data, len);
             else
@@ -439,7 +451,7 @@ static NTSTATUS put(e4_fcb* fcb, uint64_t off, const void* data, ULONG len, bool
     return err ? e4_xattr_status(fcb->base, err) : STATUS_SUCCESS;
 }
 
-/* what was written through a mapping goes into the attribute; main held */
+/* Writes changes made through a mapping to the xattr. Called with main held. */
 static NTSTATUS write_mapped(e4_fcb* fcb) {
     IO_STATUS_BLOCK iosb;
 
@@ -449,7 +461,8 @@ static NTSTATUS write_mapped(e4_fcb* fcb) {
     return iosb.Status;
 }
 
-/* what the memory holds is read anew; false if a program has it mapped, so that it stays */
+/* Discards what's in memory so that it's read again. Returns false if a program has it mapped,
+ * in which case it stays. */
 static bool forget_mapped(e4_fcb* fcb) {
     bool gone = true;
 
@@ -470,7 +483,7 @@ static NTSTATUS set_header_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     return Status;
 }
 
-/* the range as it is now, for programs that have the stream mapped */
+/* Updates the range in memory, for programs that have the stream mapped. */
 static NTSTATUS show_mapped(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, const void* data, ULONG len) {
     LARGE_INTEGER from, to;
     NTSTATUS Status = e4_init_cache(fcb, fo);
@@ -490,7 +503,7 @@ static NTSTATUS show_mapped(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, const vo
     return NT_SUCCESS(Status) ? write_mapped(fcb) : Status;
 }
 
-/* a write or zeros (data NULL); main held exclusively */
+/* Writes data, or zeroes if data is NULL. Called with main held exclusively. */
 static NTSTATUS change(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, const void* data, ULONG len) {
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart, end = off + len;
     NTSTATUS Status = write_mapped(fcb);
@@ -506,7 +519,7 @@ static NTSTATUS change(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, const void* d
     return Status;
 }
 
-/* main held exclusively */
+/* Called with main held exclusively. */
 NTSTATUS e4_stream_resize(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
     LARGE_INTEGER to;
@@ -545,7 +558,7 @@ static bool aligned(const e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, ULONG len)
     return !(fo->Flags & FO_NO_INTERMEDIATE_BUFFERING) || !((off | len) & (fcb->vcb->kdev.sector - 1));
 }
 
-/* a read from the attribute; paging: whole pages, zeros past the end */
+/* Reads from the xattr. For paging I/O this reads whole pages, with zeroes past the end. */
 static NTSTATUS read_attribute(e4_fcb* fcb, uint64_t off, void* buf, ULONG len, bool paging, ULONG* done) {
     uint8_t* value = NULL;
     size_t size = 0;
@@ -575,7 +588,8 @@ static NTSTATUS read_attribute(e4_fcb* fcb, uint64_t off, void* buf, ULONG len, 
     return Status;
 }
 
-/* a read of a stream that is in memory: what a program has written to its view of it is nowhere else yet */
+/* Reads a stream that's in memory. Changes that a program has made through a mapping aren't
+ * anywhere else yet. */
 static NTSTATUS read_mapped(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, void* buf, ULONG len, ULONG* done) {
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
     LARGE_INTEGER from;
@@ -607,7 +621,7 @@ NTSTATUS e4_stream_read(e4_fcb* fcb, PIRP Irp) {
     void* buf;
     NTSTATUS Status;
 
-    if (sl->MinorFunction & IRP_MN_MDL)     /* (whoever wants the cache's own pages asks for a copy then) */
+    if (sl->MinorFunction & IRP_MN_MDL)     /* for MDL reads, the caller then falls back to a normal read */
         return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     if (!len)
         return e4_complete(Irp, STATUS_SUCCESS, 0);
@@ -637,7 +651,7 @@ NTSTATUS e4_stream_read(e4_fcb* fcb, PIRP Irp) {
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? done : 0);
 }
 
-/* the caller's data, in memory that can't change or go away */
+/* Makes a copy of the caller's data, so that it can't change or go away. */
 static NTSTATUS copy_of_data(PIRP Irp, ULONG len, void** copy) {
     void* buf = e4_user_buffer(Irp);
     NTSTATUS Status = STATUS_SUCCESS;
@@ -658,7 +672,7 @@ static NTSTATUS copy_of_data(PIRP Irp, ULONG len, void** copy) {
     return Status;
 }
 
-/* the memory manager's pages: they don't make the stream longer */
+/* Writes the memory manager's pages. This never extends the stream. */
 static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len) {
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
     void* data;
@@ -770,7 +784,7 @@ NTSTATUS e4_stream_zero(e4_fcb* fcb, PIRP Irp, uint64_t from, uint64_t to) {
  * Changes of the stream itself
  * ------------------------------------------------------------------------ */
 
-/* the path of the handle's file, without the stream */
+/* Returns the path of the handle's file, without the stream. */
 UNICODE_STRING e4_file_path(const e4_ccb* ccb) {
     UNICODE_STRING path = ccb->name;
     USHORT i;
@@ -781,7 +795,8 @@ UNICODE_STRING e4_file_path(const e4_ccb* ccb) {
     return path;
 }
 
-/* ":stream" behind the path of a handle that others can't see yet, or whose names are locked */
+/* Appends ":stream" to the path of a handle. Either nobody else can see the handle yet, or the
+ * names have to be locked. */
 NTSTATUS e4_stream_append(e4_ccb* ccb, const e4_stream_name* stream) {
     UNICODE_STRING path = e4_file_path(ccb), name;
     NTSTATUS Status = make_path(&path, stream, &name);
@@ -808,7 +823,7 @@ NTSTATUS e4_stream_dispose(e4_fcb* fcb, PFILE_OBJECT fo, e4_ccb* ccb, bool del, 
     return STATUS_SUCCESS;
 }
 
-/* all of its handles say the new name */
+/* Updates the names of all handles of the stream. */
 static void rename_handles(e4_fcb* fcb) {
     e4_vcb* vcb = fcb->vcb;
     LIST_ENTRY* le;
@@ -819,13 +834,14 @@ static void rename_handles(e4_fcb* fcb) {
         e4_ccb* c = CONTAINING_RECORD(le, e4_ccb, of_file);
 
         if (c->fcb == fcb)
-            (void)e4_stream_append(c, &fcb->stream);    /* (without memory it's the old one that is shown) */
+            (void)e4_stream_append(c, &fcb->stream);    /* if there's no memory, this keeps showing the old name */
     }
     ExReleaseResourceLite(&vcb->name_lock);
     ExReleaseResourceLite(&vcb->resource);
 }
 
-/* Renames an open stream to the ":name" or ":name:$DATA" in to; the file's main and the stream's held exclusively */
+/* Renames an open stream. to is ":name" or ":name:$DATA". Called with main held exclusively for
+ * both the file and the stream. */
 NTSTATUS e4_stream_rename(e4_fcb* fcb, e4_ccb* ccb, const UNICODE_STRING* to, bool replace) {
     e4_fcb* file = fcb->base;
     UNICODE_STRING path = *to, stream;
@@ -848,13 +864,13 @@ NTSTATUS e4_stream_rename(e4_fcb* fcb, e4_ccb* ccb, const UNICODE_STRING* to, bo
     Status = e4_stream_find(file, &stream, &names[0]);
     if (NT_SUCCESS(Status) && names[0].len == fcb->stream.len &&
         RtlEqualMemory(names[0].name, fcb->stream.name, fcb->stream.len))
-        return STATUS_SUCCESS;      /* its own name, in whatever spelling: it keeps the one it has */
+        return STATUS_SUCCESS;      /* it already has this name, so don't change it even if the case is different */
     if (NT_SUCCESS(Status)) {
         if (!replace)
             return STATUS_OBJECT_NAME_COLLISION;
         if (names[0].size || !e4_fcb_forget_stream(file, &names[0], false))
             return STATUS_INVALID_PARAMETER;
-        names[1] = names[0];        /* (takes its place, in its spelling) */
+        names[1] = names[0];        /* this replaces the existing stream and keeps the case of its name */
     } else if (Status != STATUS_OBJECT_NAME_NOT_FOUND)
         return Status;
     e4_ilock_excl(file->inode);
@@ -870,7 +886,7 @@ NTSTATUS e4_stream_rename(e4_fcb* fcb, e4_ccb* ccb, const UNICODE_STRING* to, bo
     return STATUS_SUCCESS;
 }
 
-/* IRP_MJ_CLEANUP's part for the stream; the file's main held exclusively */
+/* Does the work of IRP_MJ_CLEANUP for a stream. Called with the file's main held exclusively. */
 void e4_stream_cleanup(e4_fcb* fcb, PIRP Irp, e4_ccb* ccb) {
     PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
     e4_fcb* file = fcb->base;

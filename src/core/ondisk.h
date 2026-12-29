@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * ext4 and jbd2 on-disk structures. The layouts and constants follow Linux
- * (fs/ext4/ext4.h, ext4_extents.h, xattr.h, include/linux/jbd2.h: Remy Card, Theodore Ts'o,
- * Andreas Dilger, Alex Tomas, Stephen C. Tweedie and the ext4 developers) and the ext4
- * disk layout documentation. Everything is little-endian except jbd2 (big-endian).
- * Only x86-64 is supported, so little-endian fields are read directly. */
+ * On-disk structures of ext4 and jbd2. The layouts and constants are from Linux (fs/ext4/ext4.h,
+ * ext4_extents.h, xattr.h and include/linux/jbd2.h, by Remy Card, Theodore Ts'o, Andreas Dilger,
+ * Alex Tomas, Stephen C. Tweedie and the ext4 developers) and the documentation of ext4's disk
+ * layout. Everything is little-endian apart from jbd2, which is big-endian. We only support
+ * x86-64, so little-endian fields are read directly. */
 #ifndef E4_ONDISK_H
 #define E4_ONDISK_H
 
@@ -95,8 +95,8 @@
 #define E4_INCOMPAT_ENCRYPT         0x10000
 #define E4_INCOMPAT_CASEFOLD        0x20000
 
-/* What this driver implements (Linux's EXT4_FEATURE_*_SUPP). Unknown COMPAT features are
- * harmless by definition. */
+/* The features that this driver supports, like Linux's EXT4_FEATURE_*_SUPP. Unknown COMPAT
+ * features are harmless by definition. */
 #define E4_INCOMPAT_SUPP (E4_INCOMPAT_FILETYPE | E4_INCOMPAT_RECOVER | E4_INCOMPAT_META_BG | E4_INCOMPAT_EXTENTS | \
                           E4_INCOMPAT_64BIT | E4_INCOMPAT_FLEX_BG | E4_INCOMPAT_EA_INODE | E4_INCOMPAT_MMP | \
                           E4_INCOMPAT_INLINE_DATA | E4_INCOMPAT_ENCRYPT | E4_INCOMPAT_CASEFOLD | \
@@ -245,7 +245,7 @@ struct e4_group_desc {
     uint16_t bg_inode_bitmap_csum_lo;
     uint16_t bg_itable_unused_lo;
     uint16_t bg_checksum;
-    /* 64-bit descriptors (s_desc_size >= 64) */
+    /* only in 64-bit descriptors (s_desc_size >= 64) */
     uint32_t bg_block_bitmap_hi;
     uint32_t bg_inode_bitmap_hi;
     uint32_t bg_inode_table_hi;
@@ -292,7 +292,7 @@ struct e4_inode_raw {
     uint16_t i_gid_high;
     uint16_t i_checksum_lo;
     uint16_t i_reserved;
-    /* 128: the large inode part, valid up to 128 + i_extra_isize */
+    /* Offset 128. This is the extra part of large inodes, valid up to 128 + i_extra_isize. */
     uint16_t i_extra_isize;
     uint16_t i_checksum_hi;
     uint32_t i_ctime_extra;
@@ -305,7 +305,7 @@ struct e4_inode_raw {
 };
 
 #define E4_INODE_FIELD_END(f) (offsetof(struct e4_inode_raw, f) + sizeof(((struct e4_inode_raw*)0)->f))
-/* whether a large-inode field fits in i_extra_isize */
+/* whether a field of a large inode lies within i_extra_isize */
 #define E4_FITS_IN_INODE(extra, f) (E4_GOOD_OLD_INODE_SIZE + (extra) >= E4_INODE_FIELD_END(f))
 
 /* i_mode */
@@ -349,7 +349,7 @@ struct e4_inode_raw {
 #define E4_PROJINHERIT_FL   0x20000000
 #define E4_CASEFOLD_FL      0x40000000
 
-/* flags a new inode inherits from its directory (Linux: EXT4_FL_INHERITED) */
+/* flags that a new inode inherits from its directory, see EXT4_FL_INHERITED in Linux */
 #define E4_FL_INHERITED (E4_SECRM_FL | E4_UNRM_FL | E4_COMPR_FL | E4_SYNC_FL | E4_NODUMP_FL | E4_NOATIME_FL | \
                          E4_NOCOMPR_FL | E4_JOURNAL_DATA_FL | E4_NOTAIL_FL | E4_DIRSYNC_FL | E4_PROJINHERIT_FL | \
                          E4_CASEFOLD_FL | E4_DAX_FL)
@@ -402,17 +402,17 @@ struct e4_dirent {
     uint32_t inode;
     uint16_t rec_len;
     uint8_t  name_len;
-    uint8_t  file_type;     /* name_len high byte without INCOMPAT_FILETYPE */
-    char     name[];        /* up to 255 */
+    uint8_t  file_type;     /* high byte of name_len without INCOMPAT_FILETYPE */
+    char     name[];        /* up to 255 bytes */
 };
 
 #define E4_DIRENT_HEADER    8
 #define E4_DIR_ROUND        4
 #define E4_DIR_REC_LEN(n)   (((n) + E4_DIRENT_HEADER + E4_DIR_ROUND - 1) & ~(E4_DIR_ROUND - 1))
-/* casefolded + encrypted directories store the name hash after the name */
+/* directories that are both casefolded and encrypted store the hash after the name */
 #define E4_DIR_REC_LEN_HASH(n) (((n) + E4_DIRENT_HEADER + 8 + E4_DIR_ROUND - 1) & ~(E4_DIR_ROUND - 1))
 
-struct e4_dirent_tail {     /* the last 12 bytes of a leaf block with metadata_csum */
+struct e4_dirent_tail {     /* last 12 bytes of a leaf block with metadata_csum */
     uint32_t det_reserved_zero1;
     uint16_t det_rec_len;   /* 12 */
     uint8_t  det_reserved_zero2;
@@ -452,7 +452,7 @@ struct e4_dx_tail {
 #define E4_XATTR_ROUND          3
 #define E4_XATTR_PAD(n)         (((n) + E4_XATTR_ROUND) & ~E4_XATTR_ROUND)
 #define E4_XATTR_REFCOUNT_MAX   1024
-#define E4_XATTR_MIN_LARGE_EA_SIZE(bs) ((bs) - 64)   /* not used for decisions, informative */
+#define E4_XATTR_MIN_LARGE_EA_SIZE(bs) ((bs) - 64)   /* for information only, we don't use this */
 
 struct e4_xattr_header {    /* block header */
     uint32_t h_magic;
@@ -471,7 +471,7 @@ struct e4_xattr_entry {
     uint8_t  e_name_len;
     uint8_t  e_name_index;
     uint16_t e_value_offs;
-    uint32_t e_value_inum;  /* ea_inode */
+    uint32_t e_value_inum;  /* used with ea_inode */
     uint32_t e_value_size;
     uint32_t e_hash;
     char     e_name[];
@@ -518,9 +518,9 @@ struct e4_orphan_block_tail {
     uint32_t ob_checksum;
 };
 
-/* fscrypt context xattr name: "c" in E4_XATTR_INDEX_ENCRYPTION */
+/* name of the xattr with the fscrypt context, in E4_XATTR_INDEX_ENCRYPTION */
 #define E4_XATTR_FSCRYPT_NAME   "c"
-/* inline data xattr: "data" in E4_XATTR_INDEX_SYSTEM */
+/* name of the xattr with the inline data, in E4_XATTR_INDEX_SYSTEM */
 #define E4_XATTR_INLINE_NAME    "data"
 #define E4_MIN_INLINE_DATA_SIZE (E4_N_BLOCKS * 4)
 
@@ -569,9 +569,9 @@ struct jbd2_block_tag3 {    /* CSUM_V3 */
 
 struct jbd2_block_tag {
     uint32_t t_blocknr;
-    uint16_t t_checksum;    /* CSUM_V2: crc32c low 16 bits */
+    uint16_t t_checksum;    /* CSUM_V2: lower 16 bits of the crc32c */
     uint16_t t_flags;
-    uint32_t t_blocknr_high;    /* 64BIT only */
+    uint32_t t_blocknr_high;    /* only with 64BIT */
 };
 
 struct jbd2_block_tail {
@@ -580,7 +580,7 @@ struct jbd2_block_tail {
 
 struct jbd2_revoke_header {
     struct jbd2_header r_header;
-    uint32_t r_count;       /* bytes used in the block */
+    uint32_t r_count;       /* number of bytes used in the block */
 };
 
 /* t_flags */

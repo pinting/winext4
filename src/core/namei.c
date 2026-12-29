@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Namespace operations (after Linux fs/ext4/namei.c: ext4_create, ext4_mkdir,
- * ext4_symlink, ext4_mknod, ext4_link, ext4_unlink, ext4_rmdir, ext4_rename), attribute
- * changes (ext4_setattr) and the periodic work. Each is one transaction. */
+ * Operations on names, based on Linux fs/ext4/namei.c: ext4_create, ext4_mkdir, ext4_symlink,
+ * ext4_mknod, ext4_link, ext4_unlink, ext4_rmdir and ext4_rename. Also changes to attributes
+ * (ext4_setattr) and periodic work. Each of these is a single transaction. */
 
 #include "e4_int.h"
 
@@ -13,7 +13,7 @@ static bool dot_or_dotdot(const char *n, unsigned len) {
     return (len == 1 && n[0] == '.') || (len == 2 && n[0] == '.' && n[1] == '.');
 }
 
-/* a name that may be added to dir */
+/* Checks whether a name can be added to dir. */
 static int check_name(struct e4_inode *dir, const char *name, unsigned len) {
     if (len == 0)
         return E4_ERR_INVAL;
@@ -31,7 +31,7 @@ static int check_name(struct e4_inode *dir, const char *name, unsigned len) {
         int n = e4_casefold(dir->fs, name, len, buf, E4_CF_MAX);
         e4_os_free(buf);
         if (n < 0)
-            return E4_ERR_INVAL; /* strict casefolding: valid UTF-8 only */
+            return E4_ERR_INVAL; /* strict casefolding only allows valid UTF-8 */
     }
     return 0;
 }
@@ -43,7 +43,7 @@ static int check_dir(struct e4_inode *dir) {
     if (!e4_is_dir(dir))
         return E4_ERR_NOTDIR;
     if (e4_inode_links(dir) == 0)
-        return E4_ERR_NOENT; /* removed */
+        return E4_ERR_NOENT; /* the directory has been removed */
     if (dir->flags & E4_ENCRYPT_FL)
         return E4_ERR_ACCESS;
     if (dir->flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
@@ -53,7 +53,7 @@ static int check_dir(struct e4_inode *dir) {
 
 static void dir_link_inc(struct e4_inode *dir) {
     uint32_t l = e4_inode_links(dir);
-    if (l != 1 || !e4_ro_compat(dir->fs, E4_RO_COMPAT_DIR_NLINK)) /* 1: "many" */
+    if (l != 1 || !e4_ro_compat(dir->fs, E4_RO_COMPAT_DIR_NLINK)) /* 1 means that there are too many to count */
         e4_inode_set_links(dir, l + 1);
 }
 
@@ -63,9 +63,10 @@ static void dir_link_dec(struct e4_inode *dir) {
         e4_inode_set_links(dir, l - 1);
 }
 
-/* a symlink's target: in i_block when it fits (a fast symlink), else in a block */
-/* a slow symlink's block, got before the transaction changes anything (NULL: none needed, or
- * no memory) */
+/* Symlink targets are stored in i_block if they fit (fast symlinks), and otherwise in a block
+ * (slow symlinks). */
+/* Allocates the buffer for a slow symlink's block, before the transaction changes anything.
+ * Returns NULL if it isn't needed or we're out of memory. */
 static uint8_t *target_block(struct e4_fs *fs, const char *target, unsigned tlen) {
     if (tlen < sizeof(((struct e4_inode_raw *)0)->i_block))
         return NULL;
@@ -75,7 +76,7 @@ static uint8_t *target_block(struct e4_fs *fs, const char *target, unsigned tlen
     return blk;
 }
 
-/* blk: target_block's */
+/* blk is the buffer returned by target_block. */
 static int write_target(struct e4_tx *h, struct e4_inode *in, const char *target, unsigned tlen, const uint8_t *blk) {
     struct e4_fs *fs = in->fs;
     struct e4_inode_raw *r = e4_raw(in);
@@ -87,7 +88,7 @@ static int write_target(struct e4_tx *h, struct e4_inode *in, const char *target
         return 0;
     }
     struct e4_map m;
-    e4_inode_set_size(in, tlen); /* a slow symlink from now on */
+    e4_inode_set_size(in, tlen); /* from now on this is a slow symlink */
     int err = e4_map_alloc(h, in, 0, 1, false, &m);
     if (!err)
         err = e4_dev_write(fs, m.pblk, 1, blk, 0);
@@ -124,7 +125,7 @@ int e4_create(struct e4_inode *dir, const char *name, unsigned len, const struct
         return E4_ERR_NOMEM;
     bool nospc_retried = false;
 retry_create:;
-    struct e4_inode *mem = e4_inode_mem(fs); /* (before the transaction changes anything) */
+    struct e4_inode *mem = e4_inode_mem(fs); /* do this before the transaction changes anything */
     if (!mem) {
         e4_os_free(tblk);
         return E4_ERR_NOMEM;
@@ -195,7 +196,8 @@ out:
     return 0;
 }
 
-/* one name of in less; at zero it becomes an orphan until its last reference goes */
+/* Removes one of in's links. After the last one it becomes an orphan until nobody refers to it
+ * any more. */
 static int drop_link(struct e4_tx *h, struct e4_inode *in) {
     if (e4_is_dir(in))
         e4_inode_set_links(in, 0);
@@ -235,7 +237,7 @@ int e4_link(struct e4_inode *dir, const char *name, unsigned len, struct e4_inod
     else if (!victim || victim->ino != found)
         return victim ? E4_ERR_NOENT : E4_ERR_EXIST;
     else if (victim == in)
-        return 0; /* two names of one inode already */
+        return 0; /* both names already refer to the same inode */
     else if (e4_is_dir(victim))
         return E4_ERR_ISDIR;
     else if (victim->flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
@@ -303,7 +305,7 @@ int e4_unlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_in
     return e4_tx_end_err(&h, err);
 }
 
-/* whether dir is anc or below it (walking ".." up to the root) */
+/* Whether dir is anc or somewhere below it. Follows ".." up to the root. */
 static int is_below(struct e4_inode *dir, struct e4_inode *anc) {
     struct e4_fs *fs = dir->fs;
     uint32_t ino = dir->ino;
@@ -365,7 +367,7 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
     if (ino != src->ino)
         return E4_ERR_NOENT;
 
-    /* "a" to "A" in a casefolded directory names the same entry */
+    /* In a casefolded directory, renaming "a" to "A" keeps the same entry. */
     bool recase = odir == ndir && same_folded(odir, oname, olen, nname, nlen);
     if (recase && olen == nlen && !e4_memcmp(oname, nname, olen))
         return 0;
@@ -386,7 +388,7 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
         if (!victim || victim->ino != ino)
             return victim ? E4_ERR_NOENT : E4_ERR_EXIST;
         if (victim == src)
-            return 0; /* two names of one inode: nothing to do (POSIX) */
+            return 0; /* POSIX says to do nothing if both names refer to the same inode */
         if (victim->flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
             return E4_ERR_PERM;
         if (e4_is_dir(src) != e4_is_dir(victim))
@@ -405,20 +407,20 @@ retry_rename:
     if (err)
         return err;
     unsigned ft = e4_mode_to_ft(src->mode);
-    /* both directories first: an inline one that needs a block the volume doesn't have would
-     * leave the file with both names */
+    /* Prepare both directories first. If an inline directory needs a block and the volume is
+     * full, the file would otherwise end up with both names. */
     err = e4_dir_add_prepare(&h, ndir);
     if (!err && odir != ndir)
         err = e4_dir_add_prepare(&h, odir);
     if (err)
         goto out;
     if (recase) {
-        /* remove first: both names fold to the same entry */
+        /* Remove the old name first, as both names fold to the same entry. */
         err = e4_dir_remove(&h, odir, oname, olen, NULL);
         if (!err) {
             err = e4_dir_add(&h, ndir, nname, nlen, src->ino, ft);
             if (err)
-                e4_dir_add(&h, odir, oname, olen, src->ino, ft); /* best effort: keep the old name */
+                e4_dir_add(&h, odir, oname, olen, src->ino, ft); /* try to keep the old name */
         }
     } else {
         if (victim)
@@ -459,8 +461,8 @@ out:
     return err;
 }
 
-/* flags users may change (Linux: EXT4_FL_USER_MODIFIABLE, without the ones this driver
- * can't honour) */
+/* Flags that users can change, like EXT4_FL_USER_MODIFIABLE in Linux but without those that we
+ * don't support. */
 #define USER_FLAGS (E4_SECRM_FL | E4_UNRM_FL | E4_SYNC_FL | E4_IMMUTABLE_FL | E4_APPEND_FL | E4_NODUMP_FL | \
                     E4_NOATIME_FL | E4_NOTAIL_FL | E4_DIRSYNC_FL | E4_TOPDIR_FL | E4_PROJINHERIT_FL | E4_CASEFOLD_FL)
 
@@ -544,8 +546,8 @@ int e4_tick(struct e4_fs *fs) {
     return err;
 }
 
-/* Turns an empty regular file or empty directory named name in dir into a symlink to
- * target (Windows makes file/directory symlinks first, then sets their reparse point). */
+/* Turns an empty file or directory called name in dir into a symlink to target. This is needed
+ * as Windows creates the file or directory first and then sets its reparse point. */
 int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct e4_inode *in, const char *target,
                     unsigned tlen) {
     struct e4_fs *fs = in->fs;
@@ -571,8 +573,9 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
         err = E4_ERR_NOENT;
     if (err)
         return err;
-    /* what fallocate left behind on a regular file; a directory's one block goes with the
-     * change itself (a crash in between would leave a directory without blocks) */
+    /* Free any blocks that fallocate left on a regular file. A directory's block is freed as
+     * part of the change itself, as otherwise a crash in between would leave a directory without
+     * any blocks. */
     if (!was_dir || in->size > fs->block_size)
         err = e4_free_range(in, 0, UINT32_MAX);
     if (err)
@@ -581,7 +584,8 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     uint8_t *tblk = target_block(fs, target, tlen);
     if (!tblk && tlen >= sizeof(e4_raw(in)->i_block))
         return E4_ERR_NOMEM;
-    /* a directory is gone before the target's block is there: that one must not be missing */
+    /* The directory is gone before the block for the target has been allocated, so make sure
+     * that there's one available. */
     if (was_dir) {
         err = e4_reserve_clusters(fs, 4);
         if (!err) {
@@ -594,7 +598,7 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
             return err;
         }
     }
-    bool nospc_retried = was_dir; /* (that one can't be tried again: it has its space) */
+    bool nospc_retried = was_dir; /* we can't retry for a directory, but it already has its space */
 retry_symlink:
     err = e4_tx_begin(fs, NAMEI_CREDITS, &h);
     if (err) {
@@ -603,7 +607,8 @@ retry_symlink:
         e4_os_free(tblk);
         return err;
     }
-    /* the last step sets the entry's type: an inline directory gets its block now */
+    /* The last step changes the type of the entry, so make sure that an inline directory gets
+     * its block now. */
     err = e4_dir_add_prepare(&h, dir);
     if (err) {
         if (was_dir)
@@ -633,7 +638,7 @@ retry_symlink:
             err = e4_dir_count_dec(&h, in->ino);
     }
     if (!err) {
-        /* a file that can't get its target stays what it was */
+        /* If the target can't be stored, leave the file as it was. */
         uint16_t old_mode = in->mode;
         uint32_t old_flags = in->flags;
         uint32_t old_block[E4_N_BLOCKS];
@@ -650,8 +655,8 @@ retry_symlink:
             e4_memcpy(e4_raw(in)->i_block, old_block, sizeof(old_block));
             e4_inode_set_size(in, 0);
         } else if (err) {
-            /* (the last block went to someone else after all) an empty file: not what was
-             * asked for, but not a directory without blocks either */
+            /* Something else got the last block after all. Leave an empty file. This isn't what
+             * was asked for, but it's better than a directory without blocks. */
             in->mode = (uint16_t)(E4_S_IFREG | 0644);
             e4_raw(in)->i_mode = in->mode;
             e4_inode_set_size(in, 0);
@@ -659,7 +664,7 @@ retry_symlink:
             if (!e)
                 e = e4_dir_set(&h, dir, name, len, in->ino, e4_mode_to_ft(in->mode));
             if (e)
-                err = e; /* (a half-done change: e4_tx_end_err) */
+                err = e; /* the change is incomplete, see e4_tx_end_err */
         }
     } else if (was_dir)
         e4_unreserve_clusters(fs, 4);

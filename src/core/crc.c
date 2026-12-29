@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * CRC32C (Castagnoli, reflected polynomial 0x82F63B78; slicing by 8) and CRC16 (ANSI,
- * reflected polynomial 0xA001), as ext4 and jbd2 use them. Tables are built on first use. */
+ * CRC32C (Castagnoli, reflected polynomial 0x82F63B78, slicing by 8) and CRC16 (ANSI, reflected
+ * polynomial 0xA001), as used by ext4 and jbd2. The tables are created when first used. */
 
 #include "e4_crc.h"
 
@@ -42,9 +42,10 @@ void e4_crc_init(void) {
     tables_ready = 1;
 }
 
-/* Linux's crc32c_le(): no pre- or post-inversion here; callers seed with ~0 as ext4 does.
- * Uses hardware SSE4.2 CRC32 (general-purpose integer registers only, safe in kernel mode
- * without saving FPU/XMM state) when available, falling back to slicing-by-8. */
+/* Equivalent to crc32c_le() in Linux. This doesn't invert anything, so callers use ~0 as the
+ * seed, as ext4 does. If the CPU has SSE4.2 we use its CRC32 instruction. That only needs
+ * general-purpose registers, so there's no need to save the FPU state in the kernel. Otherwise
+ * this uses slicing by 8. */
 uint32_t e4_crc32c(uint32_t crc, const void* data, size_t len) {
     const uint8_t* p = data;
 

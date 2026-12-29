@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (c) 2014 SGI. All rights reserved.
  *
- * Linux fs/unicode/utf8n.h (Olaf Weber, SGI; Gabriel Krisman Bertazi, Collabora),
- * adapted to the core: kernel headers replaced by the definitions it uses. */
+ * Linux fs/unicode/utf8n.h (Olaf Weber, SGI; Gabriel Krisman Bertazi, Collabora), adapted to the
+ * core by replacing the kernel headers with the definitions that it uses. */
 #ifndef UTF8NORM_H
 #define UTF8NORM_H
 

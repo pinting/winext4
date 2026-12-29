@@ -1,37 +1,40 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * jbd2 journal recovery, after Linux fs/jbd2/recovery.c (Stephen C. Tweedie, Red Hat):
- * a scan pass finds the last complete transaction, a revoke pass collects revoke
- * records, a replay pass writes the logged blocks home. Checksums v2/v3 are verified.
- * A read-only mount replays into pinned cache buffers (the overlay) instead of the disk.
- * The fast-commit area isn't replayed: if it holds fast commits of the transaction that was
- * running at the crash (changes Linux acknowledged to fsync), the volume is mounted
- * read-only and recovered in memory only, so that Linux or e2fsck can still replay them. */
+ * Recovery of jbd2 journals, based on Linux fs/jbd2/recovery.c (Stephen C. Tweedie, Red Hat).
+ * The first pass finds the last complete transaction, the second one collects revoke records,
+ * and the third writes the logged blocks to their home locations. We check v2 and v3 checksums.
+ * For a read-only mount the blocks go into pinned cache buffers (the overlay) rather than to
+ * disk.
+ *
+ * We don't replay the fast-commit area. If it has fast commits for the transaction running at
+ * the time of the crash, these are changes for which Linux has already returned from fsync. In
+ * that case the volume is mounted read-only and recovered only in memory, so that Linux or
+ * e2fsck can still replay them. */
 
 #include "e4_int.h"
 
 struct revoke_tab {
     uint64_t *blk;
     uint32_t *seq;
-    uint32_t size, used;    /* open addressing; size is a power of two */
+    uint32_t size, used;    /* Uses open addressing. size is a power of two. */
 };
 
 struct jrec {
     struct e4_fs *fs;
     struct e4_inode *jinode;
     struct jbd2_super jsb;
-    uint32_t first, last;   /* log area [first, last) */
-    uint32_t fc_end;        /* fast-commit area [last, fc_end); fc_end == last: none */
+    uint32_t first, last;   /* the log area is [first, last) */
+    uint32_t fc_end;        /* the fast-commit area is [last, fc_end), or empty if fc_end == last */
     uint32_t bs;
     bool csum2, csum3, is64;
     uint32_t csum_seed;
     uint32_t tag_bytes;
-    struct e4_map run;      /* cached mapping of journal blocks */
+    struct e4_map run;      /* cached mapping of the journal's blocks */
     uint8_t *buf;           /* one block */
     uint8_t *data;          /* one block */
     struct revoke_tab rv;
-    uint32_t end_tid;       /* first transaction not to replay */
+    uint32_t end_tid;       /* the first transaction that isn't replayed */
     uint32_t replayed, revoked, bad_csum;
     bool overlay;
 };
@@ -107,7 +110,7 @@ static int revoke_set(struct jrec *j, uint64_t blk, uint32_t seq) {
     return 0;
 }
 
-/* revoked in transaction seq or later */
+/* Whether a block was revoked in transaction seq or later. */
 static bool revoked(struct jrec *j, uint64_t blk, uint32_t seq) {
     struct revoke_tab *t = &j->rv;
     if (!t->size)
@@ -154,7 +157,7 @@ static bool tag_csum_ok(struct jrec *j, const uint8_t *tag, const uint8_t *data,
     return ((const struct jbd2_block_tag *)tag)->t_checksum == be16((uint16_t)c);
 }
 
-/* a tag's block number and flags */
+/* Returns the block number and flags from a tag. */
 static void tag_decode(struct jrec *j, const uint8_t *tag, uint64_t *blk, uint32_t *flags) {
     if (j->csum3) {
         const struct jbd2_block_tag3 *t = (const void *)tag;
@@ -171,7 +174,7 @@ static void tag_decode(struct jrec *j, const uint8_t *tag, uint64_t *blk, uint32
     }
 }
 
-/* iterates a descriptor block's tags; cb returns nonzero to stop */
+/* Calls cb for each tag in a descriptor block. If it returns nonzero we stop. */
 typedef int (*tag_cb)(struct jrec *j, const uint8_t *tag, uint64_t blk, uint32_t flags, uint32_t index, void *ctx);
 
 static int for_each_tag(struct jrec *j, const uint8_t *blk, tag_cb cb, void *ctx, uint32_t *count) {
@@ -200,7 +203,7 @@ static int for_each_tag(struct jrec *j, const uint8_t *blk, tag_cb cb, void *ctx
 enum { PASS_SCAN, PASS_REVOKE, PASS_REPLAY };
 
 struct replay_ctx {
-    uint32_t log_block;     /* journal block of the tag's data */
+    uint32_t log_block;     /* block in the journal containing the tag's data */
     uint32_t seq;
 };
 
@@ -217,7 +220,7 @@ static int write_home(struct jrec *j, uint64_t blk, const uint8_t *data) {
         uint32_t old = __atomic_fetch_or(&b->flags, E4_BUF_UPTODATE | E4_BUF_PINNED | E4_BUF_OVERLAY, __ATOMIC_RELEASE);
         __atomic_and_fetch(&b->flags, ~E4_BUF_VERIFIED, __ATOMIC_RELAXED);
         if (!(old & E4_BUF_OVERLAY))
-            fs->overlay_count++; /* keep the reference: pinned until unmount */
+            fs->overlay_count++; /* keeps the reference, so the buffer stays pinned until unmount */
         else
             e4_brelse(b);
         return 0;
@@ -259,7 +262,8 @@ static int one_pass(struct jrec *j, int pass) {
     bool check_time = false;
     int err;
 
-    /* (once around at most: a damaged log of descriptors without a commit has no end) */
+    /* Go around the log once at most. If it's damaged, it could consist of descriptors without
+     * any commit. */
     for (; walked < j->last - j->first; walked++) {
         if (pass != PASS_SCAN && tid_geq(next_tid, j->end_tid))
             break;
@@ -286,7 +290,7 @@ static int one_pass(struct jrec *j, int pass) {
                 err = for_each_tag(j, j->buf, replay_tag, &rc, &count);
                 if (err)
                     return err;
-                /* replay_tag read into j->data; j->buf (the descriptor) is intact */
+                /* replay_tag has read into j->data, so the descriptor in j->buf is still there. */
             } else {
                 for_each_tag(j, j->buf, NULL, NULL, &count);
             }
@@ -297,7 +301,7 @@ static int one_pass(struct jrec *j, int pass) {
                 const struct jbd2_commit_header *c = (const void *)j->buf;
                 uint64_t t = be64(c->h_commit_sec);
                 if (!commit_csum_ok(j, j->buf) || (check_time && t < last_commit_time)) {
-                    /* an incomplete or stale transaction ends the log */
+                    /* An incomplete or old transaction marks the end of the log. */
                     if (!commit_csum_ok(j, j->buf))
                         E4_WARN("journal: transaction %u has a bad commit checksum, recovery stops before it", next_tid);
                     break;
@@ -406,15 +410,16 @@ static int load_jsb(struct jrec *j, char *why, size_t why_len) {
     return 0;
 }
 
-/* ext4 fast-commit tags (Linux fs/ext4/fast_commit.h): a tag and its length, packed in the
- * fast-commit blocks, which start with a head and end each commit with a tail */
+/* Tags for fast commits (Linux fs/ext4/fast_commit.h). The blocks contain tags with their
+ * lengths, one after the other. The area starts with a head, and each commit ends with a tail. */
 #define EXT4_FC_TAG_PAD     7
 #define EXT4_FC_TAG_TAIL    8
 #define EXT4_FC_TAG_HEAD    9
 
-/* whether the fast-commit area holds a complete fast commit of transaction tid (the one
- * running at the crash: Linux replays those after the full commits). Checksums aren't
- * checked, so a damaged one counts too: it only costs a read-only mount. */
+/* Whether the fast-commit area contains a complete fast commit for transaction tid. This is the
+ * one that was running at the time of the crash, and Linux replays these after the full commits.
+ * We don't check checksums, so this can return true for a damaged one. The only consequence is a
+ * read-only mount. */
 static bool fc_pending(struct jrec *j, uint32_t tid) {
     bool head = false;
 
@@ -429,7 +434,8 @@ static bool fc_pending(struct jrec *j, uint32_t tid) {
             if (off + 4 + len > j->bs)
                 return false;
             if (!head) {
-                /* the first tag of the area is the head, of this transaction or stale */
+                /* The area starts with a head, belonging either to this transaction or to an
+                 * older one. */
                 if (tag != EXT4_FC_TAG_HEAD || len < 8 || e4_le32(v + 4) != tid)
                     return false;
                 head = true;
@@ -441,7 +447,7 @@ static bool fc_pending(struct jrec *j, uint32_t tid) {
                 return false;
             off += 4 + len;
             if (tag == EXT4_FC_TAG_PAD)
-                break;  /* the rest of the block */
+                break;  /* nothing else in this block */
         }
     }
     return false;
@@ -499,7 +505,8 @@ int e4_journal_recover(struct e4_fs *fs, char *why, size_t why_len) {
            be32(j.jsb.s_sequence), j.end_tid - 1, j.replayed, j.overlay ? " into memory" : "", j.revoked, j.bad_csum);
 done:
     if (!j.overlay) {
-        /* the replayed blocks are home: empty the journal and clear needs_recovery */
+        /* The replayed blocks are all in their home locations, so mark the journal as empty and
+         * clear needs_recovery. */
         err = e4_os_flush(fs->dev);
         if (err)
             goto out;

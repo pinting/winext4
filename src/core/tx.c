@@ -1,54 +1,64 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Transactions and the journal writer. The on-disk format is jbd2's
- * (Linux fs/jbd2/commit.c, Stephen C. Tweedie, Red Hat): descriptor blocks with block
- * tags (checksum v2/v3, 64-bit block numbers, escaping), the logged blocks, a commit
- * block.
+ * Transactions and the journal writer. The on-disk format is that of jbd2 (Linux
+ * fs/jbd2/commit.c, Stephen C. Tweedie, Red Hat): descriptor blocks with tags (checksum v2/v3,
+ * 64-bit block numbers, escaping), the logged blocks, and a commit block.
  *
- * Handles hold the transaction lock shared while they change buffers; a commit takes it
- * exclusively only to close the transaction and copy its buffers (frozen copies), so the
- * next transaction can change them at once. The commit flushes (the previous
- * transaction's home writes are durable: its log may be overwritten), writes the journal
- * superblock (pointing at the log's start) and the copies to the log, flushes, writes the
- * commit block, flushes again (a home write that a power cut left on the disk without the commit
- * block couldn't be undone) and writes the copies home without waiting. The
- * log holds at most the last committed transaction, which is replayed after a crash
- * (harmless: it's the newest state of those blocks). So that no revoke records are
- * needed, a freed cluster isn't reused while the transaction that freed it may still be
- * replayed: until the next commit replaces it in the log, or a checkpoint (flush, journal
- * marked empty) when the volume is idle, clean or short of space (e4_tx_pending_free,
- * three generations). Three device syncs per commit. Without a journal the copies go
- * home and are flushed directly. */
+ * Handles hold the transaction lock shared while they change buffers. A commit takes it
+ * exclusively, but only to close the transaction and copy its buffers. The next transaction can
+ * change them right after that.
+ *
+ * A commit does the following:
+ * 1. Flush, so that the previous transaction's home writes are on disk and its log can be
+ *    overwritten.
+ * 2. Write the journal superblock, which points to the start of the log, and the copies to the
+ *    log. Flush.
+ * 3. Write the commit block and flush again. Without this flush, a power cut could leave home
+ *    writes on disk without the commit block, and they couldn't be undone.
+ * 4. Write the copies to their home locations, without waiting.
+ *
+ * This takes three device flushes. The log holds at most the last committed transaction. After a
+ * crash it gets replayed, which does no harm as it contains the latest state of those blocks.
+ *
+ * We don't write revoke records. Instead, a freed cluster isn't reused for as long as the
+ * transaction that freed it might still be replayed. That ends when the next commit replaces it
+ * in the log, or at a checkpoint, which flushes and marks the journal as empty. Checkpoints
+ * happen when the volume is idle, being cleaned or short of space. See e4_tx_pending_free, which
+ * keeps three generations.
+ *
+ * Without a journal, the copies are written to their home locations and flushed directly. */
 
 #include "e4_int.h"
 
 struct e4_txn {
     uint32_t tid;
-    uint8_t pidx;               /* its pending-free maps: fs->pend[pidx] */
+    uint8_t pidx;               /* its maps of pending frees: fs->pend[pidx] */
     struct e4_buf *head;
     uint32_t nbufs;
-    uint32_t resv;              /* the credits of its open handles */
-    uint32_t *pend_groups;      /* groups with clusters freed by this transaction */
+    uint32_t resv;              /* credits reserved by its open handles */
+    uint32_t *pend_groups;      /* groups in which this transaction has freed clusters */
     uint32_t npend, pend_cap;
-    uint32_t nall;              /* groups it holds back whole (fs->pend_all[pidx]) */
-    uint64_t nclusters;         /* its part of fs->pend_clusters */
+    uint32_t nall;              /* number of groups blocked completely (fs->pend_all[pidx]) */
+    uint64_t nclusters;         /* its share of fs->pend_clusters */
 };
 
 struct e4_jwriter {
     struct e4_inode *jinode;
     uint64_t *map;              /* physical block of each journal block */
-    uint32_t first, last;       /* the log area [first, last) */
+    uint32_t first, last;       /* the log area is [first, last) */
     bool csum2, csum3, is64;
     uint32_t csum_seed;
     uint32_t tag_bytes;
-    uint32_t seq;               /* the next transaction's id */
-    uint8_t *sb;                /* the journal superblock's block */
-    uint8_t *desc, *data;       /* blocks write_log works in (commit_lock): a transaction being
-                                 * written can't wait for memory */
-    bool live;                  /* the log holds the last transaction (home writes not flushed) */
-    uint32_t tstart, tend;      /* where it is in the log: [tstart, tend) */
-    struct e4_txn *held;        /* that transaction: its frees wait until it can't be replayed */
+    uint32_t seq;               /* ID of the next transaction */
+    uint8_t *sb;                /* the block containing the journal superblock */
+    /* Buffers for write_log, protected by commit_lock. They're allocated in advance, as a
+     * transaction being written can't wait for memory. */
+    uint8_t *desc, *data;
+    bool live;                  /* the log contains the last transaction, whose home writes haven't been flushed */
+    uint32_t tstart, tend;      /* its position in the log: [tstart, tend) */
+    /* that transaction, whose freed clusters can't be reused until it can no longer be replayed */
+    struct e4_txn *held;
 };
 
 struct frozen {
@@ -83,7 +93,7 @@ int e4_tx_init(struct e4_fs *fs) {
             return E4_ERR_NOMEM;
     if (!fs->commit_ms)
         fs->commit_ms = 5000;
-    /* without a journal: keep transactions to a few MiB of metadata */
+    /* Without a journal, limit transactions to a few MiB of metadata. */
     if (!fs->max_tx_bufs)
         fs->max_tx_bufs = (uint32_t)e4_max((8u << 20) >> fs->block_bits, 256u);
     fs->tx_hard = UINT32_MAX;
@@ -91,9 +101,9 @@ int e4_tx_init(struct e4_fs *fs) {
     return 0;
 }
 
-/* Tells the device that the clusters t freed hold nothing, before they can be reused (TRIM,
- * as Linux's discard mount option does): the caller holds commit_lock, so t's maps stay as
- * they are, and allocations go on meanwhile. A device that refuses is asked no more. */
+/* Tells the device that the clusters freed by t are unused (TRIM), as Linux's discard mount
+ * option does. This happens before they can be reused. The caller holds commit_lock, which keeps
+ * t's maps unchanged while allocations carry on. If the device refuses, we stop asking. */
 static void discard_pending(struct e4_fs *fs, struct e4_txn *t) {
     enum { MAXR = 64 };
     uint64_t r[2 * MAXR];
@@ -150,7 +160,7 @@ static void release_pending(struct e4_fs *fs, struct e4_txn *t) {
 
 void e4_tx_free(struct e4_fs *fs) {
     if (fs->running) {
-        /* buffers still on the list (a commit failed): drop them */
+        /* Drop any buffers still on the list after a failed commit. */
         struct e4_buf *b = fs->running->head;
         while (b) {
             struct e4_buf *n = b->tx_next;
@@ -227,12 +237,12 @@ int e4_tx_begin(struct e4_fs *fs, uint32_t credits, struct e4_tx *h) {
         __atomic_sub_fetch(&t->resv, credits, __ATOMIC_RELAXED);
         e4_os_unlock(fs->tx_lock);
         if (n + credits <= fs->max_tx_bufs) {
-            /* the handles open now could fill the log: let them end */
+            /* The handles open now could fill the log, so wait for them to finish. */
             e4_os_lock_excl(fs->tx_lock);
             e4_os_unlock(fs->tx_lock);
             continue;
         }
-        /* full: commit it first */
+        /* it's full, so commit it first */
         int err = e4_commit(fs);
         if (err)
             return err;
@@ -245,7 +255,7 @@ int e4_tx_dirty(struct e4_tx *h, struct e4_buf *b) {
     e4_os_lock_excl(fs->txlist_lock);
     struct e4_txn *t = fs->running;
     if (b->tx_tid != t->tid) {
-        /* referenced while on the list */
+        /* the list holds a reference to it */
         e4_os_mutex_lock(fs->bc.lock);
         b->refs++;
         e4_os_mutex_unlock(fs->bc.lock);
@@ -269,8 +279,8 @@ int e4_tx_end(struct e4_tx *h) {
 }
 
 int e4_tx_end_err(struct e4_tx *h, int err) {
-    /* other errors (no space, a name that exists...) come before any change, or after
-     * complete steps */
+    /* Any other error, such as no space or a name that already exists, happens either before
+     * anything has been changed or after complete steps. */
     if (h->dirtied && (err == E4_ERR_NOMEM || err == E4_ERR_IO || err == E4_ERR_CORRUPT))
         e4_write_failed(h->fs, err, "an operation that had changed metadata");
     int e2 = e4_tx_end(h);
@@ -286,7 +296,7 @@ int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t
     t->nclusters += count;
     fs->pend_clusters += count;
     if (fs->pend_all[t->pidx][group >> 3] & (1u << (group & 7)))
-        goto out; /* the whole group waits already */
+        goto out; /* the whole group is blocked already */
     if (!p[group]) {
         if (t->npend == t->pend_cap) {
             uint32_t nc = t->pend_cap ? t->pend_cap * 2 : 16;
@@ -308,9 +318,9 @@ int e4_tx_pending_free(struct e4_tx *h, uint32_t group, uint32_t first, uint32_t
         p[group][i >> 3] |= (uint8_t)(1u << (i & 7));
     goto out;
 whole:
-    /* no memory for the group's map: none of its free clusters is reused while this
-     * transaction may be replayed (so freeing, done halfway in an operation, doesn't fail;
-     * they aren't discarded either) */
+    /* There's no memory for the group's map, so block all of its free clusters while this
+     * transaction might be replayed. This way freeing can't fail halfway through an operation.
+     * These clusters don't get discarded either. */
     fs->pend_all[t->pidx][group >> 3] |= (uint8_t)(1u << (group & 7));
     t->nall++;
 out:
@@ -318,7 +328,7 @@ out:
     return err;
 }
 
-/* called with the allocator lock held; the pending maps change under txlist_lock */
+/* Called with the allocator lock held. The pending maps change under txlist_lock. */
 bool e4_tx_is_pending(struct e4_fs *fs, uint32_t group, uint32_t cluster) {
     bool r = false;
     if (!fs->pend[0])
@@ -359,7 +369,7 @@ void e4_jw_free(struct e4_fs *fs) {
     if (!jw)
         return;
     if (jw->held) {
-        /* the pending maps themselves go with the transactions (e4_tx_free) */
+        /* the maps themselves are freed along with the transactions, see e4_tx_free */
         e4_os_free(jw->held->pend_groups);
         e4_os_free(jw->held);
     }
@@ -372,13 +382,14 @@ void e4_jw_free(struct e4_fs *fs) {
     fs->jw = NULL;
 }
 
-/* why a volume isn't mounted, in words */
+/* the reason why a volume can't be mounted, as text */
 struct reason {
     char *text;
     size_t len;
 };
 
-/* the journal's inode, the memory for its blocks, and where they are; *blocks: how many there are */
+/* Opens the journal's inode, allocates memory for its blocks and finds out where they are. Sets
+ * *blocks to their number. */
 static int open_journal(struct e4_fs *fs, struct reason *why, uint64_t *blocks) {
     struct e4_jwriter *jw = fs->jw;
     int err = e4_iget(fs, fs->sb.s_journal_inum, &jw->jinode);
@@ -413,7 +424,7 @@ static int open_journal(struct e4_fs *fs, struct reason *why, uint64_t *blocks) 
     return e4_dev_read(fs, jw->map[0], 1, jw->sb);
 }
 
-/* whether the journal is one that this can write to, and empty */
+/* Checks that the journal is empty and that we're able to write to it. */
 static int check_journal(struct e4_fs *fs, struct reason *why) {
     const struct jbd2_super *s = (const struct jbd2_super *)fs->jw->sb;
     uint32_t type = be32(s->s_header.h_blocktype), unknown = be32(s->s_feature_incompat) & ~JBD2_KNOWN_INCOMPAT;
@@ -438,7 +449,8 @@ static int check_journal(struct e4_fs *fs, struct reason *why) {
     return 0;
 }
 
-/* the features the journal is written with, like Linux: 64-bit tags on big volumes, checksum v3 with metadata_csum */
+/* Chooses the journal features as Linux does: 64-bit tags for large volumes, and checksum v3
+ * with metadata_csum. */
 static int choose_features(struct e4_fs *fs, struct reason *why, uint32_t *features) {
     const uint32_t csums = JBD2_FEATURE_INCOMPAT_CSUM_V2 | JBD2_FEATURE_INCOMPAT_CSUM_V3;
     struct e4_jwriter *jw = fs->jw;
@@ -475,7 +487,7 @@ static int choose_features(struct e4_fs *fs, struct reason *why, uint32_t *featu
     return 0;
 }
 
-/* the part of its blocks that the log is in */
+/* Finds the part of the journal's blocks containing the log. */
 static int find_log(struct e4_fs *fs, struct reason *why, uint64_t blocks, uint32_t features) {
     struct e4_jwriter *jw = fs->jw;
     const struct jbd2_super *s = (const struct jbd2_super *)jw->sb;
@@ -527,22 +539,23 @@ int e4_jw_init(struct e4_fs *fs, char *text, size_t len) {
         e4_jw_free(fs);
         return err;
     }
-    /* Linux's j_max_transaction_buffers: a quarter of the log */
+    /* a quarter of the log, like j_max_transaction_buffers in Linux */
     fs->max_tx_bufs = (jw->last - jw->first) / 4;
-    /* what it may grow to with every open handle using all its credits (the rest is for
-     * descriptors and what the commit itself changes) */
+    /* The size it can reach if every open handle uses all of its credits. The rest is for
+     * descriptors, and for what the commit itself changes. */
     fs->tx_hard = fs->max_tx_bufs * 3;
     return 0;
 }
 
-/* tags that fit in one descriptor block (the first one also carries the UUID) */
+/* The number of tags that fit into a descriptor block. The first tag is followed by the UUID. */
 static uint32_t tags_per_desc(struct e4_fs *fs) {
     struct e4_jwriter *jw = fs->jw;
     uint32_t room = fs->block_size - sizeof(struct jbd2_header) - ((jw->csum2 || jw->csum3) ? 4 : 0) - 16;
     return room / jw->tag_bytes;
 }
 
-/* what begins like a block of the journal's own is escaped: its copy in the log starts with zeros */
+/* A block starting with the journal's magic number has to be escaped, i.e. its copy in the log
+ * starts with zeroes instead. */
 static bool is_escaped(const struct frozen *f) { return be32(e4_le32(f->data)) == JBD2_MAGIC; }
 
 static void copy_for_log(uint8_t *to, const struct frozen *f, uint32_t bs) {
@@ -564,7 +577,7 @@ static uint32_t copy_csum(struct e4_fs *fs, const struct frozen *f, uint32_t tid
     return e4_crc32c(e4_crc32c(jw->csum_seed, &seq, 4), src, fs->block_size);
 }
 
-/* the descriptor block for n copies, into jw->desc: a tag for each */
+/* Fills jw->desc with the descriptor block for n copies, with one tag for each. */
 static void fill_descriptor(struct e4_fs *fs, const struct frozen *fr, uint32_t n, uint32_t tid) {
     struct e4_jwriter *jw = fs->jw;
     uint8_t *desc = jw->desc;
@@ -608,10 +621,11 @@ static void fill_descriptor(struct e4_fs *fs, const struct frozen *fr, uint32_t 
     }
 }
 
-/* how many blocks are written at once at most */
+/* Returns the maximum number of blocks to write at once. */
 static uint32_t longest_run(struct e4_fs *fs) { return e4_max(1u, (256u << 10) >> fs->block_bits); }
 
-/* jw->desc and the n copies it describes, to the log from pos on; run: room for longest_run() blocks, or NULL */
+/* Writes jw->desc and the n copies it describes to the log, starting at pos. run is either NULL
+ * or a buffer of longest_run() blocks. */
 static int write_copies(struct e4_fs *fs, uint32_t pos, const struct frozen *fr, uint32_t n, uint8_t *run) {
     struct e4_jwriter *jw = fs->jw;
     uint32_t bs = fs->block_size, total = 1 + n, most = run ? longest_run(fs) : 1;
@@ -661,7 +675,8 @@ static int write_commit_block(struct e4_fs *fs, uint32_t pos, uint32_t tid) {
     return e4_dev_write(fs, jw->map[pos], 1, c, E4_IO_DURABLE);
 }
 
-/* writes the log: descriptor blocks, each with its copies, then (after a flush) the commit block */
+/* Writes the log: descriptor blocks, each followed by its copies, and after a flush the commit
+ * block. */
 static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t tid) {
     struct e4_jwriter *jw = fs->jw;
     uint32_t per = tags_per_desc(fs), need = n + (n + per - 1) / per + 1;
@@ -669,20 +684,20 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
 
     if (need > jw->last - jw->first)
         return e4_write_failed(fs, E4_ERR_NOSPC, "a transaction larger than the journal");
-    /* after the last transaction (still the one replayed until the superblock moves past
-     * it, so it must stay intact); at the start when it doesn't fit */
+    /* Start after the last transaction. That one has to stay intact, as it would be replayed
+     * until the superblock points past it. If there isn't enough room, start at the beginning. */
     uint32_t pos = jw->live ? jw->tend : jw->first;
     if (pos + need > jw->last)
         pos = jw->first;
     if (jw->live && pos < jw->tend && pos + need > jw->tstart) {
-        /* it would overwrite the last transaction (whose home writes are durable): the
-         * journal is marked empty first */
+        /* This would overwrite the last transaction. Its home writes are already on disk, so
+         * mark the journal as empty first. */
         err = jsb_write(fs, 0, tid, E4_IO_DURABLE);
         if (err)
             return err;
     }
     uint32_t tstart = pos;
-    uint8_t *run = e4_os_alloc((size_t)longest_run(fs) * fs->block_size); /* (block by block without it) */
+    uint8_t *run = e4_os_alloc((size_t)longest_run(fs) * fs->block_size); /* if this fails, write one block at a time */
     for (uint32_t i = 0; i < n && !err;) {
         uint32_t cnt = e4_min(per, n - i);
         fill_descriptor(fs, fr + i, cnt, tid);
@@ -691,8 +706,8 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
         i += cnt;
     }
     e4_os_free(run);
-    /* the journal superblock points at the transaction; everything before the commit
-     * block must be on the medium first */
+    /* The journal superblock points to the transaction. Everything before the commit block has
+     * to be on disk before that is written. */
     if (!err)
         err = jsb_write(fs, tstart, tid, 0);
     if (!err)
@@ -706,7 +721,7 @@ static int write_log(struct e4_fs *fs, struct frozen *fr, uint32_t n, uint32_t t
     return err;
 }
 
-/* sorts by block number (heap sort: no recursion, no allocation) */
+/* Sorts by block number. This is a heapsort, as it needs neither recursion nor extra memory. */
 static void sift(struct frozen *a, uint32_t start, uint32_t end) {
     uint32_t root = start;
     while (2 * root + 1 < end) {
@@ -735,7 +750,7 @@ static void sort_frozen(struct frozen *a, uint32_t n) {
     }
 }
 
-/* writes the copies home, contiguous runs together */
+/* Writes the copies to their home locations, combining contiguous blocks. */
 static int write_home(struct e4_fs *fs, struct frozen *fr, uint32_t n, bool flush) {
     uint32_t bs = fs->block_size, max_run = longest_run(fs);
     uint8_t *run = e4_os_alloc((size_t)max_run * bs);
@@ -760,7 +775,7 @@ static int write_home(struct e4_fs *fs, struct frozen *fr, uint32_t n, bool flus
     return err;
 }
 
-/* the superblock with the current counters, into its buffer in the closing transaction */
+/* Copies the superblock with the current counters to its buffer in the transaction being closed. */
 static int super_to_buffer(struct e4_fs *fs, struct e4_tx *h) {
     uint64_t blk = E4_SUPER_OFFSET >> fs->block_bits;
     uint32_t off = E4_SUPER_OFFSET & (fs->block_size - 1);
@@ -773,18 +788,18 @@ static int super_to_buffer(struct e4_fs *fs, struct e4_tx *h) {
     if (fs->csum)
         fs->sb.s_checksum = e4_csum_super(&fs->sb);
     e4_memcpy(b->data + off, &fs->sb, sizeof(fs->sb));
-    __atomic_store_n(&fs->sb_dirty, 0, __ATOMIC_RELEASE); /* (a change from here on is another one) */
+    __atomic_store_n(&fs->sb_dirty, 0, __ATOMIC_RELEASE); /* any change after this counts as a new one */
     e4_os_unlock(fs->sb_lock);
     err = e4_tx_dirty(h, b);
     e4_brelse(b);
     return err;
 }
 
-/* the buffers of a closing transaction, as they are then */
+/* The contents of a transaction's buffers at the time it was closed. */
 struct copies {
     struct frozen *fr;
     uint32_t n;
-    uint8_t *slab;      /* all in one piece, if there was the memory for it */
+    uint8_t *slab;      /* a single allocation for everything, or NULL if there wasn't enough memory */
 };
 
 static void free_copies(struct copies *c) {
@@ -812,18 +827,18 @@ static int take_copies(struct e4_fs *fs, struct e4_txn *t, struct copies *c) {
     return 0;
 }
 
-/* The running transaction closes, and next runs from now on. *closed stays NULL if there's nothing to commit; after an
- * error, the transaction stays open. commit_lock is held. */
+/* Closes the running transaction and replaces it with next. *closed stays NULL if there's
+ * nothing to commit. On error, the transaction stays open. Called with commit_lock held. */
 static int close_running(struct e4_fs *fs, struct e4_txn *next, struct e4_txn **closed, struct copies *c) {
     struct e4_txn *t;
     int err = 0;
 
     e4_os_lock_excl(fs->tx_lock);
-    /* (before the running transaction and sb_dirty change: see e4_commit_pending) */
+    /* Set this before changing the running transaction and sb_dirty, see e4_commit_pending. */
     __atomic_store_n(&fs->committing, true, __ATOMIC_RELEASE);
     t = fs->running;
     if (fs->write_error) {
-        err = E4_ERR_IO; /* a handle that ended meanwhile left a half-done change in it (e4_tx_end_err) */
+        err = E4_ERR_IO; /* a handle that failed in the meantime left a change half done, see e4_tx_end_err */
         goto out;
     }
     if (t->nbufs == 0 && !__atomic_load_n(&fs->sb_dirty, __ATOMIC_RELAXED)) {
@@ -832,15 +847,16 @@ static int close_running(struct e4_fs *fs, struct e4_txn *next, struct e4_txn **
     }
     struct e4_tx h = {fs, 1, t->tid, 0};
     err = e4_quota_sync(&h);
-    /* Not for the counters alone: as with Linux, a mount takes them from the descriptors. Each time the superblock is
-     * written, a power cut can leave half of it, and only mend_super helps then. */
+    /* Don't write the superblock only because of the counters. A mount takes these from the
+     * descriptors, as Linux does. Each time we write it, a power cut can leave half of it, and
+     * then only mend_super can help. */
     if (!err && __atomic_load_n(&fs->sb_dirty, __ATOMIC_ACQUIRE))
         err = super_to_buffer(fs, &h);
     if (!err)
         err = take_copies(fs, t, c);
     if (err)
         goto out;
-    /* the buffers leave the running list (they stay dirty until home) */
+    /* Remove the buffers from the running list. They stay dirty until they've been written home. */
     e4_os_lock_excl(fs->txlist_lock);
     for (uint32_t i = 0; i < c->n; i++) {
         struct e4_buf *b = c->fr[i].buf;
@@ -849,8 +865,8 @@ static int close_running(struct e4_fs *fs, struct e4_txn *next, struct e4_txn **
         b->commits++;
     }
     if (fs->jw)
-        t->tid = fs->jw->seq;   /* transaction ids follow the journal's sequence */
-    next->tid = t->tid + 1 ? t->tid + 1 : 1; /* (0: on no list) */
+        t->tid = fs->jw->seq;   /* transaction IDs are the journal's sequence numbers */
+    next->tid = t->tid + 1 ? t->tid + 1 : 1; /* 0 means that a buffer isn't on any list */
     __atomic_store_n(&fs->running, next, __ATOMIC_RELEASE);
     e4_os_unlock(fs->txlist_lock);
     *closed = t;
@@ -859,14 +875,14 @@ out:
     return err;
 }
 
-/* to the log, then home; frees t */
+/* Writes t to the log and then home, and frees it. */
 static int write_transaction(struct e4_fs *fs, struct e4_txn *t, struct copies *c) {
     uint64_t t0 = e4_os_ticks_ms();
     int err = 0;
 
     sort_frozen(c->fr, c->n);
     if (fs->jw) {
-        /* the last transaction's home writes are durable before its log is overwritten */
+        /* The last transaction's home writes have to be on disk before we overwrite its log. */
         if (fs->jw->live)
             err = e4_os_flush(fs->dev);
         if (!err)
@@ -892,8 +908,8 @@ static int write_transaction(struct e4_fs *fs, struct e4_txn *t, struct copies *
         if (--b->commits == 0 && b->tx_tid == 0 && !err)
             __atomic_and_fetch(&b->flags, ~E4_BUF_DIRTY, __ATOMIC_RELEASE);
     }
-    /* the frees of this transaction are on disk now. Without a journal its clusters may be
-     * reused; with one, those of the transaction it replaced in the log may */
+    /* This transaction's frees are now on disk. Without a journal, its clusters can be reused.
+     * With one, only those of the transaction that it replaced in the log can. */
     struct e4_txn *done = t;
     if (fs->jw && !err) {
         done = fs->jw->held;
@@ -913,14 +929,14 @@ static int write_transaction(struct e4_fs *fs, struct e4_txn *t, struct copies *
     return err;
 }
 
-/* quota slots for ids that had none, in the transaction about to close (a handle that ignores
- * the size limit: this may run from e4_tx_begin) */
+/* Creates quota entries for IDs that didn't have any, as part of the transaction about to be
+ * closed. The handle ignores the size limit, as this can be called from e4_tx_begin. */
 static int prepare_quota(struct e4_fs *fs) {
     e4_os_lock_shared(fs->tx_lock);
     struct e4_tx h = {fs, 64, fs->running->tid, 0};
     int err = e4_quota_prepare_pending(&h);
     e4_os_unlock(fs->tx_lock);
-    /* (without memory: still pending, the next commit tries again) */
+    /* If we're out of memory it stays pending, and the next commit tries again. */
     return err && err != E4_ERR_NOMEM ? e4_write_failed(fs, err, "quota file update") : err;
 }
 
@@ -938,7 +954,7 @@ static int commit(struct e4_fs *fs, bool *wrote) {
     if (err)
         return err;
     e4_os_lock_excl(fs->commit_lock);
-    if (!fs->readonly) { /* (it can have been shut down meanwhile) */
+    if (!fs->readonly) { /* it might have been shut down in the meantime */
         next = txn_new(0, (uint8_t)((fs->running->pidx + 1) % 3));
         err = next ? close_running(fs, next, &closed, &c) : E4_ERR_NOMEM;
     }
@@ -958,18 +974,18 @@ int e4_commit(struct e4_fs *fs) {
     return commit(fs, &wrote);
 }
 
-/* What was done and written before the call is on the medium when it returns: for write-through. A commit
- * flushes the device's cache; when there is nothing to commit, or another thread has just done it,
- * the data still needs a flush of its own. */
+/* Makes sure that everything done and written before this call is on disk when it returns, for
+ * write-through. A commit flushes the device's cache. If there's nothing to commit, or another
+ * thread has just done it, the data still has to be flushed. */
 int e4_sync(struct e4_fs *fs) {
     bool wrote = false;
     int err = commit(fs, &wrote);
     return err || wrote ? err : e4_os_flush(fs->dev);
 }
 
-/* Empties the log: the last transaction's home writes made durable, the journal marked
- * empty, its frees released. For an idle volume, a clean one, and allocations short of
- * space. */
+/* Empties the log. This flushes the last transaction's home writes, marks the journal as empty
+ * and releases the freed clusters. Used when a volume is idle, is being marked as clean, or
+ * doesn't have enough space for an allocation. */
 int e4_checkpoint(struct e4_fs *fs) {
     struct e4_jwriter *jw = fs->jw;
     struct e4_txn *t;
@@ -1007,25 +1023,25 @@ int e4_checkpoint(struct e4_fs *fs) {
 }
 
 static uint32_t running_bufs(struct e4_fs *fs) {
-    /* (a commit may replace the running transaction and free it) */
+    /* a commit might replace the running transaction and free it */
     e4_os_lock_shared(fs->txlist_lock);
     uint32_t n = fs->running->nbufs;
     e4_os_unlock(fs->txlist_lock);
     return n;
 }
 
-/* whether anything is left to commit or to checkpoint; commit_lock held */
+/* Whether there's anything left to commit or checkpoint. Called with commit_lock held. */
 bool e4_tx_unclean(struct e4_fs *fs) { return running_bufs(fs) || (fs->jw && fs->jw->live); }
 
-/* the log holds a transaction and the volume has been quiet for a commit interval */
+/* Whether the log has a transaction, and the volume has been idle for a commit interval. */
 bool e4_checkpoint_due(struct e4_fs *fs) {
     if (!fs->jw || !__atomic_load_n(&fs->jw->live, __ATOMIC_RELAXED) || fs->readonly || fs->write_error)
         return false;
     return e4_os_ticks_ms() - __atomic_load_n(&fs->last_commit_ms, __ATOMIC_RELAXED) >= fs->commit_ms;
 }
 
-/* clusters freed but not reusable yet: by the running transaction, by one that is being committed, and by
- * the one left in the log */
+/* Returns the number of clusters which have been freed but can't be reused yet. They belong to
+ * the running transaction, one being committed, or the one left in the log. */
 uint64_t e4_frees_pending(struct e4_fs *fs) {
     e4_os_lock_shared(fs->txlist_lock);
     uint64_t n = fs->pend_clusters;
@@ -1044,7 +1060,7 @@ bool e4_retry_nospc(struct e4_fs *fs, int err, bool *tried) {
     if (err != E4_ERR_NOSPC || *tried)
         return false;
     *tried = true;
-    /* (nothing waits: another thread may have released it since) */
+    /* another thread might have released them already */
     return !e4_frees_pending(fs) || !e4_release_frees(fs);
 }
 
@@ -1056,8 +1072,9 @@ int e4_have_clusters(struct e4_fs *fs, uint64_t n) {
     return !wait || free >= wait + n + e4_held_back(fs) ? 0 : e4_release_frees(fs);
 }
 
-/* whether a change isn't on the disk yet: in the running transaction, or in one that another thread
- * is still writing (checked last: that thread sets it before it empties the others) */
+/* Whether there are changes that aren't on disk yet, either in the running transaction or in one
+ * being written by another thread. Check that last, as the other thread sets committing before
+ * it empties the others. */
 bool e4_commit_pending(struct e4_fs *fs) {
     if (fs->readonly || fs->write_error || !__atomic_load_n(&fs->running, __ATOMIC_ACQUIRE))
         return false;
@@ -1079,7 +1096,7 @@ bool e4_commit_due(struct e4_fs *fs) {
 
 void e4_encode_time(const struct e4_time *t, uint32_t *base, uint32_t *extra) {
     int64_t s = t->sec;
-    /* the representable range: 1901-12-13 to 2446-05-10 */
+    /* the supported range is 1901-12-13 to 2446-05-10 */
     if (s < -0x80000000ll)
         s = -0x80000000ll;
     if (s > 0x37fffffffll)

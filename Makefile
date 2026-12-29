@@ -20,7 +20,8 @@ all:
 	cmake -G Ninja -S src -B $(BUILD) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/src/cmake/clang-mingw64.cmake >/dev/null
 	cmake --build $(BUILD)
-	# Windows loads a test-signed driver with test signing on (bcdedit /set testsigning on)
+	# Windows only loads a test-signed driver if test signing is enabled (bcdedit /set testsigning
+	# on).
 	[ -f $(CERT).key ] || openssl req -x509 -newkey rsa:2048 -nodes -keyout $(CERT).key -out $(CERT).crt \
 		-days 3650 -subj "/CN=WinExt4 Test Signing" -addext basicConstraints=critical,CA:FALSE \
 		-addext keyUsage=critical,digitalSignature -addext extendedKeyUsage=codeSigning >/dev/null 2>&1

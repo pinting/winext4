@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The names of a file. An inode says how many names it has, not where they are: they are looked for, in the
- * directories where somebody expects them first, then in all of the volume's. */
+ * Finds the names of a file. An inode only stores how many names it has, but not where they are.
+ * So we search the directories given by the caller first, and then every directory on the
+ * volume. */
 #include "e4_int.h"
 #include <string.h>
 
-/* directories that are waiting to be read */
+/* initial size of the queue of directories to read */
 #define QUEUE_FIRST 256
 #define QUEUE_MAX (4u << 20)
 
@@ -16,12 +17,12 @@ struct waiting {
 
 struct search {
     const struct e4_name_search *s;
-    uint32_t ino;               /* the file */
-    uint32_t dir;               /* being read */
-    uint32_t dotdot;            /* what it says its parent is */
-    uint32_t left;              /* names not found yet */
-    bool ended;                 /* by who asked */
-    bool walk;                  /* directories in it are read later */
+    uint32_t ino;               /* the file we're looking for */
+    uint32_t dir;               /* directory being read */
+    uint32_t dotdot;            /* the parent of that according to its ".." entry */
+    uint32_t left;              /* number of names still to be found */
+    bool ended;                 /* the callback has ended the search */
+    bool walk;                  /* add any subdirectories to the queue */
     int err;
     struct waiting *queue;
     uint32_t count, room;
@@ -66,14 +67,14 @@ static int entry(void *ctx, const char *name, unsigned len, uint32_t ino, unsign
     return w->err != 0;
 }
 
-/* parent: where the directory was found (0: it doesn't matter) */
+/* parent is the directory containing this one, or 0 if we don't need to check. */
 static int read_directory(struct e4_fs *fs, struct search *w, uint32_t ino, uint32_t parent) {
     uint32_t before = w->count;
     struct e4_inode *dir;
     int err = e4_iget(fs, ino, &dir);
 
     if (err)
-        return err == E4_ERR_NOMEM ? err : 0;   /* (gone, or damaged: the others can be read) */
+        return err == E4_ERR_NOMEM ? err : 0;   /* if it's gone or damaged, we can still read the others */
     if (!e4_is_dir(dir) || (dir->flags & E4_ENCRYPT_FL)) {
         e4_iput(dir);
         return 0;
@@ -88,7 +89,8 @@ static int read_directory(struct e4_fs *fs, struct search *w, uint32_t ino, uint
         return w->err;
     if (err == E4_ERR_NOMEM)
         return err;
-    /* each directory is in one other: those of a damaged volume could go round in circles */
+    /* Each directory has exactly one parent. If we didn't check this, we could go round in
+     * circles on a damaged volume. */
     if (parent && w->dotdot != parent)
         w->count = before;
     return 0;
@@ -104,7 +106,7 @@ int e4_find_names(struct e4_inode *file, const uint32_t *hints, unsigned nhints,
     if (e4_is_dir(file)) {
         uint32_t up;
 
-        /* its one name is where ".." says */
+        /* a directory's only name is in the parent given by ".." */
         if (file->ino == E4_ROOT_INO)
             return 0;
         e4_ilock_shared(file);
@@ -141,7 +143,7 @@ int e4_find_names(struct e4_inode *file, const uint32_t *hints, unsigned nhints,
             err = E4_ERR_BUSY;
             break;
         }
-        /* (the names in there are found already, what else is in there isn't) */
+        /* we've already found the names in these, but not their subdirectories */
         for (unsigned i = 0; i < nhints; i++)
             known |= hints[i] == d.ino;
         w.ino = known ? 0 : file->ino;

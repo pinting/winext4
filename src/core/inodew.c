@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Inode writing: write-back into the inode table, new inodes (Linux __ext4_new_inode,
- * fs/ext4/ialloc.c), time stamps, link counts, and deleting inodes at their last
- * reference (ext4_evict_inode, fs/ext4/inode.c). */
+ * Writing inodes. This covers writing them to the inode table, creating them (Linux
+ * __ext4_new_inode in fs/ext4/ialloc.c), timestamps, link counts, and deleting them when the
+ * last reference is gone (ext4_evict_inode in fs/ext4/inode.c). */
 
 #include "e4_int.h"
 
@@ -35,7 +35,7 @@ uint32_t e4_inode_links(struct e4_inode *in) { return e4_raw(in)->i_links_count;
 void e4_inode_set_links(struct e4_inode *in, uint32_t links) {
     struct e4_fs *fs = in->fs;
     if (e4_is_dir(in) && links >= E4_LINK_MAX) {
-        /* dir_nlink: "many" */
+        /* with dir_nlink, this means that there are too many to count */
         links = 1;
         if (!e4_ro_compat(fs, E4_RO_COMPAT_DIR_NLINK)) {
             e4_os_lock_excl(fs->sb_lock);
@@ -109,8 +109,8 @@ int e4_inode_write(struct e4_tx *h, struct e4_inode *in) {
     err = e4_bread(fs, blk, &b);
     if (err)
         return err;
-    /* encoded and copied under one lock: another orphan may be changing the link in i_dtime
-     * (orphan.c) */
+    /* Encode and copy it under the same lock, as another orphan might be changing the link in
+     * i_dtime, see orphan.c. */
     e4_lock *l = e4_bc_shard(fs, blk);
     e4_os_lock_excl(l);
     r->i_mode = in->mode;
@@ -128,7 +128,7 @@ int e4_inode_write(struct e4_tx *h, struct e4_inode *in) {
     return err;
 }
 
-/* flags a new inode inherits from its directory (Linux: ext4_mask_flags) */
+/* Returns the flags that a new inode inherits from its directory, like ext4_mask_flags in Linux. */
 static uint32_t inherit_flags(uint32_t dflags, uint16_t mode) {
     uint32_t f = dflags & E4_FL_INHERITED;
     switch (mode & E4_S_IFMT) {
@@ -151,7 +151,7 @@ void e4_ext_init_root(struct e4_inode *in) {
     in->flags |= E4_EXTENTS_FL;
 }
 
-/* a new inode's memory, for e4_inode_new: got before a transaction changes anything */
+/* Allocates memory for e4_inode_new, before a transaction changes anything. */
 struct e4_inode *e4_inode_mem(struct e4_fs *fs) {
     struct e4_inode *in = e4_os_zalloc(sizeof(*in));
     if (!in)
@@ -174,7 +174,8 @@ void e4_inode_mem_free(struct e4_inode *in) {
     e4_os_free(in);
 }
 
-/* mem: from e4_inode_mem (taken, whatever happens), or NULL to get it here */
+/* mem comes from e4_inode_mem, and this function always takes ownership of it. If it's NULL we
+ * allocate it here. */
 int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t uid, uint32_t gid,
                  struct e4_inode *mem, struct e4_inode **out) {
     struct e4_fs *fs = h->fs;
@@ -182,7 +183,8 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     uint32_t ino;
     int err;
 
-    /* the memory first: after the number is taken, a failure leaves a change to undo */
+    /* Allocate the memory first, as after allocating the number we would have to undo that on
+     * failure. */
     in = mem ? mem : e4_inode_mem(fs);
     if (!in)
         return E4_ERR_NOMEM;
@@ -195,7 +197,8 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     if (dir && (dir->flags & E4_PROJINHERIT_FL) && fs->inode_size > E4_GOOD_OLD_INODE_SIZE &&
         E4_FITS_IN_INODE(in->extra_isize, i_projid))
         projid = e4_inode_projid(dir);
-    /* the quota slots too (a slot without usage is a complete change) */
+    /* Do the same for the quota entries. An entry without any usage is a complete change by
+     * itself. */
     err = e4_quota_prepare(h, uid, gid, projid);
     if (!err)
         err = e4_new_inode_nr(h, dir, (mode & E4_S_IFMT) == E4_S_IFDIR, &ino);
@@ -238,8 +241,9 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     in->csum_seed = fs->csum ? e4_inode_seed(fs, ino, r->i_generation) : 0;
     e4_inode_touch(in, E4_T_ATIME | E4_T_MTIME | E4_T_CTIME | E4_T_CRTIME);
 
-    /* into the icache: a referenced inode with this number is a stale reference (an
-     * unreferenced cached one can't be: freed inodes aren't kept, but don't trust it) */
+    /* Add it to the inode cache. If there's a referenced inode with this number, that reference
+     * is out of date. There shouldn't be an unreferenced one, as we don't keep freed inodes, but
+     * make sure of it. */
     e4_icache_forget(fs, ino);
     if (!e4_icache_add(fs, in)) {
         e4_os_lock_free(in->lock);
@@ -248,7 +252,7 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
         return e4_corrupt(fs, "a free inode is in use", ino);
     }
 
-    /* (e4_inode_discard takes the charge back) */
+    /* e4_inode_discard undoes the charge */
     err = e4_quota_check(in, 0, 1);
     e4_quota_charge(in, 0, 1);
     if (!err)
@@ -263,8 +267,8 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     return 0;
 }
 
-/* gives up a new inode inside the handle that made it (it never got a name); if that
- * fails, the handle's changes must not be committed: the volume becomes read-only */
+/* Abandons a new inode inside the handle that created it, before it has got a name. If this
+ * fails, the handle's changes can't be committed, so the volume becomes read-only. */
 void e4_inode_discard(struct e4_tx *h, struct e4_inode *in) {
     uint32_t budget = 1u << 20;
     int err = 0;
@@ -281,7 +285,7 @@ void e4_inode_discard(struct e4_tx *h, struct e4_inode *in) {
     e4_os_now(&s, &ns);
     e4_raw(in)->i_dtime = (uint32_t)s;
     in->size = 0;
-    in->dying = true; /* iput only frees the memory */
+    in->dying = true; /* makes iput only free the memory */
     e = e4_inode_write(h, in);
     if (!err)
         err = e;
@@ -294,7 +298,7 @@ void e4_inode_discard(struct e4_tx *h, struct e4_inode *in) {
     e4_iput(in);
 }
 
-/* whether an inode's blocks are mapped by i_block (not a fast symlink, device, inline) */
+/* Whether an inode has blocks mapped by i_block, unlike fast symlinks, devices and inline files. */
 static bool has_blocks(struct e4_inode *in) {
     unsigned t = in->mode & E4_S_IFMT;
     if (in->flags & E4_INLINE_DATA_FL)

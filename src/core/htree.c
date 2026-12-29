@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Dénes Tornyi
  *
- * Hashed directory indexes (htree, Daniel Phillips' design; Linux fs/ext4/namei.c
- * dx_probe/ext4_dx_find_entry/ext4_htree_next_block, dir.c ext4_dx_readdir): lookup and
- * hash-ordered reading. A structural problem in the index makes the callers fall back to
- * reading the directory linearly (E4_ERR_UNSUPP), as Linux does. */
+ * Hashed directory indexes (htree, designed by Daniel Phillips): looking up names, and listing
+ * them in hash order. Based on dx_probe, ext4_dx_find_entry and ext4_htree_next_block in Linux
+ * fs/ext4/namei.c, and ext4_dx_readdir in dir.c. If the structure of the index is damaged we
+ * return E4_ERR_UNSUPP, and the caller reads the whole directory instead, as Linux does. */
 
 #include "e4_int.h"
 
@@ -19,8 +19,8 @@ struct dx_frame {
 
 struct dx_path {
     struct dx_frame f[MAX_LEVELS];
-    int levels;         /* index levels in use (1 = root only) */
-    int version;        /* hash version incl. unsigned */
+    int levels;         /* number of index levels, 1 if there's only the root */
+    int version;        /* hash version including unsigned */
 };
 
 static void path_release(struct dx_path *p) {
@@ -41,7 +41,7 @@ static unsigned node_limit(struct e4_fs *fs) {
     return (fs->block_size - 8 - (fs->csum ? (unsigned)sizeof(struct e4_dx_tail) : 0)) / sizeof(struct e4_dx_entry);
 }
 
-/* reads an index node and checks it; count_off 32 for the root, 8 for others */
+/* Reads and checks an index node. count_off is 32 for the root and 8 for other nodes. */
 static int read_node(struct e4_inode *dir, uint32_t lblk, unsigned count_off, unsigned limit, struct dx_frame *f) {
     struct e4_fs *fs = dir->fs;
     struct e4_map m;
@@ -82,7 +82,8 @@ static int read_node(struct e4_inode *dir, uint32_t lblk, unsigned count_off, un
     return 0;
 }
 
-/* entries[0] has no hash (it holds the count/limit): position of the last entry whose hash <= h */
+/* Returns the index of the last entry whose hash is at most h. entries[0] has no hash, as its
+ * space is used for the count and limit. */
 static unsigned search(const struct dx_frame *f, uint32_t h) {
     unsigned lo = 1, hi = f->count; /* [lo, hi) */
     while (lo < hi) {
@@ -95,7 +96,7 @@ static unsigned search(const struct dx_frame *f, uint32_t h) {
     return lo - 1;
 }
 
-/* reads the root and the hash version; levels set to 0 */
+/* Reads the root and the hash version, and sets levels to 0. */
 static int read_root(struct e4_inode *dir, struct dx_path *p, unsigned *indirect) {
     struct e4_fs *fs = dir->fs;
     int err;
@@ -130,8 +131,8 @@ static int read_root(struct e4_inode *dir, struct dx_path *p, unsigned *indirect
     return 0;
 }
 
-/* walks from the root to the leaf for hash h (Linux: dx_probe) */
-/* from the root just read (path p) down to the leaf for hash h */
+/* Goes from the root to the leaf for hash h, like dx_probe in Linux. */
+/* Goes down to the leaf for hash h, starting from the root in p. */
 static int descend(struct e4_inode *dir, uint32_t h, struct dx_path *p, unsigned indirect, uint32_t *leaf) {
     int err;
     for (unsigned level = 0;; level++) {
@@ -158,8 +159,9 @@ static int probe(struct e4_inode *dir, uint32_t h, struct dx_path *p, uint32_t *
     return descend(dir, h, p, indirect, leaf);
 }
 
-/* the next leaf in hash order (Linux: ext4_htree_next_block); returns 1 at the end. With
- * start_hash, *next_hash gets the next leaf's starting hash (collision bit included). */
+/* Moves to the next leaf in hash order, like ext4_htree_next_block in Linux. Returns 1 at the
+ * end. If start_hash is set, *next_hash is set to the first hash of the next leaf, including the
+ * collision bit. */
 static int next_leaf(struct e4_inode *dir, struct dx_path *p, uint32_t *leaf, uint32_t *next_hash) {
     int level = p->levels - 1;
     while (level >= 0 && p->f[level].at + 1 >= p->f[level].count)
@@ -199,11 +201,11 @@ int e4_dx_lookup(struct e4_inode *dir, const struct e4_qname *q, uint32_t *ino, 
     int err;
 
     if ((q->len == 1 && q->name[0] == '.') || (q->len == 2 && q->name[0] == '.' && q->name[1] == '.'))
-        return E4_ERR_UNSUPP; /* the linear code reads them from the root block */
+        return E4_ERR_UNSUPP; /* the linear code reads these from the root block */
     if (dir->flags & E4_ENCRYPT_FL)
-        return E4_ERR_UNSUPP; /* hashes of encrypted names: let the linear scan compare bytes */
+        return E4_ERR_UNSUPP; /* these are hashes of encrypted names, so let the linear scan compare the bytes */
     {
-        /* the root gives the hash version, then the descent starts from it */
+        /* Get the hash version from the root, and then go down from there. */
         unsigned indirect;
         err = read_root(dir, &p, &indirect);
         if (err)
@@ -232,7 +234,7 @@ int e4_dx_lookup(struct e4_inode *dir, const struct e4_qname *q, uint32_t *ino, 
         e4_brelse(b);
         if (err != E4_ERR_NOENT)
             break;
-        /* continue into the next leaf only if it continues a run of equal hashes */
+        /* Only carry on to the next leaf if it continues with the same hash. */
         uint32_t nh;
         int r = next_leaf(dir, &p, &leaf, &nh);
         if (r < 0) {
@@ -248,12 +250,10 @@ int e4_dx_lookup(struct e4_inode *dir, const struct e4_qname *q, uint32_t *ino, 
     return err;
 }
 
-/* ------------------------------------------------------------------------
- * readdir in hash order. Cookies: 0 start, 1 after ".", 2 after "..", and
- * ((hash >> 1) << 32 | minor) + 3 for entries. A listing goes on from a cookie, so no two
- * entries may have the same one, and they come in its order even where names of one hash
- * fill several leaves: those are read together (as Linux does).
- * ------------------------------------------------------------------------ */
+/* Listing in hash order. Cookies are 0 for the start, 1 after ".", 2 after "..", and ((hash >>
+ * 1) << 32 | minor) + 3 for entries. A listing can resume from any cookie, so these have to be
+ * unique and in ascending order. If names with the same hash are spread over several leaves, we
+ * have to read those leaves together, as Linux does. */
 
 struct dent {
     uint64_t key;
@@ -261,8 +261,8 @@ struct dent {
     uint32_t leaf;
 };
 
-/* by key, then position: a total order, so sorting a whole leaf and then skipping the entries
- * before a cookie gives what sorting only the entries past it gives */
+/* Sorts by key and then by position. As this is a total order, sorting a whole leaf and skipping
+ * the entries before a cookie gives the same result as sorting only those after it. */
 static inline bool dent_gt(const struct dent *a, const struct dent *b) {
     return a->key > b->key || (a->key == b->key && a->off > b->off);
 }
@@ -294,22 +294,22 @@ static void sort_dents(struct dent *a, size_t n) {
     }
 }
 
-/* Hashing every name of a leaf to list it in hash order costs more than the rest of a
- * listing. The order of recently listed leaves is kept with a copy of the leaf it came from:
- * a later listing compares the copy with the leaf as it reads it, so a changed leaf (or
- * another directory's in the slot) simply misses. */
+/* To list a leaf in hash order we have to hash all of its names, which takes longer than the
+ * rest of the listing. So we keep the order of recently listed leaves, along with a copy of the
+ * leaf. Later listings compare the copy with what they've just read. If the leaf has changed, or
+ * the slot is being used for another directory, this counts as a miss. */
 #define DXC_SLOTS 128u
 
 struct e4_dxc_slot {
     uint32_t ino, leaf, n;
     uint8_t version;
-    uint8_t *data;          /* the leaf, block_size bytes */
+    uint8_t *data;          /* the leaf, of size block_size */
     struct dent *ents;      /* its entries in hash order */
 };
 
 static size_t dxc_cap(struct e4_fs *fs) { return fs->block_size / E4_DIR_REC_LEN(1) + 1; }
 
-/* whether the leaf after the current one goes on with a hash of this one */
+/* Whether the next leaf continues with the current one's last hash. */
 static bool next_continues(const struct dx_path *p) {
     int level = p->levels - 1;
     while (level >= 0 && p->f[level].at + 1 >= p->f[level].count)
@@ -321,7 +321,7 @@ static struct e4_dxc_slot *dxc_slot(struct e4_fs *fs, uint32_t ino, uint32_t lea
     return &fs->dxc[((ino * 2654435761u) ^ (leaf * 40503u)) & (DXC_SLOTS - 1)];
 }
 
-/* the entries of the leaf in data, sorted, if the cache has them */
+/* Returns the sorted entries for the leaf in data if they're cached. */
 static bool dxc_get(struct e4_fs *fs, uint32_t ino, uint32_t leaf, uint8_t version, const uint8_t *data,
                     struct dent *ents, size_t *n) {
     bool hit = false;
@@ -387,12 +387,12 @@ static inline uint64_t make_key(uint32_t hash, uint32_t minor) {
 struct dx_list {
     struct e4_inode *dir;
     int version;
-    char *fold;             /* E4_CF_MAX, if names are hashed casefolded */
+    char *fold;             /* buffer of E4_CF_MAX bytes, if names get casefolded before hashing */
     struct dent *ents;
     size_t n, cap;
 };
 
-/* the hash and the minor hash a name is listed by */
+/* Returns the hash and minor hash which determine a name's position in the listing. */
 static void list_hash(struct dx_list *l, const struct e4_dirent *d, uint32_t o, const uint8_t *data, uint32_t *h, uint32_t *mi) {
     struct e4_inode *dir = l->dir;
     struct e4_fs *fs = dir->fs;
@@ -414,10 +414,10 @@ static void list_hash(struct dx_list *l, const struct e4_dirent *d, uint32_t o, 
     else
         e4_dirhash_raw(l->version, fs->hash_seed, d->name, d->name_len, h, mi);
     if (l->version == E4_HASH_LEGACY || l->version == E4_HASH_LEGACY_UNSIGNED)
-        *mi = e4_crc32c(0, d->name, d->name_len); /* (it has none) */
+        *mi = e4_crc32c(0, d->name, d->name_len); /* this version doesn't have a minor hash */
 }
 
-/* room for the entries of one more leaf */
+/* Makes room for the entries of another leaf. */
 static int list_room(struct dx_list *l) {
     size_t leaf = dxc_cap(l->dir->fs);
 
@@ -439,7 +439,8 @@ static bool is_dots(const struct e4_dirent *d) {
     return d->name_len <= 2 && d->name_len && d->name[0] == '.' && d->name[d->name_len - 1] == '.';
 }
 
-/* the entries of data[o, end) into ents from *n on, but "." and ".."; false if they are damaged */
+/* Adds the entries in data[o, end) to ents, starting at *n and leaving out "." and "..". Returns
+ * false if they're damaged. */
 static bool list_area(struct dx_list *l, uint32_t leaf, const uint8_t *data, uint32_t o, uint32_t end, struct dent *ents,
                       size_t *n) {
     struct e4_fs *fs = l->dir->fs;
@@ -463,7 +464,7 @@ static bool list_area(struct dx_list *l, uint32_t leaf, const uint8_t *data, uin
     return true;
 }
 
-/* adds the entries of a leaf, sorted among themselves */
+/* Adds a leaf's entries, sorted. */
 static int list_leaf(struct dx_list *l, uint32_t leaf, const uint8_t *data) {
     struct e4_fs *fs = l->dir->fs;
     size_t n = 0;
@@ -482,7 +483,7 @@ static int list_leaf(struct dx_list *l, uint32_t leaf, const uint8_t *data) {
     return 0;
 }
 
-/* the first entry at or past the cookie */
+/* Returns the index of the first entry at or after the cookie. */
 static size_t list_from(const struct dx_list *l, uint64_t cookie) {
     size_t first = 0;
 
@@ -496,14 +497,15 @@ static size_t list_from(const struct dx_list *l, uint64_t cookie) {
     return first;
 }
 
-/* gives fill the entry e, in data */
+/* Passes entry e in data to fill. */
 static int emit(struct e4_fs *fs, const uint8_t *data, const struct dent *e, e4_filldir fill, void *ctx) {
     const struct e4_dirent *d = (const void *)(data + e->off);
     unsigned type = (fs->incompat & E4_INCOMPAT_FILETYPE) && d->file_type < E4_FT_MAX ? d->file_type : E4_FT_UNKNOWN;
     return fill(ctx, d->name, d->name_len, d->inode, type, e->key + 1);
 }
 
-/* gives fill the entries of l from the cookie on; b is the leaf at (released here) */
+/* Passes the entries of l from the cookie onwards to fill. b is the leaf at, and its reference
+ * gets dropped. */
 static int list_emit(struct dx_list *l, uint64_t cookie, struct e4_buf *b, uint32_t at, e4_filldir fill, void *ctx) {
     for (size_t i = list_from(l, cookie); i < l->n; i++) {
         const struct dent *e = &l->ents[i];
@@ -524,7 +526,7 @@ static int list_emit(struct dx_list *l, uint64_t cookie, struct e4_buf *b, uint3
     return 0;
 }
 
-/* "." and "..", if the cookie isn't past them, which it is afterwards */
+/* Lists "." and "..", unless the cookie is already past them. Updates the cookie. */
 static int list_dots(uint32_t dot, uint32_t dotdot, uint64_t *cookie, e4_filldir fill, void *ctx) {
     int r = 0;
 
@@ -537,7 +539,7 @@ static int list_dots(uint32_t dot, uint32_t dotdot, uint64_t *cookie, e4_filldir
     return r;
 }
 
-/* folding names for list_hash */
+/* Allocates the buffer that list_hash needs for casefolding. */
 static int list_fold(struct dx_list *l) {
     if (!e4_dir_casefolded(l->dir) || (l->dir->flags & E4_ENCRYPT_FL))
         return 0;

@@ -1,17 +1,19 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The names of files: all those of one (FileHardLinkInformation), and that of a file that was opened by its ID. ext4
- * stores neither with the file, so its directories are remembered while it's in use, and others are searched. */
+ * Finding the names of files, for listing all of them (FileHardLinkInformation) and for files
+ * opened by ID. ext4 doesn't store with a file which directories it's in. So we remember those
+ * while the file is in use, and search the others if necessary. */
 
 #include "winext4.h"
 #include "ondisk.h"
 
-/* How long a question for a file's path may search: filter drivers ask it of every file that's opened */
+/* How long to spend searching for a file's path. Filter drivers ask for the path of every file
+ * that gets opened. */
 #define PATIENCE_MS 2000
 #define PATH_BYTES 0xFFF0
 
-/* FILE_LINKS_INFORMATION and FILE_LINK_ENTRY_INFORMATION, as [MS-FSCC] 2.4.23 has them */
+/* FILE_LINKS_INFORMATION and FILE_LINK_ENTRY_INFORMATION, see [MS-FSCC] 2.4.23. */
 typedef struct {
     ULONG BytesNeeded;
     ULONG EntriesReturned;
@@ -24,17 +26,17 @@ typedef struct {
     WCHAR FileName[1];
 } link_entry;
 
-#define ENTRY_BYTES 24              /* the least that one takes */
+#define ENTRY_BYTES 24              /* minimum size of an entry */
 
 typedef struct {
     e4_vcb* vcb;
     PIRP Irp;
-    ULONGLONG deadline;         /* 0: none */
-    /* one name */
+    ULONGLONG deadline;         /* 0 if there isn't one */
+    /* for finding a single name */
     uint32_t dir;
     unsigned len;
     char name[256];
-    /* the list */
+    /* for listing all names */
     e4_fcb* file;
     uint8_t* out;
     ULONG room, end, last, count;
@@ -42,7 +44,8 @@ typedef struct {
     WCHAR wide[256];
 } name_search;
 
-/* the directories where the file has been seen, the last one first: hints, so nobody minds a race */
+/* Records a directory containing the file, most recent first. These are only hints, so races
+ * don't matter. */
 void e4_note_directory(e4_fcb* file, uint32_t dir) {
     uint32_t moved = dir;
 
@@ -75,7 +78,7 @@ static int take_first(void* ctx, uint32_t dir, const char* name, unsigned len) {
     return 1;
 }
 
-/* puts "\name" in front of the path, which ends where its buffer does */
+/* Puts "\name" in front of the path, which is at the end of its buffer. */
 static bool prepend(name_search* s, WCHAR* path, USHORT* start) {
     int n = e4_name_to_utf16(s->name, s->len, (uint16_t*)s->wide, ARRAYSIZE(s->wide));
 
@@ -87,8 +90,8 @@ static bool prepend(name_search* s, WCHAR* path, USHORT* start) {
     return true;
 }
 
-/* The path of the file by the name that was found; no rename changes it meanwhile (ns is held). STATUS_RETRY: the name
- * is gone again */
+/* Builds the path of a file from the name that we've found. We hold ns, so it can't be renamed
+ * at the same time. Returns STATUS_RETRY if the name no longer exists. */
 static NTSTATUS build_path(name_search* s, const e4_fcb* file, WCHAR* path, USHORT* start) {
     struct e4_name_search up = { .found = take_first, .ctx = s };
     struct e4_inode* dir;
@@ -122,8 +125,9 @@ static NTSTATUS build_path(name_search* s, const e4_fcb* file, WCHAR* path, USHO
     return STATUS_SUCCESS;
 }
 
-/* A file that was opened by its ID has no name until somebody needs one: then any of its names is found, and is the
- * handle's from then on. patient: it's looked for in the whole volume, however long that takes. No locks are held. */
+/* For files opened by ID, we only look for a name when somebody needs one. We then use the first
+ * one that we find, and the handle keeps it. If patient is set, this searches the whole volume
+ * however long that takes. Called without any locks. */
 void e4_find_own_name(e4_fcb* file, e4_ccb* ccb, PIRP Irp, bool patient) {
     e4_vcb* vcb = file->vcb;
     struct e4_name_search how = { .found = take_first, .cancelled = is_cancelled };
@@ -165,7 +169,7 @@ void e4_find_own_name(e4_fcb* file, e4_ccb* ccb, PIRP Irp, bool patient) {
             WCHAR* buf;
 
             ExAcquireResourceExclusiveLite(&vcb->name_lock, TRUE);
-            /* (a stream's handle keeps the stream's name) */
+            /* for a handle to a stream, keep the stream's name */
             e4_cut_stream(&ccb->name, &file_len, &tail);
             max = tail.Length ? tail.Length + sizeof(WCHAR) : 0;
             buf = ccb->parent || (ULONG)bytes + max > PATH_BYTES ? NULL : e4_alloc(PagedPool, bytes + max);
@@ -207,7 +211,8 @@ static int list_name(void* ctx, uint32_t dir, const char* name, unsigned len) {
         return 0;
     s->needed += (FIELD_OFFSET(link_entry, FileName) + n * sizeof(WCHAR) + 7) & ~7UL;
     e4_note_directory(s->file, dir);
-    /* (once one doesn't fit, none does: what is returned is the beginning of the list) */
+    /* Once an entry doesn't fit, don't add any others, so that we return the beginning of the
+     * list. */
     if (s->needed <= s->room && s->end == s->count) {
         link_entry* e = (link_entry*)(s->out + at);
 
@@ -224,7 +229,8 @@ static int list_name(void* ctx, uint32_t dir, const char* name, unsigned len) {
     return 0;
 }
 
-/* FileHardLinkInformation. No locks are held: it may take long on a large volume, and can be cancelled */
+/* FileHardLinkInformation. This can take a long time on a large volume, so it can be cancelled.
+ * Called without any locks. */
 NTSTATUS e4_list_links(e4_fcb* file, PIRP Irp, void* out, ULONG room, ULONG* used) {
     struct e4_name_search how = { .found = list_name, .cancelled = is_cancelled };
     links_header* header = out;
@@ -249,7 +255,7 @@ NTSTATUS e4_list_links(e4_fcb* file, PIRP Irp, void* out, ULONG room, ULONG* use
     s->room = room;
     s->needed = sizeof(links_header);
     how.ctx = s;
-    /* (list_name changes the file's) */
+    /* make a copy, as list_name changes the original */
     RtlCopyMemory(hints, file->seen_in, sizeof(hints));
     err = e4_find_names(file->inode, hints, ARRAYSIZE(hints), &how);
     if (err == E4_ERR_BUSY)
