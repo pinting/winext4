@@ -428,6 +428,27 @@ static bool same_volume(const struct e4_super *a, const struct e4_super *b) {
 #undef SAME
 }
 
+/* If the disk is encrypted with CBC in sectors of 4096 bytes, the tear also garbles the 16 bytes
+ * after it. In the superblock that's the start of the mount options, which Linux would refuse to
+ * mount with. Takes them from the backup, or if there is none, removes them if they aren't text. */
+static void mend_mount_opts(struct e4_super *sb, const struct e4_super *backup) {
+    bool ended = false, garbled = false;
+
+    for (uint32_t i = 0; i < sizeof(sb->s_mount_opts); i++) {
+        uint8_t c = sb->s_mount_opts[i];
+        if (!c)
+            ended = true;
+        else if (ended || c <= ' ' || c > '~')
+            garbled = true;
+    }
+    if (!garbled)
+        return;
+    if (backup)
+        e4_memcpy(sb->s_mount_opts, backup->s_mount_opts, sizeof(sb->s_mount_opts));
+    else
+        e4_memset(sb->s_mount_opts, 0, sizeof(sb->s_mount_opts));
+}
+
 static int mend_super(void *dev, uint32_t sector_size, uint64_t dev_size, struct e4_super *sb) {
     struct e4_fs *fs = e4_os_zalloc(sizeof(*fs)); /* only used for its geometry */
     uint8_t *buf = NULL;
@@ -453,8 +474,10 @@ static int mend_super(void *dev, uint32_t sector_size, uint64_t dev_size, struct
     if (fs->groups == 1) {
         const struct e4_group_desc *gd = (const struct e4_group_desc *)buf;
         if (!e4_os_read(dev, desc_loc(fs, 0) << fs->block_bits, buf, len) && gd->bg_inode_table_lo &&
-            gd->bg_checksum == e4_csum_gd(fs, 0, gd))
+            gd->bg_checksum == e4_csum_gd(fs, 0, gd)) {
+            mend_mount_opts(sb, NULL);
             err = 0;
+        }
         goto out;
     }
     bool two = sb->s_feature_compat & E4_COMPAT_SPARSE_SUPER2;
@@ -464,8 +487,10 @@ static int mend_super(void *dev, uint32_t sector_size, uint64_t dev_size, struct
         if (at[i] == 0 || at[i] >= fs->groups)
             continue;
         if (!e4_os_read(dev, e4_group_first_block(fs, at[i]) << fs->block_bits, buf, len) && b->s_magic == E4_SUPER_MAGIC &&
-            b->s_checksum_type == E4_CRC32C_CHKSUM && b->s_checksum == e4_csum_super(b) && same_volume(sb, b))
+            b->s_checksum_type == E4_CRC32C_CHKSUM && b->s_checksum == e4_csum_super(b) && same_volume(sb, b)) {
+            mend_mount_opts(sb, b);
             err = 0;
+        }
     }
 out:
     if (!err)

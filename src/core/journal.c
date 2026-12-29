@@ -341,6 +341,27 @@ static int one_pass(struct jrec *j, int pass) {
     return 0;
 }
 
+static bool jsb_valid(const struct jbd2_super *s) {
+    struct jbd2_super tmp = *s;
+
+    tmp.s_checksum = 0;
+    return s->s_checksum_type == JBD2_CRC32C_CHKSUM && s->s_checksum == be32(e4_crc32c(~0u, &tmp, sizeof(tmp)));
+}
+
+/* If the disk is encrypted with CBC in sectors of 4096 bytes, a power cut while writing the
+ * superblock garbles the 16 bytes after the part that was written. Everything that changes is in
+ * the first 512 bytes, so these are in the list of users, which is empty here. Whether that was
+ * all is shown by the checksum. */
+static bool mend_jsb(struct jbd2_super *s) {
+    struct jbd2_super tmp = *s;
+
+    e4_memset((uint8_t *)&tmp + 512, 0, 16);
+    if (!jsb_valid(&tmp))
+        return false;
+    *s = tmp;
+    return true;
+}
+
 static int load_jsb(struct jrec *j, char *why, size_t why_len) {
     struct e4_fs *fs = j->fs;
     struct jbd2_super *s = &j->jsb;
@@ -369,10 +390,7 @@ static int load_jsb(struct jrec *j, char *why, size_t why_len) {
         return e4_corrupt(fs, "journal checksum features", 0);
     }
     if (j->csum2 || j->csum3) {
-        uint32_t want = s->s_checksum;
-        struct jbd2_super tmp = *s;
-        tmp.s_checksum = 0;
-        if (s->s_checksum_type != JBD2_CRC32C_CHKSUM || want != be32(e4_crc32c(~0u, &tmp, sizeof(tmp)))) {
+        if (!jsb_valid(s) && !mend_jsb(s)) {
             e4_snprintf(why, why_len, "the journal superblock checksum is wrong");
             return e4_corrupt(fs, "journal superblock checksum", 0);
         }
@@ -514,6 +532,7 @@ done:
         err = jread(&j, 0, j.buf);
         if (err)
             goto out;
+        *s = j.jsb; /* which load_jsb might have repaired */
         s->s_sequence = be32(j.end_tid ? j.end_tid + 1 : be32(s->s_sequence) + 1);
         s->s_start = 0;
         if (j.csum2 || j.csum3) {
