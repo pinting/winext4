@@ -898,8 +898,8 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
 
 /* Windows' lazy writer writes the cache to disk while programs go on filling it, but it only looks
  * once a second. With a fast disk, a program that writes a large file has reached the limit for
- * dirty pages long before that and stands still. So wake the lazy writer up after every 64 MiB. */
-#define WAKE_AFTER (64 << 20)
+ * dirty pages long before that and stands still. So wake the lazy writer up after every 32 MiB. */
+#define WAKE_AFTER (32 << 20)
 
 static volatile LONG64 cached_bytes;
 static volatile LONG waking;
