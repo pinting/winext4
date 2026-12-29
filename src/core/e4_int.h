@@ -191,7 +191,7 @@ struct e4_fs {
      * in Linux. */
     uint64_t tree_clusters;
     /* Per group, clusters freed by a transaction that might still be replayed: the running one, the
-     * one being committed and the one left in the log. */
+     * one being committed and those in the log. */
     uint8_t **pend[3];
     uint64_t pend_clusters;     /* number of free clusters blocked by these maps (txlist_lock) */
     /* One bit per group for each generation, set if all of the group's clusters are blocked. This
