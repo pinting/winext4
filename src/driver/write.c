@@ -878,8 +878,10 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     /* If there are too many dirty pages, wait here for the disk to catch up, without holding any
      * locks. The I/O manager's fast path does the same. Without this, a large copy to a slow
      * disk fills up the memory. */
-    if (!w.nocache)
+    if (!w.nocache) {
+        e4_count_cached(w.len);
         CcCanIWrite(w.fo, w.len, TRUE, FALSE);
+    }
     do {
         w.done = 0;
         ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
@@ -892,6 +894,34 @@ static NTSTATUS write_irp(e4_vcb* vcb, PIRP Irp, bool may_post) {
     if (NT_SUCCESS(Status) && !w.nocache && vcb->quick_removal)
         Status = e4_write_behind(fcb, w.fo, (uint64_t)w.off.QuadPart, w.done);
     return e4_complete(Irp, Status, NT_SUCCESS(Status) ? w.done : 0);
+}
+
+/* Windows' lazy writer writes the cache to disk while programs go on filling it, but it only looks
+ * once a second. With a fast disk, a program that writes a large file has reached the limit for
+ * dirty pages long before that and stands still. So wake the lazy writer up after every 64 MiB. */
+#define WAKE_AFTER (64 << 20)
+
+static volatile LONG64 cached_bytes;
+static volatile LONG waking;
+
+static void __stdcall wake_work(PDEVICE_OBJECT dev, PVOID ctx) {
+    UNREFERENCED_PARAMETER(dev);
+    IoFreeWorkItem(ctx);
+    CcWaitForCurrentLazyWriterActivity();
+    InterlockedExchange(&waking, 0);
+}
+
+void e4_count_cached(ULONG len) {
+    PIO_WORKITEM item;
+
+    if (InterlockedAdd64(&cached_bytes, len) < WAKE_AFTER || InterlockedExchange(&waking, 1))
+        return;
+    InterlockedExchange64(&cached_bytes, 0);
+    item = IoAllocateWorkItem(g_e4.ctldev);
+    if (item)
+        IoQueueWorkItem(item, wake_work, DelayedWorkQueue, item);
+    else
+        InterlockedExchange(&waking, 0);
 }
 
 /* Called after a cached write to a disk set to quick removal, such as a USB stick, without any

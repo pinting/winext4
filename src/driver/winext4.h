@@ -565,6 +565,7 @@ bool e4_is_going(const e4_fcb* fcb, const e4_ccb* ccb);
 bool e4_let_go(e4_vcb* vcb, e4_fcb* file, PFILE_OBJECT fo, e4_ccb* ccb);
 NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* name, unsigned len);
 NTSTATUS e4_flush_file(e4_fcb* fcb);
+void e4_count_cached(ULONG len);
 NTSTATUS e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len);
 NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit);
 NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write);
