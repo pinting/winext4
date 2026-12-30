@@ -62,7 +62,9 @@ static int entry(void *ctx, const char *name, unsigned len, uint32_t ino, unsign
             w->left--;
         return w->ended || !w->left;
     }
-    if (w->walk && (type == E4_FT_DIR || type == E4_FT_UNKNOWN))
+    /* The root is its own parent, so read_directory's check doesn't notice an entry leading back
+     * there. */
+    if (w->walk && ino != E4_ROOT_INO && (type == E4_FT_DIR || type == E4_FT_UNKNOWN))
         w->err = push(w, ino);
     return w->err != 0;
 }
