@@ -28,6 +28,8 @@ static int check_region(struct e4_inode *in, struct xregion *r) {
     r->vmin = p + 4;
     for (p = r->first; e4_le32(p) != 0; p += E4_XATTR_ENTRY_SIZE(((const struct e4_xattr_entry *)p)->e_name_len)) {
         const struct e4_xattr_entry *e = (const void *)p;
+        if (e->e_value_size > E4_XATTR_SIZE_MAX)
+            return e4_corrupt(in->fs, "xattr value size", in->ino);
         if (e->e_value_inum) {
             if (!(in->fs->incompat & E4_INCOMPAT_EA_INODE) || e->e_value_inum > in->fs->inodes_count ||
                 e->e_value_inum < in->fs->first_ino)

@@ -449,6 +449,7 @@ struct e4_dx_tail {
 #define E4_HTREE_LEVEL          3
 
 /* extended attributes */
+#define E4_XATTR_SIZE_MAX   (1u << 24)
 #define E4_XATTR_MAGIC          0xEA020000
 #define E4_XATTR_ROUND          3
 #define E4_XATTR_PAD(n)         (((n) + E4_XATTR_ROUND) & ~E4_XATTR_ROUND)
