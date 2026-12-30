@@ -59,6 +59,31 @@ static int check_entries(struct e4_inode *in, const struct e4_extent_header *eh)
     return 0;
 }
 
+/* Reads a node below the root and checks it. */
+static int read_node(struct e4_inode *in, uint64_t blk, int depth, struct e4_buf **out) {
+    struct e4_fs *fs = in->fs;
+    struct e4_buf *b;
+    int err = e4_bread(fs, blk, &b);
+
+    if (err)
+        return err;
+    err = e4_ext_check_header(in, (const void *)b->data, fs->block_size, depth);
+    if (!err && !(e4_buf_flags(b) & E4_BUF_VERIFIED)) {
+        if (!e4_csum_extent_ok(fs, in->csum_seed, b->data))
+            err = e4_corrupt(fs, "extent block checksum", blk);
+        else
+            err = check_entries(in, (const void *)b->data);
+        if (!err)
+            __atomic_or_fetch(&b->flags, E4_BUF_VERIFIED, __ATOMIC_RELAXED);
+    }
+    if (err) {
+        e4_brelse(b);
+        return err;
+    }
+    *out = b;
+    return 0;
+}
+
 int e4_ext_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map *out) {
     struct e4_fs *fs = in->fs;
     const struct e4_extent_header *eh = (const void *)e4_raw(in)->i_block;
@@ -97,26 +122,12 @@ int e4_ext_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map 
             next_start = x[pick + 1].ei_block;
         uint64_t child = idx_pblk(&x[pick]);
         struct e4_buf *nb;
-        err = e4_bread(fs, child, &nb);
+        err = read_node(in, child, --depth, &nb);
         e4_brelse(b);
         if (err)
             return err;
         b = nb;
         eh = (const void *)b->data;
-        depth--;
-        err = e4_ext_check_header(in, eh, fs->block_size, depth);
-        if (!err && !(e4_buf_flags(b) & E4_BUF_VERIFIED)) {
-            if (!e4_csum_extent_ok(fs, in->csum_seed, b->data))
-                err = e4_corrupt(fs, "extent block checksum", child);
-            else
-                err = check_entries(in, eh);
-            if (!err)
-                __atomic_or_fetch(&b->flags, E4_BUF_VERIFIED, __ATOMIC_RELAXED);
-        }
-        if (err) {
-            e4_brelse(b);
-            return err;
-        }
     }
 
     const struct e4_extent *e = (const void *)(eh + 1);
@@ -221,7 +232,7 @@ static int xpath_find(struct e4_inode *in, uint32_t lblk, struct xpath *p) {
         x->pos = at;
         uint64_t child = idx_pblk((struct e4_extent_idx *)entry_key(x->eh, at));
         struct e4_buf *b;
-        err = e4_bread(fs, child, &b);
+        err = read_node(in, child, p->depth - level - 1, &b);
         if (err) {
             p->depth = level;
             xpath_release(p);
@@ -229,20 +240,6 @@ static int xpath_find(struct e4_inode *in, uint32_t lblk, struct xpath *p) {
         }
         p->n[level + 1].b = b;
         p->n[level + 1].eh = (void *)b->data;
-        err = e4_ext_check_header(in, (void *)b->data, fs->block_size, p->depth - level - 1);
-        if (!err && !(e4_buf_flags(b) & E4_BUF_VERIFIED)) {
-            if (!e4_csum_extent_ok(fs, in->csum_seed, b->data))
-                err = e4_corrupt(fs, "extent block checksum", child);
-            else
-                err = check_entries(in, (void *)b->data);
-            if (!err)
-                __atomic_or_fetch(&b->flags, E4_BUF_VERIFIED, __ATOMIC_RELAXED);
-        }
-        if (err) {
-            p->depth = level + 1;
-            xpath_release(p);
-            return err;
-        }
     }
 }
 
@@ -496,18 +493,19 @@ int e4_ext_insert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint64_t 
     return 0;
 }
 
-/* If the root has a single child whose entries fit into the root, move them there. */
+/* If the root has a single child whose entries fit into the root, move them there. A damaged child
+ * stays where it is, as in the inode its entries would look as if they were right. */
 static int collapse_root(struct e4_tx *h, struct e4_inode *in) {
     struct e4_extent_header *root = (void *)e4_raw(in)->i_block;
     while (root->eh_depth > 0 && root->eh_entries == 1) {
         struct e4_extent_idx *x = (void *)(root + 1);
         uint64_t blk = idx_pblk(x);
         struct e4_buf *b;
-        int err = e4_bread(in->fs, blk, &b);
+        int err = read_node(in, blk, root->eh_depth - 1, &b);
         if (err)
-            return err;
+            return err == E4_ERR_CORRUPT ? 0 : err;
         struct e4_extent_header *ch = (void *)b->data;
-        if (ch->eh_magic != E4_EXT_MAGIC || ch->eh_entries > root->eh_max || ch->eh_depth != root->eh_depth - 1) {
+        if (ch->eh_entries > root->eh_max) {
             e4_brelse(b);
             return 0;
         }
