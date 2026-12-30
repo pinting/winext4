@@ -872,22 +872,23 @@ static bool orphan_file_used(struct e4_fs *fs) {
 /* Commits and marks the volume as clean, with the state it had before the mount and no recovery
  * needed. Unlinked inodes that are still open stay on the orphan list for the next mount. */
 static int write_clean(struct e4_fs *fs) {
-    int err = E4_ERR_BUSY;
+    int err = 0;
+    bool done = false;
 
     /* Repeat until there's nothing left to commit, and hold commit_lock from then on. If the
      * volume were marked clean with a transaction in its log, that transaction would be lost. */
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0;; i++) {
         err = e4_commit(fs);
         if (!err)
             err = e4_checkpoint(fs);
         e4_os_lock_excl(fs->commit_lock);
-        if (err || fs->write_error || !e4_tx_unclean(fs))
+        done = !e4_tx_unclean(fs);
+        if (err || fs->write_error || done || i == 15)
             break;
         e4_os_unlock(fs->commit_lock);
-        err = E4_ERR_BUSY;
     }
-    if (err == E4_ERR_BUSY)
-        e4_os_lock_excl(fs->commit_lock);
+    if (!err && !done)
+        err = E4_ERR_BUSY;
     if (!err && !fs->write_error) {
         e4_os_lock_excl(fs->sb_lock);
         e4_super_update(fs);
