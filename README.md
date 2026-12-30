@@ -154,7 +154,7 @@ mkext4 <device> [--label NAME] [--ea-inode] [--yes]
 
 ```
 C:\> mkext4 disk1p1 --label Games
-disk1p1, 931.5 GiB, holds nothing that Windows recognizes.
+disk1p1, 931.5 GiB, holds data that Windows doesn't recognize.
 EVERYTHING ON IT WILL BE LOST. Type yes in uppercase to go on: YES
 ```
 

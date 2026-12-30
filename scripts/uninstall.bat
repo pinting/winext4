@@ -32,7 +32,7 @@ for %%F in (winext4.sys winext4.inf mkext4.exe) do (
 echo Checking system PATH cleanup...
 powershell -NoProfile -Command ^
     "$dir = $env:INSTALL_DIR.TrimEnd('\');" ^
-    "$other = @(Get-ChildItem -Path $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'uninstall-winluks.bat', 'uninstall-winext4.bat', 'uninstall-winbtrfs.bat' });" ^
+    "$other = @(Get-ChildItem -Path $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'uninstall-winluks.bat', 'uninstall-winext4.bat', 'uninstall-winbtrfs.bat', 'uninstall-volume-drivers.bat' });" ^
     "if ($other.Count -eq 0) {" ^
     "  $cur = [Environment]::GetEnvironmentVariable('Path', 'Machine');" ^
     "  if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -ne '' };" ^
