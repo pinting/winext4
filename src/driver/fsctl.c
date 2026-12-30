@@ -422,6 +422,12 @@ NTSTATUS e4_user_fsctl(e4_vcb* vcb, PIRP Irp) {
     case FSCTL_SET_SPARSE:
     case FSCTL_SET_ZERO_DATA:
         Status = change_by_fsctl(vcb, fcb, Irp, code);
+        /* For a write-through handle, the change has to be on disk before we return. */
+        if (Status == STATUS_SUCCESS && (sl->FileObject->Flags & FO_WRITE_THROUGH)) {
+            int err = e4_sync(vcb->fs);
+            if (err)
+                Status = e4_status(err);
+        }
         break;
     case FSCTL_MARK_HANDLE:
         Status = STATUS_SUCCESS;
