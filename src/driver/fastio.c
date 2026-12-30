@@ -254,6 +254,8 @@ static NTSTATUS NTAPI acquire_for_section(PFS_FILTER_CALLBACK_DATA data, PVOID* 
     UNREFERENCED_PARAMETER(context);
     if (header && header->Resource)
         ExAcquireResourceExclusiveLite(header->Resource, TRUE);
+    if (fcb && data->Parameters.AcquireForSectionSynchronization.SyncType == SyncTypeCreateSection)
+        e4_before_section(fcb);
     if (fcb && data->Parameters.AcquireForSectionSynchronization.SyncType == SyncTypeCreateSection &&
         (protection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) {
         Status = e4_alloc_grown(fcb);

@@ -197,12 +197,21 @@ void e4_fcb_reserve(e4_fcb* fcb, uint64_t end) {
     e4_set_open_space(fcb->inode, end);
 }
 
+/* Call this with main held exclusively before the file gets into memory, by caching or mapping it.
+ * Direct overwrites of a file that isn't in memory finish without any locks held (overwrite_direct).
+ * If we didn't wait for them, we could read the old data from the disk and keep it. */
+void e4_before_section(e4_fcb* fcb) {
+    if (!fcb->sop.DataSectionObject)
+        e4_fcb_async_drain(fcb);
+}
+
 NTSTATUS e4_init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
     NTSTATUS Status = STATUS_SUCCESS;
     CC_FILE_SIZES sizes;
 
     if (fo->PrivateCacheMap)
         return STATUS_SUCCESS;
+    e4_before_section(fcb);
     sizes.AllocationSize = fcb->header.AllocationSize;
     sizes.FileSize = fcb->header.FileSize;
     sizes.ValidDataLength = fcb->header.ValidDataLength;

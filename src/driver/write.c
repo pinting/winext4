@@ -391,7 +391,8 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
  *
  * We allocate the blocks as unwritten, meaning they read as zeroes for now, write to them
  * without holding the inode's lock, and then mark them as written. The FCB stays locked shared
- * throughout, to keep out truncation, cleanup and cached I/O. If this returns
+ * throughout, to keep out truncation and cleanup, and so that the file can't get into memory
+ * (e4_before_section). If this returns
  * STATUS_NOT_SUPPORTED, the caller has to use the normal path, which also reports errors such as
  * a full disk. */
 static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len) {
@@ -430,16 +431,6 @@ static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         e4_iunlock(fcb->inode);
         if (err)
             st = core_status(err);
-    }
-    if (fcb->sop.DataSectionObject) {
-        /* A cached read might have created a cache map in the meantime, as it does so with a
-         * shared lock as well. In that case the cache can contain zeroes from the unwritten
-         * extents. */
-        LARGE_INTEGER loff;
-        loff.QuadPart = (LONGLONG)off;
-        ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
-        (void)CcPurgeCacheSection(&fcb->sop, &loff, len, FALSE);
-        ExReleaseResourceLite(&fcb->paging);
     }
     if (NT_SUCCESS(st) && e4_is_through(Irp)) {
         err = e4_sync(vcb->fs);

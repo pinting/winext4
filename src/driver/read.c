@@ -319,20 +319,31 @@ NTSTATUS e4_fsd_read(e4_vcb* vcb, PIRP Irp) {
     return read_irp(vcb, Irp);
 }
 
-/* Reads using the cache. Called with main held shared. */
+/* Locks the file for a cached read. For the handle's first one this also creates its cache map. */
+static NTSTATUS lock_cached(e4_fcb* fcb, PFILE_OBJECT fo, LARGE_INTEGER off) {
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (fo->PrivateCacheMap) {
+        ExAcquireResourceSharedLite(&fcb->main, TRUE);
+        return STATUS_SUCCESS;
+    }
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    if (off.QuadPart < fcb->header.FileSize.QuadPart)
+        Status = e4_init_cache(fcb, fo);
+    ExConvertExclusiveToSharedLite(&fcb->main);
+    return Status;
+}
+
+/* Reads using the cache. Called with main held shared, see lock_cached. */
 static NTSTATUS read_cached(e4_fcb* fcb, PIRP Irp, LARGE_INTEGER off, ULONG len, ULONG_PTR* info) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sl->FileObject;
     uint64_t size = (uint64_t)fcb->header.FileSize.QuadPart;
-    NTSTATUS Status;
 
     if ((uint64_t)off.QuadPart >= size)
         return STATUS_END_OF_FILE;
     if (len > size - (uint64_t)off.QuadPart)
         len = (ULONG)(size - (uint64_t)off.QuadPart);
-    Status = e4_init_cache(fcb, fo);
-    if (!NT_SUCCESS(Status))
-        return Status;
     /* The cache manager raises an exception if the buffer is invalid or there's an I/O error,
      * and we still have to release our lock. */
     __try {
@@ -404,9 +415,13 @@ static NTSTATUS read_irp(e4_vcb* vcb, PIRP Irp) {
     do {
         info = 0;
         locked = !paging;
-        if (locked)
+        Status = STATUS_SUCCESS;
+        if (locked && !nocache)
+            Status = lock_cached(fcb, fo, off);
+        else if (locked)
             ExAcquireResourceSharedLite(&fcb->main, TRUE);
-        if (nocache || paging) {
+        if (!NT_SUCCESS(Status)) {
+        } else if (nocache || paging) {
             Status = read_direct(vcb, fcb, Irp, fo, (uint64_t)off.QuadPart, len, paging, &info, &locked);
             if (Status == STATUS_PENDING)
                 return STATUS_PENDING;

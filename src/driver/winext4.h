@@ -497,8 +497,10 @@ void e4_fcb_refresh(e4_fcb* fcb);
 /* Updates the sizes seen by Windows (in the header) after a file's size has changed. If there's
  * a cache map, extending the file can fail, in which case nothing has been changed. */
 NTSTATUS e4_fcb_set_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size);
-/* Creates a cache map for the file object if it doesn't have one. */
+/* Creates a cache map for the file object if it doesn't have one. main has to be held exclusively
+ * in that case, except for a stream. */
 NTSTATUS e4_init_cache(e4_fcb* fcb, PFILE_OBJECT fo);
+void e4_before_section(e4_fcb* fcb);
 ULONG e4_ea_size(e4_fcb* fcb);
 ULONG e4_ea_size_inode(struct e4_inode* in, bool encrypted, bool locked);
 /* space used by its blocks, whereas Windows gets told e4_fcb_shown_space */
