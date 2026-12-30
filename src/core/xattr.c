@@ -605,7 +605,11 @@ static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uin
             if (xa_is_data(x) != (pass == 0))
                 continue;
             uint32_t need = entry_bytes(x);
-            if (iused + need <= iroom) {
+            /* A value in an EA inode counts towards i_blocks. If a symlink has one but no xattr
+             * block, e2fsck thinks that i_block contains block numbers instead of the target, and
+             * clears it. So leave these in the block. */
+            bool stays_out = x->inum && e4_is_lnk(in);
+            if (iused + need <= iroom && !stays_out) {
                 iv[ni++] = x;
                 iused += need;
             } else if (pass == 0) {
