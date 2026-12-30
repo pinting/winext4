@@ -1351,10 +1351,13 @@ static bool step_down(struct by_name* q) {
         return false;
     e4_ilock_shared(q->cur);
     err = e4_lookup(q->cur, q->u8, (unsigned)len, &ino, &type);
+    /* As in look_up, get the inode before anybody can delete it and use its number for another file. */
+    if (!err)
+        err = e4_iget(q->vcb->fs, ino, &next);
     if (err == E4_ERR_NOENT && !q->case_sensitive)
         err = e4_ci_lookup(q->vcb, q->cur, &q->last, &ino, &type, q->found);
     e4_iunlock(q->cur);
-    if (err || e4_iget(q->vcb->fs, ino, &next))
+    if (err)
         return false;
     e4_iput(q->cur);
     q->cur = next;
