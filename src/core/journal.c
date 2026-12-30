@@ -421,6 +421,12 @@ static int load_jsb(struct jrec *j, char *why, size_t why_len) {
         return e4_corrupt(fs, "journal geometry", 0);
     }
     uint32_t start = be32(s->s_start);
+    /* With this feature Linux doesn't wait for the blocks of a transaction before it writes the commit
+     * block, so only checksums can tell whether they're all there. We don't support the oldest kind. */
+    if (start && (incompat & JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT) && !j->csum2 && !j->csum3) {
+        e4_snprintf(why, why_len, "the journal has asynchronous commits: mount it in Linux or run e2fsck first");
+        return E4_ERR_UNSUPP;
+    }
     if (start && (start < j->first || start >= j->last)) {
         e4_snprintf(why, why_len, "the journal start is outside the log");
         return e4_corrupt(fs, "journal start", start);
