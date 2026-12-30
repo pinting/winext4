@@ -60,7 +60,6 @@ void e4_purge_unlinked(e4_vcb* vcb) {
 /* Deletes the handle's name. We keep the cached data until this has succeeded. If a rename has
  * put another file in its place, this file might still have other names. */
 static void delete_name(e4_vcb* vcb, e4_fcb* file, e4_ccb* ccb) {
-    UNICODE_STRING path = e4_file_path(ccb);
     NTSTATUS Status;
 
     Status = e4_unlink_name(vcb, file, ccb->parent, ccb->name8, ccb->name8_len);
@@ -74,7 +73,7 @@ static void delete_name(e4_vcb* vcb, e4_fcb* file, e4_ccb* ccb) {
     e4_name_gone(file, ccb);
     if (file->is_dir || file->attr.links == 0)
         file->deleted = true;
-    e4_notify(vcb, &path, file->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
+    e4_notify_file(vcb, ccb, file->is_dir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
 }
 
 /* Called when a handle to the file (fo) or one of its streams (fo is NULL) has been closed, and

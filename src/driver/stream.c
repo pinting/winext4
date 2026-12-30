@@ -786,7 +786,8 @@ NTSTATUS e4_stream_zero(e4_fcb* fcb, PIRP Irp, uint64_t from, uint64_t to) {
  * Changes of the stream itself
  * ------------------------------------------------------------------------ */
 
-/* Returns the path of the handle's file, without the stream. */
+/* Returns the path of the handle's file, without the stream. The text is still the handle's, so
+ * if others can see the handle this needs name_lock until the path is no longer used. */
 UNICODE_STRING e4_file_path(const e4_ccb* ccb) {
     UNICODE_STRING path = ccb->name;
     USHORT i;

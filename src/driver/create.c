@@ -1125,7 +1125,6 @@ static NTSTATUS create_new(struct open_req* r) {
     bool mkdir = (r->options & FILE_DIRECTORY_FILE) != 0, attached = false, held;
     ULONG attrs = r->sl->Parameters.Create.FileAttributes;
     struct e4_create_args ca;
-    UNICODE_STRING path;
     ACCESS_MASK granted;
     struct e4_attr a;
     uint32_t ino = 0;
@@ -1174,8 +1173,7 @@ static NTSTATUS create_new(struct open_req* r) {
         return Status;
     }
 
-    path = e4_file_path(r->ccb);
-    e4_notify(r->vcb, &path, mkdir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
+    e4_notify_file(r->vcb, r->ccb, mkdir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     /* these now belong to the handle, and a stream has its own reference to the file */
     if (!r->stream.Length)
         r->fcb = NULL;
@@ -1351,11 +1349,11 @@ static bool step_down(struct by_name* q) {
         return false;
     e4_ilock_shared(q->cur);
     err = e4_lookup(q->cur, q->u8, (unsigned)len, &ino, &type);
+    if (err == E4_ERR_NOENT && !q->case_sensitive)
+        err = e4_ci_lookup(q->vcb, q->cur, &q->last, &ino, &type, q->found);
     /* As in look_up, get the inode before anybody can delete it and use its number for another file. */
     if (!err)
         err = e4_iget(q->vcb->fs, ino, &next);
-    if (err == E4_ERR_NOENT && !q->case_sensitive)
-        err = e4_ci_lookup(q->vcb, q->cur, &q->last, &ino, &type, q->found);
     e4_iunlock(q->cur);
     if (err)
         return false;

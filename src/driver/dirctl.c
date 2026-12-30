@@ -438,25 +438,39 @@ NTSTATUS e4_dir_control(e4_vcb* vcb, PIRP Irp) {
     return e4_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
-/* Reports a change of path to anybody watching the directory. */
-void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action) {
-    USHORT n, off;
+/* Called with name_lock held, as path often belongs to a handle. */
+static void report_change(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action) {
+    USHORT off = path->Length / sizeof(WCHAR);
 
+    if (!path->Length || !path->Buffer)
+        return;
+    while (off > 0 && path->Buffer[off - 1] != L'\\')
+        off--;
+    __try {
+        FsRtlNotifyFullReportChange(vcb->notify_sync, &vcb->notify_list, (PSTRING)path, (USHORT)(off * sizeof(WCHAR)), NULL,
+                                    NULL, filter, action, NULL);
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        /* There isn't enough memory, so this notification is lost. The caller still has to release
+         * the lock. */
+    }
+}
+
+/* Reports a change of path to anybody watching the directory. If path belongs to a handle, pass
+ * the handle's own string and not a copy, as a rename can free its text at any time. */
+void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action) {
     if (!path)
         return;
-    ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);     /* path often belongs to a handle */
-    if (path->Length && path->Buffer) {
-        n = path->Length / sizeof(WCHAR);
-        off = n;
-        while (off > 0 && path->Buffer[off - 1] != L'\\')
-            off--;
-        __try {
-            FsRtlNotifyFullReportChange(vcb->notify_sync, &vcb->notify_list, (PSTRING)path,
-                                        (USHORT)(off * sizeof(WCHAR)), NULL, NULL, filter, action, NULL);
-        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-            /* There isn't enough memory, so this notification is lost. We still have to release
-             * the lock. */
-        }
-    }
+    ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);
+    report_change(vcb, path, filter, action);
+    ExReleaseResourceLite(&vcb->name_lock);
+}
+
+/* The same for the handle's file, even if it's a handle to a stream. */
+void e4_notify_file(e4_vcb* vcb, const e4_ccb* ccb, ULONG filter, ULONG action) {
+    UNICODE_STRING path;
+
+    ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);
+    path = e4_file_path(ccb);
+    report_change(vcb, &path, filter, action);
     ExReleaseResourceLite(&vcb->name_lock);
 }

@@ -570,6 +570,7 @@ NTSTATUS e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t le
 NTSTATUS e4_flush_volume(e4_vcb* vcb, bool commit);
 NTSTATUS e4_volume_io(e4_vcb* vcb, PIRP Irp, bool write);
 void e4_notify(e4_vcb* vcb, const UNICODE_STRING* path, ULONG filter, ULONG action);
+void e4_notify_file(e4_vcb* vcb, const e4_ccb* ccb, ULONG filter, ULONG action);
 NTSTATUS e4_apply_eas(e4_fcb* fcb, const FILE_FULL_EA_INFORMATION* eas, ULONG len);
 bool e4_removable_refused(PDEVICE_OBJECT dev, PFILE_OBJECT fo);
 void e4_vcb_label_changed(e4_vcb* vcb);
@@ -638,7 +639,6 @@ NTSTATUS e4_section_init(PDRIVER_OBJECT DriverObject);
 BOOLEAN __stdcall e4_fast_query_open(PIRP Irp, PFILE_NETWORK_OPEN_INFORMATION ni, PDEVICE_OBJECT dev);
 void* e4_mdl_address(PMDL mdl);
 void* e4_user_buffer(PIRP Irp);
-NTSTATUS e4_cc_init(void);
 
 /* Whether a write has to be on the disk before we complete it. Programs can ask for this when they
  * open the file, or with each write to an I/O ring. */
@@ -647,6 +647,7 @@ static inline bool e4_is_through(PIRP Irp) {
 
     return (sl->FileObject->Flags & FO_WRITE_THROUGH) || (sl->Flags & SL_WRITE_THROUGH);
 }
+NTSTATUS e4_cc_init(void);
 
 /* mount.c */
 NTSTATUS e4_dismount(e4_vcb* vcb);
