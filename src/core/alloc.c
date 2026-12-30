@@ -239,7 +239,35 @@ static void init_block_bitmap(struct e4_fs *fs, uint32_t group, uint8_t *bm) {
         bm_set(bm, i);
 }
 
-/* Reads or creates a group's block bitmap. *fresh is set if it has just been initialized. */
+static bool all_used(struct e4_fs *fs, const uint8_t *bm, uint32_t group, uint64_t blk, uint64_t count) {
+    uint64_t start = e4_group_first_block(fs, group), end = start + ((uint64_t)fs->clusters_per_group << fs->cluster_bits);
+    for (uint64_t b = e4_max(blk, start); b < e4_min(blk + count, end); b++)
+        if (!bm_test(bm, (uint32_t)((b - start) >> fs->cluster_bits)))
+            return false;
+    return true;
+}
+
+/* Whether a bitmap has all of the metadata in its group marked as used. On volumes without
+ * checksums this is all that tells us that it's damaged, and files would then get written over the
+ * inode tables. With flex_bg, the group can also have the bitmaps and tables of its neighbours. */
+static bool metadata_used(struct e4_fs *fs, uint32_t group, const uint8_t *bm) {
+    uint32_t per = 1, first, base = base_meta_blocks(fs, group);
+
+    if ((fs->incompat & E4_INCOMPAT_FLEX_BG) && fs->sb.s_log_groups_per_flex < 31)
+        per = 1u << fs->sb.s_log_groups_per_flex;
+    if (!all_used(fs, bm, group, e4_group_first_block(fs, group), base))
+        return false;
+    first = group / per * per;
+    for (uint32_t g = first; g < fs->groups && g - first < per; g++) {
+        struct e4_group_desc *gd = e4_gd(fs, g);
+        if (!all_used(fs, bm, group, e4_gd_block_bitmap(fs, gd), 1) || !all_used(fs, bm, group, e4_gd_inode_bitmap(fs, gd), 1) ||
+            !all_used(fs, bm, group, e4_gd_inode_table(fs, gd), fs->inode_blocks_per_group))
+            return false;
+    }
+    return true;
+}
+
+/* Reads or creates a group's block bitmap. */
 static int block_bitmap(struct e4_tx *h, uint32_t group, struct e4_buf **out) {
     struct e4_fs *fs = h->fs;
     struct e4_group_desc *gd = e4_gd(fs, group);
@@ -265,15 +293,16 @@ static int block_bitmap(struct e4_tx *h, uint32_t group, struct e4_buf **out) {
     err = e4_bread(fs, blk, out);
     if (err)
         return err;
-    if (fs->csum && !(e4_buf_flags(*out) & E4_BUF_VERIFIED)) {
-        uint32_t c = e4_csum_bitmap(fs, (*out)->data, fs->clusters_per_group / 8);
+    if (!(e4_buf_flags(*out) & E4_BUF_VERIFIED)) {
+        uint32_t c = fs->csum ? e4_csum_bitmap(fs, (*out)->data, fs->clusters_per_group / 8) : 0;
         uint32_t want = gd->bg_block_bitmap_csum_lo | (gd64(fs) ? (uint32_t)gd->bg_block_bitmap_csum_hi << 16 : 0);
         if (!gd64(fs))
             c &= 0xFFFF;
-        if (c != want) {
+        bool right = !fs->csum || c == want;
+        if (!right || !metadata_used(fs, group, (*out)->data)) {
             e4_brelse(*out);
             *out = NULL;
-            return e4_corrupt(fs, "block bitmap checksum", group);
+            return e4_corrupt(fs, right ? "metadata marked as free in the block bitmap" : "block bitmap checksum", group);
         }
         __atomic_or_fetch(&(*out)->flags, E4_BUF_VERIFIED, __ATOMIC_RELAXED);
     }
@@ -574,6 +603,11 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
             e4_brelse(b);
             continue;
         }
+        if (len > e4_gd_free_blocks(fs, gd)) {
+            e4_brelse(b);
+            e4_corrupt(fs, "more free blocks in the bitmap than in the group's descriptor", g);
+            continue;
+        }
         for (uint32_t i = 0; i < len; i++)
             bm_set(b->data, first + i);
         set_block_bitmap_csum(fs, gd, b->data);
@@ -724,6 +758,26 @@ static uint32_t pick_group(struct e4_fs *fs, uint32_t parent_group, bool dir, bo
     return UINT32_MAX;
 }
 
+/* Whether an inode that the bitmap has as free belongs to a file, which means that the bitmap is
+ * damaged. Only needed if there are no checksums. An inode table that hasn't been cleared yet can
+ * have inodes left over from an older file system. */
+static int belongs_to_file(struct e4_fs *fs, uint32_t group, uint32_t index, bool *used) {
+    struct e4_group_desc *gd = e4_gd(fs, group);
+    uint64_t byte = (uint64_t)index * fs->inode_size;
+    struct e4_buf *b;
+    int err;
+
+    *used = false;
+    if (fs->csum || (fs->gdt_csum && !(gd->bg_flags & E4_BG_INODE_ZEROED)))
+        return 0;
+    err = e4_bread(fs, e4_gd_inode_table(fs, gd) + (byte >> fs->block_bits), &b);
+    if (err)
+        return err;
+    *used = ((const struct e4_inode_raw *)(b->data + (byte & (fs->block_size - 1))))->i_links_count != 0;
+    e4_brelse(b);
+    return 0;
+}
+
 int e4_new_inode_nr(struct e4_tx *h, struct e4_inode *dir, bool is_dir, uint32_t *out) {
     struct e4_fs *fs = h->fs;
     int err = 0;
@@ -765,6 +819,15 @@ int e4_new_inode_nr(struct e4_tx *h, struct e4_inode *dir, bool is_dir, uint32_t
         }
         if (found == UINT32_MAX) {
             e4_brelse(b);
+            continue;
+        }
+        bool used;
+        err = belongs_to_file(fs, g, found, &used);
+        if (err || used) {
+            e4_brelse(b);
+            if (err)
+                break;
+            e4_corrupt(fs, "an inode in use is marked as free in the bitmap", (uint64_t)g * fs->inodes_per_group + found + 1);
             continue;
         }
         /* Initialize a group's block bitmap before its first inode. Linux does this as well, so
