@@ -66,9 +66,10 @@ static NTSTATUS relative_target(const char* t, size_t tlen, WCHAR** out, USHORT*
     return STATUS_SUCCESS;
 }
 
-/* Checks that an offset and length lie within the data, given the size of the header. */
+/* Checks that an offset and length lie within the data, given the size of the header. The data has
+ * to be at least that long. */
 static bool is_within(ULONG data, ULONG header, USHORT offset, USHORT length) {
-    return data >= header && !((offset | length) & 1) && (ULONG)offset + length <= data - header;
+    return !((offset | length) & 1) && (ULONG)offset + length <= data - header;
 }
 
 /* Whether this is a valid tag as assigned by Microsoft ([MS-FSCC] 2.1.2.1), i.e. not 0, 1 or 2,
@@ -95,13 +96,15 @@ static bool is_sound(const REPARSE_DATA_BUFFER* rp, ULONG len) {
     if (!IsReparseTagMicrosoft(rp->ReparseTag) || len != data + REPARSE_DATA_BUFFER_HEADER_SIZE)
         return false;
     if (rp->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
-        return is_within(data, 8, rp->MountPointReparseBuffer.SubstituteNameOffset,
+        return data >= 8 &&
+               is_within(data, 8, rp->MountPointReparseBuffer.SubstituteNameOffset,
                          rp->MountPointReparseBuffer.SubstituteNameLength) &&
                is_within(data, 8, rp->MountPointReparseBuffer.PrintNameOffset,
                          rp->MountPointReparseBuffer.PrintNameLength) &&
                rp->MountPointReparseBuffer.SubstituteNameLength;
     if (rp->ReparseTag == IO_REPARSE_TAG_SYMLINK)
-        return is_within(data, 12, rp->SymbolicLinkReparseBuffer.SubstituteNameOffset,
+        return data >= 12 &&
+               is_within(data, 12, rp->SymbolicLinkReparseBuffer.SubstituteNameOffset,
                          rp->SymbolicLinkReparseBuffer.SubstituteNameLength) &&
                is_within(data, 12, rp->SymbolicLinkReparseBuffer.PrintNameOffset,
                          rp->SymbolicLinkReparseBuffer.PrintNameLength) &&
