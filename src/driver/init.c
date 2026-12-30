@@ -257,22 +257,29 @@ static ULONG reg_dword(PCWSTR name, ULONG def) {
     UNICODE_STRING path;
     WCHAR buf[300];
 
-    RtlInitEmptyUnicodeString(&path, buf, sizeof(buf));
+    RtlInitEmptyUnicodeString(&path, buf, sizeof(buf) - sizeof(WCHAR));
     RtlAppendUnicodeStringToString(&path, &g_e4.regpath);
     RtlAppendUnicodeToString(&path, L"\\Parameters");
     buf[path.Length / sizeof(WCHAR)] = 0;
     return e4_reg_dword_at(buf, name, def);
 }
 
+#ifndef RTL_QUERY_REGISTRY_TYPECHECK    /* missing from the MinGW headers */
+#define RTL_QUERY_REGISTRY_TYPECHECK 0x00000100
+#define RTL_QUERY_REGISTRY_TYPECHECK_SHIFT 24
+#endif
+
+/* Reads a number from the registry. Anything of another type is ignored. Without the type check, a
+ * longer value could be written over our stack, as Windows takes the default for the buffer's size. */
 ULONG e4_reg_dword_at(PCWSTR buf, PCWSTR name, ULONG def) {
     ULONG v = def;
     RTL_QUERY_REGISTRY_TABLE q[2];
 
     RtlZeroMemory(q, sizeof(q));
-    q[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
     q[0].Name = (PWSTR)name;
     q[0].EntryContext = &v;
-    q[0].DefaultType = REG_NONE;
+    q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_NONE;
     RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, buf, q, NULL, NULL);
     return v;
 }
