@@ -202,6 +202,11 @@ static int load_data(struct e4_quota *q, uint32_t blk, uint8_t *seen, uint8_t *b
 static int load_tree(struct e4_quota *q, uint32_t blk, int depth, uint8_t *seen) {
     if (blk < E4_QT_TREEOFF || blk >= q->info.dqi_blocks)
         return e4_corrupt(q->in->fs, "quota tree reference", blk);
+    /* Several references can share a block of entries, but not a block of the tree. In a damaged
+     * file these could lead back to each other, and reading it would take forever. */
+    if (seen[blk >> 3] & (1u << (blk & 7)))
+        return e4_corrupt(q->in->fs, "quota tree block used twice", blk);
+    seen[blk >> 3] |= (uint8_t)(1u << (blk & 7));
     uint8_t *buf = e4_os_alloc(2 * QBLK); /* one block for the tree and one for data */
     if (!buf)
         return E4_ERR_NOMEM;
