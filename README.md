@@ -13,9 +13,7 @@
 >
 > **Under development!**
 
-WinExt4 reads and writes Linux ext2, ext3 and ext4 file systems on Windows 10 and 11 (x64). Plug in
-a disk with an ext4 partition and it gets a drive letter like any other volume. There is no helper
-program, service or tray tool.
+An ext2, ext3 and ext4 driver for Windows 10 and 11 (x64). The tests only run on Windows 11.
 
 **NTFS vs. LUKS + ext4 on Samsung SSD 970 EVO Plus 1TB NVMe**
 
@@ -49,19 +47,19 @@ WinExt4 draws on.
 
 ## Features
 
-* Formatting with `mkext4` (see [Formatting](#formatting)).
-* Drive letters for MBR `0x83`, GPT Linux and basic data partitions and for disks without
-  partitions. Each volume keeps its letter.
+* Drive letters for MBR `0x83`, GPT Linux and basic data partitions and for disks without partitions.
+  Each volume keeps its letter. No service or helper program is needed.
+* [Formatting](#formatting) with `mkext4`.
 * Safe removal and recovery from disks that are pulled out.
 * Journaled metadata (jbd2). The journal is replayed at mount.
-* Windows' file attributes (hidden, system, archive), named streams, junctions and other reparse
-  points, access rights with inheritance and object IDs. They are kept in extended attributes, most of
-  them where Samba keeps them. Names that start with a dot are hidden.
+* Windows' file attributes (hidden, system, archive), access rights with inheritance, named streams,
+  object IDs, junctions and other reparse points. They are kept in extended attributes, most of them
+  where Samba keeps them. Names that start with a dot are hidden.
 * Sparse files, hard links, symlinks, POSIX deletes and renames, case-sensitive and case-insensitive
   lookups, oplocks, `user.*` extended attributes and WSL's `$LX*` attributes.
 * TRIM once the journal can't bring freed space back.
-* On USB disks set for quick removal, everything written is on the disk within about a second. This
-  makes writing to them slower. Other disks aren't affected.
+* On USB disks set for quick removal (Windows' default), everything written is on the disk within
+  about a second. This makes writing to them slower.
 * These ext4 features: 64-bit block numbers (volumes over 16 TiB), extents and block-mapped files,
   `flex_bg`, `meta_bg`, `metadata_csum`, `gdt_csum`, `csum_seed`, `dir_index`, `largedir`,
   `inline_data`, `ext_attr`, `ea_inode`, `bigalloc`, `orphan_file`, `orphan_present`, `mmp`,
@@ -69,34 +67,27 @@ WinExt4 draws on.
 
 ## Limitations
 
-* Volumes on USB and other removable disks aren't mounted unless you allow them with
-  `--allow-removable` when installing. If such a disk is pulled out, what isn't written yet is lost.
-* While hibernation is on (Windows' default on most machines), volumes are mounted read-only. Linux
-  can change a volume while Windows is off and Windows must not go on with what it remembered. Turn
-  off hibernation and Fast Startup with `powercfg /h off`, then restart or run
+* Volumes are read-only while hibernation or Fast Startup is on because Linux could change them while
+  Windows is off. After turning both off (see [Installing](#installing)), restart or run
   `fsutil volume dismount X:`.
-* If you turn hibernation on later, volumes are dismounted before Windows sleeps, hibernates or shuts
-  down. They come back read-only.
-* Fast commits (`fast_commit`) aren't replayed. If Linux went down with pending ones, the volume is
-  mounted read-only so nothing is lost. Mount it in Linux once or run `e2fsck` on it (WSL works) and
-  it mounts read-write again.
-* Windows and Linux don't see each other's access rights. Linux goes by owner, mode and POSIX ACLs,
-  Windows by the rights that were set in Windows. Files without such rights are open to every user of
-  the PC. Only the read-only attribute follows the write permission.
+* Volumes on USB and other removable disks are only mounted if you allow it when installing. Pulling
+  out a disk loses what isn't written yet.
+* If Linux crashed and left fast commits (`fast_commit`), the volume is read-only so nothing is lost.
+  Mount it in Linux once or run `e2fsck` on it (WSL works).
+* Windows and Linux don't see each other's access rights. Linux goes by owner, mode and POSIX ACLs. Files
+  without rights set in Windows are open to every user of the PC. Only the read-only attribute follows
+  the write permission.
 * The access rights that Samba writes by default (versions 2 to 4 of its format) aren't read.
-* Streams, reparse points, access rights and extended attributes of a file share about 4 KB. A stream
-  that doesn't fit fails with "file too large". On volumes with `ea_inode` (`mkfs.ext4 -O ea_inode`)
-  each of them can have 64 KB.
+* A file's streams, reparse point, access rights and extended attributes share about 4 KB. A stream that
+  doesn't fit fails with "file too large". With `ea_inode` each of them can have 64 KB.
 * A symlink made in Linux can be deleted in Windows but not turned into something else.
 * Reading a file doesn't change its last access time. That spares the disk.
-* Files can't be opened by their object ID or by a short name (8.3). There are no quotas, no change
-  journal and no EFS.
+* Files can't be opened by their object ID or by a short name (8.3). Windows' quota functions, the change
+  journal and EFS are missing.
 * Encrypted files and folders (`encrypt`) are listed but can't be opened. Files with fs-verity
   (`verity`) are read-only.
 * Volumes with `compression` or `dirdata` aren't mounted. External journals (`journal_dev`) have to be
   clean. Online resize isn't supported.
-* Replacing or uninstalling `winext4.sys` takes a restart because Windows doesn't unload file system
-  drivers.
 
 ## Building
 
@@ -106,22 +97,21 @@ sudo apt-get install -y clang lld cmake ninja-build gcc-mingw-w64-x86-64 osslsig
 make
 ```
 
-The build uses `clang` targeting MinGW-w64 (for SEH support in kernel mode) and writes the test-signed
-driver to `dist`.
+`clang` builds the driver (for SEH support in kernel mode). The test-signed files go to `dist`.
 
 ## Installing
 
 Copy the contents of `dist` into one folder on the Windows machine (for example `C:\winext4`).
 
 1. Back up the disks you want to use. To try the driver without writing anything, set `ReadOnly` to 1
-   after installing (see [Configuration](#configuration)) and restart.
+   after installing (see [Configuration](#configuration)).
 2. If BitLocker protects the system drive, suspend it with `manage-bde -protectors -disable C:`.
-   Otherwise changing the boot configuration can trigger BitLocker recovery.
-3. Turn off Secure Boot in the firmware settings. Windows doesn't allow test signing while it is on.
+   Otherwise it can ask for the recovery key after the next restart.
+3. Turn off Secure Boot in the firmware settings. It doesn't allow test signing.
 4. Turn off hibernation and Fast Startup with `powercfg /h off`.
 5. If Microsoft Defender quarantines the driver, exclude it (PowerShell):
    `Add-MpPreference -ExclusionPath C:\opt\bin,C:\Windows\System32\drivers\winext4.sys`
-6. Run `install.bat`. It asks for administrator rights if it needs them.
+6. Run `install.bat`.
 
    ```
    install.bat [--uid N] [--file-mode MODE] [--dir-mode MODE] [--allow-removable | --no-removable]
@@ -137,22 +127,19 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
    | Permissions of new folders | `--dir-mode MODE` | 755 |
    | Mount USB and other removable disks | `--allow-removable`, `--no-removable` | no |
 
-   The driver and `uninstall-winext4.bat` go to `C:\opt\bin`, which is added to the system `PATH`. The
-   installer lets only administrators change that folder and stops if it finds a file there that an
-   administrator didn't put there.
-7. Restart Windows. `sc query winext4` then shows the driver as `RUNNING` and ext4 partitions get
-   drive letters.
+   The files go to `C:\opt\bin`, which is added to the system `PATH`. Only administrators can change this
+   folder. The installer stops if it finds a file there that an administrator didn't put there.
+7. Restart Windows. ext4 partitions then get drive letters. If not, check with `sc query winext4` that
+   the driver is running.
 
-For ext4 inside a LUKS container, install [WinLUKS](https://github.com/pinting/winluks) as well and
-open the container with it. WinExt4 then mounts the decrypted volume.
+For ext4 inside a LUKS container, open it with [WinLUKS](https://github.com/pinting/winluks).
 
 To uninstall, run `C:\opt\bin\uninstall-winext4.bat` and restart. Once no test-signed driver is
 installed, turn test signing off with `bcdedit /set testsigning off`.
 
 ## Formatting
 
-`mkext4` creates an empty ext4 volume. `install.bat` puts it into `C:\opt\bin`. Run it from an elevated
-prompt:
+From an elevated prompt:
 
 ```
 mkext4 <device> [--label NAME] [--ea-inode] [--yes]
@@ -163,7 +150,7 @@ mkext4 <device> [--label NAME] [--ea-inode] [--yes]
 | `<device>` | A drive (`E:`), partition M of disk N (`diskNpM`) or a disk without partitions (`diskN`) |
 | `--label NAME` | Name of the volume, up to 16 bytes in UTF-8 |
 | `--ea-inode` | Lets each stream and extended attribute have 64 KB. Linux needs a kernel from 4.13 on |
-| `--yes` | Doesn't ask before overwriting the device |
+| `--yes` | Formats without asking first, for scripts |
 
 ```
 C:\> mkext4 disk1p1 --label Games
@@ -175,15 +162,13 @@ EVERYTHING ON IT WILL BE LOST. Type YES to go on: YES
   (64-bit, extents, `metadata_csum`, a journal). 1% of the space is reserved for root.
 * It refuses the Windows volume, partitions that Windows needs to start, disks that still have
   partitions and volumes with open files.
-* Give an ext4 volume that already has a drive letter by its letter. WinExt4 keeps others from opening
-  the partition itself.
+* Give an ext4 volume that already has a drive letter by its letter.
 * On an SSD the whole partition is TRIMmed first.
-* To format the inside of a LUKS container, give the drive letter of the open container.
-  `winluks format --fs ext4` creates both in one go.
+* In an open LUKS container, give the container's drive letter. `winluks format --fs ext4`
+  [creates both](https://github.com/pinting/winluks#creating-containers) in one go.
+* Explorer's Format menu doesn't offer ext4.
 
 Exit codes: 0 success, 1 usage, 2 nothing was changed, 5 error.
-
-Explorer's Format menu doesn't offer ext4.
 
 ## Configuration
 
