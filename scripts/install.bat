@@ -63,7 +63,9 @@ if defined ELEVATED pause
 exit /b %RC%
 
 :install
-set "INSTALL_DIR=%SystemDrive%\opt\bin"
+set "ROOT_DIR=%SystemDrive%\opt\volume-drivers"
+set "INSTALL_DIR=%ROOT_DIR%\winext4"
+set "BIN_DIR=%INSTALL_DIR%\bin"
 set "PARAMS=HKLM\SYSTEM\CurrentControlSet\Services\winext4\Parameters"
 
 for %%F in (winext4.sys winext4.inf mkext4.exe uninstall.bat) do (
@@ -102,15 +104,15 @@ set /a "FILE_MODE=0%FILE_MODE%, DIR_MODE=0%DIR_MODE%"
 call :test_signing || exit /b 1
 
 echo Installing WinExt4 files to %INSTALL_DIR%...
-if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
-call :lock_dir "%INSTALL_DIR%" || exit /b 1
+if not exist "%ROOT_DIR%" mkdir "%ROOT_DIR%"
+call :lock_dir "%ROOT_DIR%" || exit /b 1
+if not exist "%BIN_DIR%" mkdir "%BIN_DIR%"
+if not exist "%BIN_DIR%" exit /b 1
 
+copy /Y "%SRC_DIR%mkext4.exe" "%BIN_DIR%\mkext4.exe" >nul || exit /b 1
 if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
-    copy /Y "%SRC_DIR%winext4.sys" "%INSTALL_DIR%\winext4.sys" >nul || exit /b 1
-    copy /Y "%SRC_DIR%winext4.inf" "%INSTALL_DIR%\winext4.inf" >nul || exit /b 1
-    copy /Y "%SRC_DIR%mkext4.exe" "%INSTALL_DIR%\mkext4.exe" >nul || exit /b 1
+    for %%F in (winext4.sys winext4.inf uninstall.bat) do copy /Y "%SRC_DIR%%%F" "%INSTALL_DIR%\%%F" >nul || exit /b 1
 )
-copy /Y "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winext4.bat" >nul || exit /b 1
 
 echo Installing WinExt4 driver via INF...
 rem Don't put quotes around the path. InstallHinfSection would then do nothing, without giving an
@@ -134,18 +136,35 @@ reg add "%PARAMS%" /v DefaultFileMode /t REG_DWORD /d %FILE_MODE% /f >nul || exi
 reg add "%PARAMS%" /v DefaultDirMode /t REG_DWORD /d %DIR_MODE% /f >nul || exit /b 1
 reg add "%PARAMS%" /v AllowRemovable /t REG_DWORD /d %ALLOW_REMOVABLE% /f >nul || exit /b 1
 
+call :remove_old
 echo Checking system PATH...
+rem Other programs' entries stay as they are, such as those with %%SystemRoot%% in them. Deleting a variable
+rem that doesn't exist only tells the running programs about the change.
 powershell -NoProfile -Command ^
-    "$dir = $env:INSTALL_DIR.TrimEnd('\');" ^
-    "$cur = [Environment]::GetEnvironmentVariable('Path', 'Machine');" ^
-    "$parts = @(); if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -ne '' } };" ^
-    "$exists = $false; foreach ($p in $parts) { if ($p.TrimEnd('\') -ieq $dir) { $exists = $true; break } };" ^
-    "if (-not $exists) { [Environment]::SetEnvironmentVariable('Path', (($parts + $dir) -join ';'), 'Machine'); Write-Host ('Added ' + $dir + ' to system PATH.') } else { Write-Host ($dir + ' is already in system PATH.') }"
+    "$ErrorActionPreference = 'Stop'; $dir = $env:BIN_DIR;" ^
+    "$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true);" ^
+    "$cur = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); if (-not $cur) { throw 'the system PATH is empty' };" ^
+    "$parts = @($cur -split ';' | Where-Object { $_ -ne '' });" ^
+    "$new = $parts; if (-not (Test-Path -LiteralPath $env:OLD_DIR)) { $new = @($new | Where-Object { $_.TrimEnd('\') -ine $env:OLD_DIR }) };" ^
+    "if (@($new | ForEach-Object { $_.TrimEnd('\') }) -notcontains $dir) { $new = $new + $dir };" ^
+    "if (Compare-Object $parts $new) { $key.SetValue('Path', ($new -join ';'), 'ExpandString'); [Environment]::SetEnvironmentVariable('VolumeDriversPath', $null, 'Machine'); Write-Host 'Changed the system PATH.' }"
 if errorlevel 1 exit /b 1
 
 call :check_hibernation "ext4 volumes are read-only"
 echo WinExt4 installation complete. Restart Windows to start the driver.
-echo Uninstaller saved to %INSTALL_DIR%\uninstall-winext4.bat
+echo To remove it: %INSTALL_DIR%\uninstall.bat
+exit /b 0
+
+rem Versions before this one were installed in C:\opt\bin, all drivers together.
+:remove_old
+set "OLD_DIR=%SystemDrive%\opt\bin"
+for %%F in (winext4.sys winext4.inf mkext4.exe uninstall-winext4.bat) do if exist "%OLD_DIR%\%%F" (
+    del /F /Q "%OLD_DIR%\%%F" >nul 2>&1
+    if exist "%OLD_DIR%\%%F" echo Warning: "%OLD_DIR%\%%F" is in use. Delete it, it's from an older version.
+)
+if not exist "%OLD_DIR%\uninstall-win*.bat" del /F /Q "%OLD_DIR%\uninstall-volume-drivers.bat" >nul 2>&1
+rem this only removes it if it's empty
+rmdir "%OLD_DIR%" >nul 2>&1
 exit /b 0
 
 rem Asks for LINUX_UID. %1 is the default.

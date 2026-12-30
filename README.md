@@ -110,7 +110,7 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
 3. Turn off Secure Boot in the firmware settings. It doesn't allow test signing.
 4. Turn off hibernation and Fast Startup with `powercfg /h off`.
 5. If Microsoft Defender quarantines the driver, exclude it (PowerShell):
-   `Add-MpPreference -ExclusionPath C:\opt\bin,C:\Windows\System32\drivers\winext4.sys`
+   `Add-MpPreference -ExclusionPath C:\opt\volume-drivers,C:\Windows\System32\drivers\winext4.sys`
 6. Run `install.bat`.
 
    ```
@@ -127,14 +127,15 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
    | Permissions of new folders | `--dir-mode MODE` | 755 |
    | Mount USB and other removable disks | `--allow-removable`, `--no-removable` | no |
 
-   The files go to `C:\opt\bin`, which is added to the system `PATH`. Only administrators can change this
-   folder. The installer stops if it finds a file there that an administrator didn't put there.
+   The files go to `C:\opt\volume-drivers\winext4`. Its `bin` folder with `mkext4.exe` is added to the
+   system `PATH`. Only administrators can change these folders. The installer stops if it finds a file in
+   `C:\opt\volume-drivers` that an administrator didn't put there.
 7. Restart Windows. ext4 partitions then get drive letters. If not, check with `sc query winext4` that
    the driver is running.
 
 For ext4 inside a LUKS container, open it with [WinLUKS](https://github.com/pinting/winluks).
 
-To uninstall, run `C:\opt\bin\uninstall-winext4.bat` and restart. Once no test-signed driver is
+To uninstall, run `C:\opt\volume-drivers\winext4\uninstall.bat` and restart. Once no test-signed driver is
 installed, turn test signing off with `bcdedit /set testsigning off`.
 
 ## Formatting
