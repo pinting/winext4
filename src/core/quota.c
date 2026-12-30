@@ -433,7 +433,6 @@ static int insert(struct e4_tx *h, struct e4_quota *q, uint32_t id, uint8_t *scr
     return err;
 }
 
-/* Adds id of the given type to the file, unless it's already there. */
 /* Creates an entry for id in memory. Like those created by add_usage it counts as pending while
  * it isn't in the file. *added is set if the entry is new. */
 static int reserve(struct e4_quota *q, uint32_t id, bool *added) {
