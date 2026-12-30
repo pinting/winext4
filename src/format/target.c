@@ -318,6 +318,11 @@ static void describe_contents(target* t) {
     root[ARRAYSIZE(root) - 1] = 0;
 
     if (GetVolumeInformationW(root, label, ARRAYSIZE(label), NULL, NULL, NULL, fs, ARRAYSIZE(fs))) {
+        /* a carriage return in the label could hide what comes before it */
+        for (WCHAR* c = label; *c; c++) {
+            if (iswcntrl(*c))
+                *c = L'?';
+        }
         /* these leave out what's too long */
         WideCharToMultiByte(CP_UTF8, 0, label, -1, label8, sizeof(label8), NULL, NULL);
         WideCharToMultiByte(CP_UTF8, 0, fs, -1, fs8, sizeof(fs8), NULL, NULL);
@@ -354,7 +359,7 @@ static bool get_dimensions(target* t) {
     return true;
 }
 
-static bool check_target(target* t, const char* program, const WCHAR* own_volumes) {
+static bool check_target(target* t, const char* program) {
     const char* purpose;
 
     if (!get_dimensions(t)) {
@@ -389,7 +394,7 @@ static bool check_target(target* t, const char* program, const WCHAR* own_volume
         return false;
     }
 
-    if (has_volume_on_top(t, own_volumes)) {
+    if (has_volume_on_top(t, t->own_volumes)) {
         complain_in_use(program);
         return false;
     }
@@ -400,6 +405,7 @@ static bool check_target(target* t, const char* program, const WCHAR* own_volume
 bool target_open(target* t, const char* program, const WCHAR* nt_path, const WCHAR* own_volumes) {
     memset(t, 0, sizeof(*t));
     wcsncpy(t->nt_path, nt_path, MAX_PATH - 1);
+    t->own_volumes = own_volumes;
 
     t->h = open_nt_path(nt_path, L"", GENERIC_READ | GENERIC_WRITE, FILE_FLAG_NO_BUFFERING);
     if (t->h == INVALID_HANDLE_VALUE) {
@@ -422,7 +428,7 @@ bool target_open(target* t, const char* program, const WCHAR* nt_path, const WCH
         return false;
     }
 
-    if (!check_target(t, program, own_volumes)) {
+    if (!check_target(t, program)) {
         target_close(t);
         return false;
     }
@@ -468,6 +474,7 @@ bool target_confirm(const target* t, const char* program, const WCHAR* name) {
 
 bool target_lock(target* t, const char* program) {
     const DWORD deadline = GetTickCount() + 5000;
+    const uint64_t size = t->size;
     DWORD ret;
 
     /* virus scanners and Explorer often have something open for a moment */
@@ -486,6 +493,15 @@ bool target_lock(target* t, const char* program) {
 
     /* NTFS' volumes end before the partition does. Not every file system knows this. */
     DeviceIoControl(t->h, FSCTL_ALLOW_EXTENDED_DASD_IO, NULL, 0, NULL, 0, &ret, NULL);
+
+    /* somebody could have partitioned the disk since target_open, for instance */
+    if (!check_target(t, program))
+        return false;
+
+    if (t->size != size) {
+        fprintf(stderr, "%s: its size has just changed\n", program);
+        return false;
+    }
 
     return true;
 }

@@ -20,6 +20,7 @@ typedef struct {
     char contents[192];         /* what's on it now, for showing it to the user */
     uint8_t* buffer;            /* for aligned writes */
     bool locked;
+    const WCHAR* own_volumes;   /* see target_open */
 } target;
 
 /* Converts "X:", "diskNpM", "diskN" or a \Device\ path to an NT path. */
@@ -31,6 +32,8 @@ bool target_find(const WCHAR* name, WCHAR* nt_path, size_t chars);
  * These print the reason if they fail, starting with the name of the program. Nothing is changed
  * before target_write. */
 bool target_open(target* t, const char* program, const WCHAR* nt_path, const WCHAR* own_volumes);
+
+/* Locks the device, and checks it again. A lot can happen while the user is being asked. */
 bool target_lock(target* t, const char* program);
 
 /* Asks the user whether to overwrite the device. */
