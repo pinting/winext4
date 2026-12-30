@@ -213,12 +213,16 @@ again:
         }
     } else
         IoSetShareAccess(granted, r->share, r->fo, &fcb->share);
+    /* after this, anybody deleting the name will find this handle */
+    if (NT_SUCCESS(Status) && !e4_ccb_attach(ccb, fcb)) {
+        IoRemoveShareAccess(r->fo, &fcb->share);
+        Status = STATUS_ACCESS_DENIED;
+    }
     if (NT_SUCCESS(Status)) {
         fcb->handles++;
         if (fcb->base)
             fcb->base->stream_handles++;
         e4_fast_io_update(fcb);
-        e4_ccb_attach(ccb, fcb);        /* from now on, anybody deleting the name will find this handle */
     }
     unlock_open(fcb);
     if (!NT_SUCCESS(Status))
@@ -235,7 +239,6 @@ again:
     as->PreviouslyGrantedAccess |= granted;
     as->RemainingDesiredAccess &= ~(granted | MAXIMUM_ALLOWED);
     InterlockedIncrement(&r->vcb->open_files);
-    InterlockedIncrement(&r->vcb->open_handles);
     return STATUS_SUCCESS;
 }
 

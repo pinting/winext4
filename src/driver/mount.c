@@ -527,6 +527,13 @@ static NTSTATUS lock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
         break;
     }
 
+    /* Whoever had files open might have written something after we flushed the volume. Now that
+     * nobody can open any more files, do it again. */
+    if (NT_SUCCESS(Status)) {
+        purge_all(vcb, false);
+        if (!(vcb->flags & VCB_READONLY))
+            e4_flush_volume(vcb, true);
+    }
     if (!NT_SUCCESS(Status) && fo)
         FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_LOCK_FAILED);
     return Status;

@@ -491,7 +491,7 @@ static inline ULONG e4_fcb_links(const e4_fcb* fcb) {
     return names > fcb->names_going ? names - fcb->names_going : 0;
 }
 e4_ccb* e4_ccb_new(void);
-void e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb);   /* adds it to the VCB's list */
+bool e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb);   /* adds it to the VCB's list */
 void e4_ccb_free(e4_ccb* ccb);
 void e4_fcb_refresh(e4_fcb* fcb);
 /* Updates the sizes seen by Windows (in the header) after a file's size has changed. If there's

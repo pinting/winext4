@@ -524,15 +524,25 @@ void e4_ccb_set_name(e4_ccb* ccb, WCHAR* buf, USHORT len, USHORT max) {
     ccb->dot_name = e4_is_dot_name(buf + i, n - i);
 }
 
-void e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb) {
+/* Adds a new handle to those of the volume and the file. Returns false if somebody has locked the
+ * volume since the open began. They hold vcb->resource while they check that there are no handles. */
+bool e4_ccb_attach(e4_ccb* ccb, e4_fcb* fcb) {
     e4_vcb* vcb = fcb->vcb;
-    ccb->vcb = vcb;
-    ccb->fcb = fcb;
-    e4_note_directory(e4_file_of(fcb), ccb->parent);
+    bool locked;
+
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
-    InsertTailList(&vcb->ccbs, &ccb->list);
-    InsertTailList(&e4_file_of(fcb)->ccbs, &ccb->of_file);
+    locked = (vcb->flags & VCB_LOCKED) != 0;
+    if (!locked) {
+        ccb->vcb = vcb;
+        ccb->fcb = fcb;
+        InsertTailList(&vcb->ccbs, &ccb->list);
+        InsertTailList(&e4_file_of(fcb)->ccbs, &ccb->of_file);
+        InterlockedIncrement(&vcb->open_handles);
+    }
     ExReleaseResourceLite(&vcb->resource);
+    if (!locked)
+        e4_note_directory(e4_file_of(fcb), ccb->parent);
+    return !locked;
 }
 
 void e4_ccb_free(e4_ccb* ccb) {
