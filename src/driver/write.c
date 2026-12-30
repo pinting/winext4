@@ -441,7 +441,7 @@ static NTSTATUS fill_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, uint64_t off, UL
         (void)CcPurgeCacheSection(&fcb->sop, &loff, len, FALSE);
         ExReleaseResourceLite(&fcb->paging);
     }
-    if (NT_SUCCESS(st) && (fo->Flags & FO_WRITE_THROUGH)) {
+    if (NT_SUCCESS(st) && e4_is_through(Irp)) {
         err = e4_sync(vcb->fs);
         if (err)
             st = core_status(err);
@@ -547,11 +547,27 @@ static bool is_at_pointer(const LARGE_INTEGER* off) {
     return off->LowPart == FILE_USE_FILE_POINTER_POSITION && off->HighPart == -1;
 }
 
-/* For write-through handles, also flushes the metadata and the device's cache. */
-static NTSTATUS sync_through(e4_vcb* vcb, PFILE_OBJECT fo) {
-    int err = (fo->Flags & FO_WRITE_THROUGH) ? e4_sync(vcb->fs) : 0;
+/* For write-through, also flushes the metadata and the device's cache. */
+static NTSTATUS sync_through(e4_vcb* vcb, PIRP Irp) {
+    int err = e4_is_through(Irp) ? e4_sync(vcb->fs) : 0;
 
     return err ? core_status(err) : STATUS_SUCCESS;
+}
+
+/* The same after a write to the cache. The cache manager only knows about write-through for the
+ * handle, and has written the data in that case. If it was only asked for with this request, we
+ * have to do that. */
+static NTSTATUS sync_cached(e4_vcb* vcb, PIRP Irp, PLARGE_INTEGER off, ULONG len) {
+    PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
+    IO_STATUS_BLOCK iosb;
+
+    if (e4_is_through(Irp) && !(fo->Flags & FO_WRITE_THROUGH)) {
+        /* if it was appended, off isn't an actual offset */
+        CcFlushCache(fo->SectionObjectPointer, off->QuadPart < 0 ? NULL : off, len, &iosb);
+        if (!NT_SUCCESS(iosb.Status))
+            return iosb.Status;
+    }
+    return sync_through(vcb, Irp);
 }
 
 /* Completes a write for which the caller has filled the cache's pages itself. */
@@ -567,7 +583,7 @@ static NTSTATUS complete_mdl(e4_vcb* vcb, PIRP Irp) {
     }
     Irp->MdlAddress = NULL;
     if (NT_SUCCESS(Status))
-        Status = sync_through(vcb, sl->FileObject);
+        Status = sync_cached(vcb, Irp, &sl->Parameters.Write.ByteOffset, sl->Parameters.Write.Length);
     return e4_complete(Irp, Status, 0);
 }
 
@@ -622,7 +638,7 @@ static NTSTATUS overwrite_direct(write_req* w, bool may_post) {
     }
 
     e4_ilock_shared(fcb->inode);
-    if (!(w->fo->Flags & (FO_SYNCHRONOUS_IO | FO_WRITE_THROUGH)))
+    if (!(w->fo->Flags & FO_SYNCHRONOUS_IO) && !e4_is_through(w->Irp))
         Status = collect_write_runs(w->vcb, fcb, off, w->len, runs, E4_MAX_ASYNC_RUNS, &nruns, false, NULL);
     if (NT_SUCCESS(Status)) {
         e4_fcb_async_begin(fcb);
@@ -645,7 +661,7 @@ static NTSTATUS overwrite_direct(write_req* w, bool may_post) {
         Status = write_inplace_mdl(w->vcb, fcb, off, w->Irp->MdlAddress, w->len);
     e4_iunlock(fcb->inode);
     if (NT_SUCCESS(Status))
-        Status = sync_through(w->vcb, w->fo);
+        Status = sync_through(w->vcb, w->Irp);
     if (NT_SUCCESS(Status)) {
         w->done = w->len;
         note_written(w, off);
@@ -732,8 +748,10 @@ static NTSTATUS write_cached(write_req* w) {
      * with zeroes where the data should have been. (Windows has already checked the buffer.) */
     if (!NT_SUCCESS(Status) && w->grew && NT_SUCCESS(e4_truncate_file(fcb, w->fo, old)))
         w->grew = false;
-    /* because of write-through, the data was written along with the copy */
-    return NT_SUCCESS(Status) ? sync_through(w->vcb, w->fo) : Status;
+    /* the caller fills the pages itself, see complete_mdl */
+    if (!NT_SUCCESS(Status) || (IoGetCurrentIrpStackLocation(w->Irp)->MinorFunction & IRP_MN_MDL))
+        return Status;
+    return sync_cached(w->vcb, w->Irp, &w->off, w->len);
 }
 
 /* Writes the cached data in the range to disk and then purges it. *purged is set to false if a
@@ -814,7 +832,7 @@ static NTSTATUS write_uncached(write_req* w) {
     if (!buf)
         return STATUS_INSUFFICIENT_RESOURCES;
     Status = purged ? write_to_disk(w, buf) : write_under_view(w, buf);
-    return NT_SUCCESS(Status) ? sync_through(w->vcb, w->fo) : Status;
+    return NT_SUCCESS(Status) ? sync_through(w->vcb, w->Irp) : Status;
 }
 
 /* Does the write. Called with main held exclusively. */

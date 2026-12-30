@@ -700,8 +700,8 @@ static NTSTATUS may_write(const e4_fcb* fcb) {
                                                                                       : STATUS_SUCCESS;
 }
 
-static NTSTATUS sync_if_asked(e4_fcb* fcb, PFILE_OBJECT fo) {
-    int err = fo->Flags & FO_WRITE_THROUGH ? e4_sync(fcb->vcb->fs) : 0;
+static NTSTATUS sync_if_asked(e4_fcb* fcb, PIRP Irp) {
+    int err = e4_is_through(Irp) ? e4_sync(fcb->vcb->fs) : 0;
 
     return err ? e4_xattr_status(fcb->base, err) : STATUS_SUCCESS;
 }
@@ -752,7 +752,7 @@ NTSTATUS e4_stream_write(e4_fcb* fcb, PIRP Irp) {
         e4_note_write(fcb->base, fo);
         if (fo->Flags & FO_SYNCHRONOUS_IO)
             fo->CurrentByteOffset.QuadPart = off.QuadPart + len;
-        Status = sync_if_asked(fcb, fo);
+        Status = sync_if_asked(fcb, Irp);
     }
     ExReleaseResourceLite(&fcb->main);
     e4_free(data);

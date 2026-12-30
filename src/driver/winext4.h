@@ -640,6 +640,14 @@ void* e4_mdl_address(PMDL mdl);
 void* e4_user_buffer(PIRP Irp);
 NTSTATUS e4_cc_init(void);
 
+/* Whether a write has to be on the disk before we complete it. Programs can ask for this when they
+ * open the file, or with each write to an I/O ring. */
+static inline bool e4_is_through(PIRP Irp) {
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+
+    return (sl->FileObject->Flags & FO_WRITE_THROUGH) || (sl->Flags & SL_WRITE_THROUGH);
+}
+
 /* mount.c */
 NTSTATUS e4_dismount(e4_vcb* vcb);
 bool e4_medium_lost(e4_vcb* vcb);
