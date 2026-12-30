@@ -728,6 +728,10 @@ static NTSTATUS write_cached(write_req* w) {
     if (gap)
         zero_cached_tail(fcb, w->fo, old, off);
     Status = copy_to_cache(w, NULL);
+    /* If the disk couldn't read the page with the old end, the file mustn't be longer than before,
+     * with zeroes where the data should have been. (Windows has already checked the buffer.) */
+    if (!NT_SUCCESS(Status) && w->grew && NT_SUCCESS(e4_truncate_file(fcb, w->fo, old)))
+        w->grew = false;
     /* because of write-through, the data was written along with the copy */
     return NT_SUCCESS(Status) ? sync_through(w->vcb, w->fo) : Status;
 }
