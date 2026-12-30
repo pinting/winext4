@@ -155,7 +155,7 @@ mkext4 <device> [--label NAME] [--ea-inode] [--yes]
 ```
 C:\> mkext4 disk1p1 --label Games
 disk1p1, 931.5 GiB, holds nothing that Windows recognizes.
-EVERYTHING ON IT WILL BE LOST. Type YES to go on: YES
+EVERYTHING ON IT WILL BE LOST. Type yes in uppercase to go on: YES
 ```
 
 * Volumes can have 16 MiB to 64 TiB. They use 4 KiB blocks and the usual features of `mkfs.ext4`

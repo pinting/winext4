@@ -448,7 +448,7 @@ bool target_confirm(const target* t, const char* program, const WCHAR* name) {
     if (t->letter && (name[1] != L':' || towupper(name[0]) != t->letter))
         printf(" (%lc:)", t->letter);
     printf(gib < 1 ? ", %.1f MiB, holds %s.\n" : ", %.1f GiB, holds %s.\n", gib < 1 ? gib * 1024 : gib, t->contents);
-    printf("EVERYTHING ON IT WILL BE LOST. Type YES to go on: ");
+    printf("EVERYTHING ON IT WILL BE LOST. Type yes in uppercase to go on: ");
     fflush(stdout);
 
     if (!ReadConsoleW(in, answer, ARRAYSIZE(answer) - 1, &got, NULL))
