@@ -206,14 +206,10 @@ static NTSTATUS set_stream_size(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size) {
     return Status;
 }
 
-static NTSTATUS set_eof(e4_fcb* fcb, PFILE_OBJECT fo, PIO_STACK_LOCATION sl, uint64_t size, bool for_mapping) {
+static NTSTATUS set_eof(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t size, bool for_mapping) {
     uint64_t old = (uint64_t)fcb->header.FileSize.QuadPart;
     NTSTATUS Status;
 
-    /* This is the lazy writer telling us how much it has written. The paging writes have already
-     * updated the size on disk. */
-    if (sl->Parameters.SetFile.AdvanceOnly && !fcb->is_dir)
-        return STATUS_SUCCESS;
     if (fcb->base)
         return set_stream_size(fcb, fo, size);
     if (fcb->is_dir || (fcb->attr.mode & E4_S_IFMT) != E4_S_IFREG)
@@ -864,7 +860,6 @@ static bool concerns_holders(PIRP Irp, PIO_STACK_LOCATION sl) {
         return false;
     switch (sl->Parameters.SetFile.FileInformationClass) {
     case FileEndOfFileInformation:
-        return !sl->Parameters.SetFile.AdvanceOnly;
     case FileAllocationInformation:
     case FileValidDataLengthInformation:
     case FileRenameInformation:
@@ -905,10 +900,9 @@ static NTSTATUS set_locked(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_fcb** busy) {
         size = ((FILE_END_OF_FILE_INFORMATION*)buf)->EndOfFile.QuadPart;
         if (size < 0)
             return STATUS_INVALID_PARAMETER;
-        /* if this is a paging request but not from the lazy writer, CreateFileMapping is
-         * extending the file */
-        Status = set_eof(fcb, fo, sl, (uint64_t)size, (Irp->Flags & IRP_PAGING_IO) != 0);
-        if (NT_SUCCESS(Status) && !is_advance(sl))
+        /* a paging request is CreateFileMapping extending the file */
+        Status = set_eof(fcb, fo, (uint64_t)size, (Irp->Flags & IRP_PAGING_IO) != 0);
+        if (NT_SUCCESS(Status))
             e4_notify(vcb, &ccb->name, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED);
         return Status;
     case FileAllocationInformation:
@@ -995,15 +989,18 @@ NTSTATUS e4_set_info(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
     if (too_short)
         return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+    /* The paging writes have already updated the size on disk. We can't lock the file here, as the
+     * lazy writer might hold its paging lock, which has to be taken after main. */
+    if (is_advance(sl))
+        return e4_complete(Irp, STATUS_SUCCESS, 0);
 
     /* a link can be created in the same directory as the file */
     if (class == FileLinkInformation || class == FileLinkInformationEx)
         e4_find_own_name(file, fo->FsContext2, Irp, true);
     Status = set_info(vcb, Irp, fcb);
     /* For a write-through handle, such as with MOVEFILE_WRITE_THROUGH, the change has to be on
-     * disk before we return. This doesn't apply to requests from the lazy writer, for which it's
-     * already holding locks. */
-    if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH) && !(Irp->Flags & IRP_PAGING_IO) && !is_advance(sl) &&
+     * disk before we return. */
+    if (NT_SUCCESS(Status) && (fo->Flags & FO_WRITE_THROUGH) && !(Irp->Flags & IRP_PAGING_IO) &&
         e4_commit_pending(vcb->fs)) {
         int err = e4_commit(vcb->fs);
         if (err)
