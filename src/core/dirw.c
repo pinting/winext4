@@ -502,9 +502,6 @@ static int dx_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsig
                 return err;
             continue;
         }
-        if (!e4_dirblock_has_tail(fs, leaf->data) && fs->csum) {
-            /* This is an old leaf without room for a checksum, so leave it as it is. */
-        }
         err = split_leaf(h, dir, &p, leaf, p.version);
         e4_brelse(leaf);
         wpath_release(&p);
@@ -722,7 +719,11 @@ int e4_dir_add(struct e4_tx *h, struct e4_inode *dir, const char *name, unsigned
         err = dx_add(h, dir, name, len, ino, type);
         if (err != E4_ERR_UNSUPP)
             return err;
-        /* As in Linux, clear the index flag if the index is damaged, and carry on without it. */
+        /* As in Linux, clear the index flag if the index is damaged, and carry on without it. With
+         * checksums we can't do this, as the blocks of the index have no room for the checksum of a
+         * normal block. Linux wouldn't read them any more. */
+        if (fs->csum)
+            return e4_corrupt(fs, "directory index", dir->ino);
         E4_WARN("directory %u: bad index, adding linearly", dir->ino);
         dir->flags &= ~E4_INDEX_FL;
         err = e4_inode_write(h, dir);
