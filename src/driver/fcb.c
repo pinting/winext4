@@ -135,11 +135,8 @@ static void fcb_free(e4_fcb* fcb) {
     FsRtlUninitializeFileLock(&fcb->lock);
     FsRtlUninitializeOplock(&fcb->oplock);
     FsRtlTeardownPerStreamContexts(&fcb->header);
-    if (fcb->inode) {
-        e4_set_open_size(fcb->inode, -1);
-        e4_set_open_space(fcb->inode, 0);
+    if (fcb->inode)
         e4_iput(fcb->inode);
-    }
     ExDeleteResourceLite(&fcb->main);
     ExDeleteResourceLite(&fcb->paging);
     e4_free(fcb);
@@ -439,6 +436,11 @@ void e4_fcb_put(e4_fcb* fcb) {
     ExAcquireResourceExclusiveLite(&vcb->resource, TRUE);
     last = --fcb->refs == 0;
     if (last) {
+        /* Do this under the lock. If the file is being opened again, its new FCB sets these. */
+        if (fcb->inode) {
+            e4_set_open_size(fcb->inode, -1);
+            e4_set_open_space(fcb->inode, 0);
+        }
         RemoveEntryList(&fcb->list);
         if (file)
             RemoveEntryList(&fcb->streams);
