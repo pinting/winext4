@@ -204,6 +204,7 @@ typedef struct e4_voldev {
 
 void e4_provider_start(void);
 void e4_provider_stop(void);
+NTSTATUS e4_provider_rescan(void);
 NTSTATUS e4_voldev_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 bool e4_is_lower_of_voldev(PDEVICE_OBJECT dev);
 

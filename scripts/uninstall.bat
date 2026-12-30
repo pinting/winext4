@@ -25,7 +25,7 @@ if exist "%INSTALL_DIR%\winext4.inf" (
 )
 
 echo Removing installed WinExt4 files from %INSTALL_DIR%...
-for %%F in (winext4.sys winext4.inf) do (
+for %%F in (winext4.sys winext4.inf mkext4.exe) do (
     if exist "%INSTALL_DIR%\%%F" del /F /Q "%INSTALL_DIR%\%%F" >nul 2>&1
 )
 

@@ -1020,25 +1020,57 @@ static void probe_device(PUNICODE_STRING path, bool is_disk) {
  * Device interface notifications
  * ------------------------------------------------------------------------ */
 
-static NTSTATUS __stdcall iface_callback(PVOID NotificationStructure, PVOID Context) {
-    DEVICE_INTERFACE_CHANGE_NOTIFICATION* n = NotificationStructure;
-    e4_work* w;
+static NTSTATUS queue_probe(const UNICODE_STRING* path, bool is_disk) {
+    e4_work* w = alloc_work();
 
-    if (!IsEqualGUID(&n->Event, &GUID_DEVICE_INTERFACE_ARRIVAL) || g_e4.shutting_down)
-        return STATUS_SUCCESS;
-    w = alloc_work();
     if (!w)
-        return STATUS_SUCCESS;
-    w->path.Buffer = e4_alloc(PagedPool, n->SymbolicLinkName->Length);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    w->path.Buffer = e4_alloc(PagedPool, path->Length);
     if (!w->path.Buffer) {
         free_work(w);
-        return STATUS_SUCCESS;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
-    RtlCopyMemory(w->path.Buffer, n->SymbolicLinkName->Buffer, n->SymbolicLinkName->Length);
-    w->path.Length = w->path.MaximumLength = n->SymbolicLinkName->Length;
-    w->is_disk = Context == (PVOID)2;
+    RtlCopyMemory(w->path.Buffer, path->Buffer, path->Length);
+    w->path.Length = w->path.MaximumLength = path->Length;
+    w->is_disk = is_disk;
     IoQueueWorkItem(w->item, work_routine, DelayedWorkQueue, w);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS __stdcall iface_callback(PVOID NotificationStructure, PVOID Context) {
+    DEVICE_INTERFACE_CHANGE_NOTIFICATION* n = NotificationStructure;
+
+    if (IsEqualGUID(&n->Event, &GUID_DEVICE_INTERFACE_ARRIVAL) && !g_e4.shutting_down)
+        queue_probe(n->SymbolicLinkName, Context == (PVOID)2);
+    return STATUS_SUCCESS;
+}
+
+/* Probes all devices of a kind. This does nothing for those that we have a volume for already. */
+static NTSTATUS rescan_kind(const GUID* kind, bool is_disk) {
+    NTSTATUS Status;
+    PWSTR list;
+
+    Status = IoGetDeviceInterfaces(kind, NULL, 0, &list);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    for (PWSTR name = list; *name && NT_SUCCESS(Status);) {
+        UNICODE_STRING us;
+
+        RtlInitUnicodeString(&us, name);
+        Status = queue_probe(&us, is_disk);
+        name += us.Length / sizeof(WCHAR) + 1;
+    }
+    ExFreePool(list);
+    return Status;
+}
+
+NTSTATUS e4_provider_rescan(void) {
+    NTSTATUS Status;
+
+    if (g_e4.shutting_down)
+        return STATUS_DEVICE_NOT_READY;
+    Status = rescan_kind(&E4_GUID_DEVINTERFACE_HIDDEN_VOLUME, false);
+    return NT_SUCCESS(Status) ? rescan_kind(&E4_GUID_DEVINTERFACE_DISK, true) : Status;
 }
 
 void e4_provider_start(void) {

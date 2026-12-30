@@ -66,7 +66,7 @@ exit /b %RC%
 set "INSTALL_DIR=%SystemDrive%\opt\bin"
 set "PARAMS=HKLM\SYSTEM\CurrentControlSet\Services\winext4\Parameters"
 
-for %%F in (winext4.sys winext4.inf uninstall.bat) do (
+for %%F in (winext4.sys winext4.inf mkext4.exe uninstall.bat) do (
     if not exist "%SRC_DIR%%%F" (
         echo Error: missing "%SRC_DIR%%%F"
         exit /b 1
@@ -108,6 +108,7 @@ call :lock_dir "%INSTALL_DIR%" || exit /b 1
 if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
     copy /Y "%SRC_DIR%winext4.sys" "%INSTALL_DIR%\winext4.sys" >nul || exit /b 1
     copy /Y "%SRC_DIR%winext4.inf" "%INSTALL_DIR%\winext4.inf" >nul || exit /b 1
+    copy /Y "%SRC_DIR%mkext4.exe" "%INSTALL_DIR%\mkext4.exe" >nul || exit /b 1
 )
 copy /Y "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winext4.bat" >nul || exit /b 1
 

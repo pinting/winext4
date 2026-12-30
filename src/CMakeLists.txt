@@ -87,3 +87,20 @@ target_link_libraries(winext4 ${CMAKE_CURRENT_BINARY_DIR}/libntoskrnl_extra.a nt
 target_link_options(winext4 PRIVATE -nostdlib -Wl,--subsystem,native -Wl,--entry,DriverEntry
     -Wl,--file-alignment,0x1000 -Wl,--section-alignment,0x1000 -Wl,--exclude-all-symbols
     -Wl,--dynamicbase -Wl,--nxcompat -Wl,--image-base,0x140000000)
+
+# --------------------------------------
+# mkext4.exe. A normal program doesn't need clang, which doesn't always find the startup code of MinGW.
+# So this is built with MinGW's GCC.
+
+set(MINGW_GCC x86_64-w64-mingw32-gcc CACHE STRING "GCC for programs, with any flags that it needs")
+set(MKEXT4_SRC format/mkext4.c format/format.c format/target.c core/crc.c)
+file(GLOB MKEXT4_HEADERS CONFIGURE_DEPENDS format/*.h core/ondisk.h core/e4_crc.h core/e4_types.h include/*.h)
+
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/mkext4.exe
+    COMMAND ${CMAKE_RC_COMPILER} -O coff format/mkext4.rc ${CMAKE_CURRENT_BINARY_DIR}/mkext4.res
+    COMMAND ${MINGW_GCC} -O2 -Wall -Wextra -Wno-unused-parameter -municode -static -s
+            -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00
+            -o ${CMAKE_CURRENT_BINARY_DIR}/mkext4.exe ${MKEXT4_SRC} ${CMAKE_CURRENT_BINARY_DIR}/mkext4.res -lbcrypt
+    DEPENDS ${MKEXT4_SRC} ${MKEXT4_HEADERS} format/mkext4.rc format/mkext4.manifest
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} VERBATIM)
+add_custom_target(mkext4 ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/mkext4.exe)

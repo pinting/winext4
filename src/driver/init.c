@@ -216,6 +216,8 @@ static NTSTATUS control_ioctl(PIRP Irp) {
 
         return complete(Irp, Status, n);
     }
+    case IOCTL_WINEXT4_RESCAN:
+        return complete(Irp, e4_provider_rescan(), 0);
     }
     return complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }

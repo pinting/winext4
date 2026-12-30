@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 Dénes Tornyi
 #
-#   make          Build and test-sign winext4.sys into dist/ (BUILD_TYPE=Debug)
+#   make          Build and test-sign winext4.sys and mkext4.exe into dist/ (BUILD_TYPE=Debug)
 #
 #   make clean    Remove build/ and dist/
 
@@ -26,11 +26,13 @@ all:
 		-days 3650 -subj "/CN=WinExt4 Test Signing" -addext basicConstraints=critical,CA:FALSE \
 		-addext keyUsage=critical,digitalSignature -addext extendedKeyUsage=codeSigning >/dev/null 2>&1
 	mkdir -p dist
-	rm -f dist/winext4.sys
-	osslsigncode sign -certs $(CERT).crt -key $(CERT).key -n WinExt4 -h sha256 -ph \
-		-in $(BUILD)/winext4.sys -out dist/winext4.sys >/dev/null
+	for f in winext4.sys mkext4.exe; do
+		rm -f dist/$$f
+		osslsigncode sign -certs $(CERT).crt -key $(CERT).key -n WinExt4 -h sha256 -ph \
+			-in $(BUILD)/$$f -out dist/$$f >/dev/null
+	done
 	cp src/inf/winext4.inf scripts/install.bat scripts/uninstall.bat dist/
-	cd dist && sha256sum winext4.sys winext4.inf install.bat uninstall.bat
+	cd dist && sha256sum winext4.sys winext4.inf mkext4.exe install.bat uninstall.bat
 
 clean:
 	rm -rf build dist

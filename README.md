@@ -49,6 +49,7 @@ WinExt4 draws on.
 
 ## Features
 
+* Formatting with `mkext4` (see [Formatting](#formatting)).
 * Drive letters for MBR `0x83`, GPT Linux and basic data partitions and for disks without
   partitions. Each volume keeps its letter.
 * Safe removal and recovery from disks that are pulled out.
@@ -147,6 +148,42 @@ open the container with it. WinExt4 then mounts the decrypted volume.
 
 To uninstall, run `C:\opt\bin\uninstall-winext4.bat` and restart. Once no test-signed driver is
 installed, turn test signing off with `bcdedit /set testsigning off`.
+
+## Formatting
+
+`mkext4` creates an empty ext4 volume. `install.bat` puts it into `C:\opt\bin`. Run it from an elevated
+prompt:
+
+```
+mkext4 <device> [--label NAME] [--ea-inode] [--yes]
+```
+
+| Argument | Meaning |
+|---|---|
+| `<device>` | A drive (`E:`), partition M of disk N (`diskNpM`) or a disk without partitions (`diskN`) |
+| `--label NAME` | Name of the volume, up to 16 bytes in UTF-8 |
+| `--ea-inode` | Lets each stream and extended attribute have 64 KB. Linux needs a kernel from 4.13 on |
+| `--yes` | Doesn't ask before overwriting the device |
+
+```
+C:\> mkext4 disk1p1 --label Games
+disk1p1, 931.5 GiB, holds nothing that Windows recognizes.
+EVERYTHING ON IT WILL BE LOST. Type YES to go on: YES
+```
+
+* Volumes can have 16 MiB to 64 TiB. They use 4 KiB blocks and the usual features of `mkfs.ext4`
+  (64-bit, extents, `metadata_csum`, a journal). 1% of the space is reserved for root.
+* It refuses the Windows volume, partitions that Windows needs to start, disks that still have
+  partitions and volumes with open files.
+* Give an ext4 volume that already has a drive letter by its letter. WinExt4 keeps others from opening
+  the partition itself.
+* On an SSD the whole partition is TRIMmed first.
+* To format the inside of a LUKS container, give the drive letter of the open container.
+  `winluks format --fs ext4` creates both in one go.
+
+Exit codes: 0 success, 1 usage, 2 nothing was changed, 5 error.
+
+Explorer's Format menu doesn't offer ext4.
 
 ## Configuration
 

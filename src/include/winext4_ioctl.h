@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 Dénes Tornyi
  *
- * The control device \Device\WinExt4 (\\.\WinExt4), used by the test tools for diagnostics. It's
- * only accessible to Administrators and SYSTEM, and isn't needed for using the driver. */
+ * The control device \Device\WinExt4 (\\.\WinExt4), used by mkext4 and by the test tools for
+ * diagnostics. It's only accessible to Administrators and SYSTEM, and isn't needed for using the
+ * driver. */
 #ifndef WINEXT4_IOCTL_H
 #define WINEXT4_IOCTL_H
 
@@ -15,6 +16,10 @@
 #define IOCTL_WINEXT4_GET_STATS WINEXT4_IOCTL(1, FILE_READ_ACCESS)
 /* Returns the text logged since the last call, with STATUS_BUFFER_OVERFLOW if there's more. */
 #define IOCTL_WINEXT4_READ_LOG  WINEXT4_IOCTL(2, FILE_READ_ACCESS)
+
+/* Looks for ext4 on the disks and partitions that Windows has no volume for, as when they arrive.
+ * mkext4 needs this after creating one. Doesn't wait until this is done. */
+#define IOCTL_WINEXT4_RESCAN    WINEXT4_IOCTL(3, FILE_WRITE_ACCESS)
 
 #define WINEXT4_STATS_VERSION 3
 #define WINEXT4_PERF_MAJORS 28   /* IRP_MJ_CREATE .. IRP_MJ_PNP */
