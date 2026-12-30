@@ -399,6 +399,7 @@ static NTSTATUS notify_change(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, fcb->is_dir ? STATUS_NOTIFY_CLEANUP : STATUS_INVALID_PARAMETER, 0);
     if (e4_is_going(fcb, ccb))
         return e4_complete(Irp, STATUS_DELETE_PENDING, 0);
+    ObReferenceObject(fo);      /* keeps ccb, even if the request is completed straight away */
     /* FsRtl keeps a pointer to the name and reads it under its own lock when we report changes
      * (e4_notify). A rename only replaces the name while nobody is doing that. */
     ExAcquireResourceSharedLite(&vcb->name_lock, TRUE);
@@ -411,10 +412,15 @@ static NTSTATUS notify_change(e4_vcb* vcb, PIRP Irp) {
     } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         Status = GetExceptionCode();
     }
+    /* If another thread is closing the handle, e4_cleanup might have looked for requests before this
+     * one was there, and nobody would ever complete it. */
+    if (NT_SUCCESS(Status) && ccb->closed)
+        FsRtlNotifyCleanup(vcb->notify_sync, &vcb->notify_list, ccb);
     ExReleaseResourceLite(&vcb->name_lock);
     if (!NT_SUCCESS(Status))
-        return e4_complete(Irp, Status, 0);
-    return STATUS_PENDING;
+        e4_complete(Irp, Status, 0);
+    ObDereferenceObject(fo);
+    return NT_SUCCESS(Status) ? STATUS_PENDING : Status;
 }
 
 NTSTATUS e4_dir_control(e4_vcb* vcb, PIRP Irp) {
