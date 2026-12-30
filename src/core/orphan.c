@@ -263,6 +263,13 @@ int e4_orphan_recover(struct e4_fs *fs) {
     unsigned n = 0;
     bool left = false; /* set if there were orphans we couldn't read, which stay where they are */
 
+    /* As in Linux, don't free anything on a volume that has errors. A damaged inode could have the
+     * blocks of another file. e2fsck deals with the orphans as well. */
+    if ((fs->mount_state & E4_ERROR_FS) && (fs->sb.s_last_orphan || (fs->ro_compat & E4_RO_COMPAT_ORPHAN_PRESENT))) {
+        E4_WARN("the volume has errors: its orphans are left for e2fsck");
+        return 0;
+    }
+
     while (fs->sb.s_last_orphan && !err) {
         uint32_t ino = fs->sb.s_last_orphan;
         if (++n > fs->inodes_count || ino < fs->first_ino || ino > fs->inodes_count) {
