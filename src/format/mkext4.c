@@ -121,7 +121,7 @@ int wmain(int argc, WCHAR** argv) {
         fprintf(stderr, "mkext4: there's no device \"%ls\"\n", device);
         return EXIT_USAGE;
     }
-    if (!target_open(&t, "mkext4", nt_path))
+    if (!target_open(&t, "mkext4", nt_path, L"\\Device\\WinExt4Volume"))
         return EXIT_NO;
     if (t.size < E4_FORMAT_MIN_SIZE || t.size > E4_FORMAT_MAX_SIZE)
         fprintf(stderr, "mkext4: the device has to have between 16 MiB and 64 TiB\n");

@@ -26,9 +26,11 @@ typedef struct {
 bool target_find(const WCHAR* name, WCHAR* nt_path, size_t chars);
 
 /* Opens a device, and makes sure that it's neither needed by Windows nor in use by another driver.
+ * own_volumes is what the names of the volumes start with that the program's own driver has on top of
+ * partitions, or NULL if there are none. These can be formatted.
  * These print the reason if they fail, starting with the name of the program. Nothing is changed
  * before target_write. */
-bool target_open(target* t, const char* program, const WCHAR* nt_path);
+bool target_open(target* t, const char* program, const WCHAR* nt_path, const WCHAR* own_volumes);
 bool target_lock(target* t, const char* program);
 
 /* Asks the user whether to overwrite the device. */

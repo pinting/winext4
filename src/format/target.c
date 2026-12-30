@@ -68,22 +68,31 @@ static bool ask_device(HANDLE h, DWORD code, void* out, DWORD size) {
     return DeviceIoControl(h, code, NULL, 0, out, size, &ret, NULL) != 0;
 }
 
-/* Returns the drive letter that refers to the same device, or 0. */
-static WCHAR find_letter(HANDLE h) {
+/* The name that the device itself has, whichever link it was opened by. */
+static bool query_device_name(HANDLE h, WCHAR device[MAX_PATH + 1]) {
     uint8_t buf[sizeof(USHORT) + MAX_PATH * sizeof(WCHAR)];
     USHORT len;
-    WCHAR device[MAX_PATH + 1], link[3] = L"A:", found[MAX_PATH + 2];
 
     /* IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, which returns the length and the name */
     if (!ask_device(h, CTL_CODE('M', 2, METHOD_BUFFERED, FILE_ANY_ACCESS), buf, sizeof(buf)))
-        return 0;
+        return false;
 
     memcpy(&len, buf, sizeof(len));
     if (len > sizeof(buf) - sizeof(len))
-        return 0;
+        return false;
 
     memcpy(device, buf + sizeof(len), len);
     device[len / sizeof(WCHAR)] = 0;
+
+    return true;
+}
+
+/* Returns the drive letter that refers to the same device, or 0. */
+static WCHAR find_letter(HANDLE h) {
+    WCHAR device[MAX_PATH + 1], link[3] = L"A:", found[MAX_PATH + 2];
+
+    if (!query_device_name(h, device))
+        return 0;
 
     for (; link[0] <= L'Z'; link[0]++) {
         if (QueryDosDeviceW(link, found, ARRAYSIZE(found)) && !_wcsicmp(found, device))
@@ -211,6 +220,87 @@ static bool has_partitions(HANDLE h) {
     return false;
 }
 
+/* Whether a volume has data in this part of a disk. */
+static bool volume_overlaps(HANDLE volume, DWORD disk, uint64_t start, uint64_t length) {
+    static union {
+        VOLUME_DISK_EXTENTS extents;
+        uint8_t bytes[16 * 1024];
+    } buf;
+
+    if (!ask_device(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &buf, sizeof(buf)))
+        return false;
+
+    for (DWORD i = 0; i < buf.extents.NumberOfDiskExtents; i++) {
+        const DISK_EXTENT* e = &buf.extents.Extents[i];
+        const uint64_t at = (uint64_t)e->StartingOffset.QuadPart;
+
+        if (e->DiskNumber == disk && at < start + length && start < at + (uint64_t)e->ExtentLength.QuadPart)
+            return true;
+    }
+
+    return false;
+}
+
+/* Some drivers have volumes of their own on top of the partitions or disks. They don't always keep
+ * others from opening these, so locking wouldn't notice. Returns whether there is such a volume on
+ * top of the target, or the target itself is one. Those whose names start with own_volumes are fine,
+ * as we know that their driver lets go of them when they're locked. */
+static bool has_volume_on_top(const target* t, const WCHAR* own_volumes) {
+    STORAGE_DEVICE_NUMBER number;
+    PARTITION_INFORMATION_EX info;
+    WCHAR own[MAX_PATH + 1], other[MAX_PATH + 1], path[MAX_PATH];
+    uint64_t start = 0;
+    bool found = false;
+    HANDLE h, search;
+
+    if (!query_device_name(t->h, own))
+        own[0] = 0;
+    else if (own_volumes && !_wcsnicmp(own, own_volumes, wcslen(own_volumes)))
+        return false;
+
+    if (!ask_device(t->h, IOCTL_STORAGE_GET_DEVICE_NUMBER, &number, sizeof(number)) || number.DeviceType != FILE_DEVICE_DISK) {
+        /* This isn't a partition or a disk. Open containers don't tell where they are. */
+        VOLUME_DISK_EXTENTS extents;
+
+        return ask_device(t->h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &extents, sizeof(extents)) ||
+               GetLastError() == ERROR_MORE_DATA;
+    }
+
+    /* the volume could have passed on the question to the partition, whose name is another one */
+    _snwprintf(path, ARRAYSIZE(path), L"\\Device\\Harddisk%lu\\Partition%lu", number.DeviceNumber, number.PartitionNumber);
+    h = open_nt_path(path, L"", 0, 0);
+    if (h != INVALID_HANDLE_VALUE) {
+        found = own[0] && query_device_name(h, other) && _wcsicmp(own, other) != 0;
+        CloseHandle(h);
+    }
+
+    if (number.PartitionNumber != 0 && ask_device(t->h, IOCTL_DISK_GET_PARTITION_INFO_EX, &info, sizeof(info)))
+        start = (uint64_t)info.StartingOffset.QuadPart;
+
+    search = found ? INVALID_HANDLE_VALUE : FindFirstVolumeW(path, ARRAYSIZE(path));
+    if (search == INVALID_HANDLE_VALUE)
+        return found;
+
+    do {
+        const size_t len = wcslen(path);
+
+        if (len > 0 && path[len - 1] == L'\\')
+            path[len - 1] = 0; /* or else this would open its root directory */
+
+        h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE)
+            continue;
+
+        found = query_device_name(h, other) && _wcsicmp(own, other) != 0 &&
+                (same_partition(t->h, h) || volume_overlaps(h, number.DeviceNumber, start, t->size));
+        CloseHandle(h);
+    } while (!found && FindNextVolumeW(search, path, ARRAYSIZE(path)));
+
+    FindVolumeClose(search);
+
+    return found;
+}
+
 static bool read_start(target* t, DWORD size) {
     OVERLAPPED ov = { 0 };
     DWORD got;
@@ -218,21 +308,11 @@ static bool read_start(target* t, DWORD size) {
     return ReadFile(t->h, t->buffer, size, &got, &ov) && got == size;
 }
 
-/* Finds out what's on the device now. Returns false if that's in use in a way that locking doesn't
- * notice. */
-static bool describe_contents(target* t, const char* program) {
-    const bool readable = t->size >= PROBE_SIZE && read_start(t, PROBE_SIZE);
-    const bool btrfs = readable && !memcmp(t->buffer + 0x10040, "_BHRfS_M", 8);
-    WCHAR label[MAX_PATH + 1], fs[MAX_PATH + 1], root[MAX_PATH + 32], unused[MAX_PATH];
+/* Finds out what's on the device now. */
+static void describe_contents(target* t) {
+    const DWORD size = t->size < PROBE_SIZE ? (DWORD)t->size : PROBE_SIZE;
+    WCHAR label[MAX_PATH + 1], fs[MAX_PATH + 1], root[MAX_PATH + 32];
     char label8[128] = "", fs8[24] = "";
-
-    if (btrfs && QueryDosDeviceW(L"Btrfs", unused, MAX_PATH)) {
-        /* WinBtrfs has its own volumes on top of the partitions, and doesn't keep others from
-         * opening these */
-        fprintf(stderr, "%s: it holds Btrfs, which WinBtrfs might be using.\n", program);
-        complain_in_use(program);
-        return false;
-    }
 
     _snwprintf(root, ARRAYSIZE(root), L"\\\\?\\GLOBALROOT%ls\\", t->nt_path);
     root[ARRAYSIZE(root) - 1] = 0;
@@ -242,19 +322,15 @@ static bool describe_contents(target* t, const char* program) {
         WideCharToMultiByte(CP_UTF8, 0, label, -1, label8, sizeof(label8), NULL, NULL);
         WideCharToMultiByte(CP_UTF8, 0, fs, -1, fs8, sizeof(fs8), NULL, NULL);
         label8[sizeof(label8) - 1] = fs8[sizeof(fs8) - 1] = 0;
-        snprintf(t->contents, sizeof(t->contents), label8[0] ? "%s volume \"%s\"" : "%s", fs8, label8);
-    } else if (!readable)
+        snprintf(t->contents, sizeof(t->contents), label8[0] ? "the %s volume \"%s\"" : "%s", fs8, label8);
+    } else if (!read_start(t, size))
         strcpy(t->contents, "something that can't be read");
     else if (!memcmp(t->buffer, "LUKS\xba\xbe", 6))
         strcpy(t->contents, "a LUKS container");
-    else if (btrfs)
-        strcpy(t->contents, "Btrfs");
-    else if (t->buffer[0x438] == 0x53 && t->buffer[0x439] == 0xEF)
-        strcpy(t->contents, "ext2, ext3 or ext4");
+    else if (t->buffer[0] || memcmp(t->buffer, t->buffer + 1, size - 1))
+        strcpy(t->contents, "data that Windows doesn't recognize");
     else
-        strcpy(t->contents, "nothing that Windows recognizes");
-
-    return true;
+        strcpy(t->contents, "only zeros at its start, so it's probably empty");
 }
 
 static bool get_dimensions(target* t) {
@@ -278,7 +354,7 @@ static bool get_dimensions(target* t) {
     return true;
 }
 
-static bool check_target(target* t, const char* program) {
+static bool check_target(target* t, const char* program, const WCHAR* own_volumes) {
     const char* purpose;
 
     if (!get_dimensions(t)) {
@@ -313,10 +389,15 @@ static bool check_target(target* t, const char* program) {
         return false;
     }
 
+    if (has_volume_on_top(t, own_volumes)) {
+        complain_in_use(program);
+        return false;
+    }
+
     return true;
 }
 
-bool target_open(target* t, const char* program, const WCHAR* nt_path) {
+bool target_open(target* t, const char* program, const WCHAR* nt_path, const WCHAR* own_volumes) {
     memset(t, 0, sizeof(*t));
     wcsncpy(t->nt_path, nt_path, MAX_PATH - 1);
 
@@ -341,11 +422,12 @@ bool target_open(target* t, const char* program, const WCHAR* nt_path) {
         return false;
     }
 
-    if (!check_target(t, program) || !describe_contents(t, program)) {
+    if (!check_target(t, program, own_volumes)) {
         target_close(t);
         return false;
     }
 
+    describe_contents(t);
     t->letter = find_letter(t->h);
 
     return true;
