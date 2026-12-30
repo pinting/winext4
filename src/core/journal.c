@@ -519,8 +519,16 @@ int e4_journal_recover(struct e4_fs *fs, char *why, size_t why_len) {
             e4_snprintf(why, why_len, "journal recovery failed (%s)", e4_strerror(err));
         goto out;
     }
+    if (j.bad_csum && !j.overlay) {
+        /* What a transaction changed is only complete with all of its blocks. Writing to the volume
+         * would make it worse, and e2fsck still needs the log. Linux doesn't mount it at all. */
+        j.overlay = true;
+        fs->readonly = true;
+        fs->discard = false;
+        e4_strlcpy(fs->ro_reason, "the journal is damaged: run e2fsck first", sizeof(fs->ro_reason));
+    }
     E4_LOG("journal: recovered transactions %u-%u: %u blocks replayed%s, %u revoked, %u with bad checksums",
-           be32(j.jsb.s_sequence), j.end_tid - 1, j.replayed, j.overlay ? " into memory" : "", j.revoked, j.bad_csum);
+           be32(j.jsb.s_sequence), j.end_tid - 1, j.replayed, fs->overlay_count ? " into memory" : "", j.revoked, j.bad_csum);
 done:
     if (!j.overlay) {
         /* The replayed blocks are all in their home locations, so mark the journal as empty and
