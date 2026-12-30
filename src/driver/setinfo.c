@@ -775,6 +775,18 @@ static NTSTATUS do_rename(struct rename* r, e4_fcb** busy) {
     return STATUS_SUCCESS;
 }
 
+/* Many programs save a file by writing a new one and renaming it to the old one's name, and expect to
+ * have one of the two after a power cut. So write the new one's data before the rename, as Linux does.
+ * If that fails, the old file stays. This is done without holding ns, as it can take a while. */
+static NTSTATUS write_before_replacing(const struct rename* r) {
+    IO_STATUS_BLOCK iosb;
+
+    if (r->link || !r->replace || r->fcb->is_dir || !r->fcb->sop.DataSectionObject)
+        return STATUS_SUCCESS;
+    CcFlushCache(&r->fcb->sop, NULL, 0, &iosb);
+    return iosb.Status;
+}
+
 /* For busy see in_the_way. The caller then tries again. */
 static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, bool link, e4_fcb** busy) {
     struct rename r = { .vcb = vcb, .Irp = Irp, .fcb = fcb, .ccb = ccb, .link = link };
@@ -782,6 +794,8 @@ static NTSTATUS rename_or_link(e4_vcb* vcb, PIRP Irp, e4_fcb* fcb, e4_ccb* ccb, 
 
     if (NT_SUCCESS(Status))
         Status = convert_name(&r);
+    if (NT_SUCCESS(Status))
+        Status = write_before_replacing(&r);
     if (NT_SUCCESS(Status)) {
         ExAcquireResourceExclusiveLite(&vcb->ns, TRUE);
         Status = do_rename(&r, busy);
