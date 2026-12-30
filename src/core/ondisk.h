@@ -23,6 +23,7 @@
 #define E4_NAME_LEN         255
 #define E4_GOOD_OLD_INODE_SIZE 128
 #define E4_GOOD_OLD_FIRST_INO  11
+#define E4_BAD_INO          1
 #define E4_ROOT_INO         2
 #define E4_LINK_MAX         65000
 #define E4_BOOT_LOADER_INO  5

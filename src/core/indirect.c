@@ -83,7 +83,7 @@ int e4_ind_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map 
             out->len = (uint32_t)e4_min(hole_span(fs, depth, level, off), (uint64_t)max);
             return 0;
         }
-        if (ptr < fs->first_data_block || ptr >= fs->blocks) {
+        if (!e4_blocks_ok(in, ptr, 1)) {
             e4_brelse(b);
             return e4_corrupt(fs, "block pointer out of range", in->ino);
         }
@@ -106,7 +106,7 @@ int e4_ind_bmap(struct e4_inode *in, uint32_t lblk, uint32_t max, struct e4_map 
     uint32_t base = off[depth - 1];
     while (out->len < limit) {
         uint32_t p = arr[base + out->len];
-        if (p != ptr + out->len || p >= fs->blocks)
+        if (p != ptr + out->len || !e4_blocks_ok(in, p, 1))
             break;
         out->len++;
     }
@@ -222,7 +222,7 @@ static int ip_walk(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, struct i
                 return err;
             continue;
         }
-        if (ptr < fs->first_data_block || ptr >= fs->blocks)
+        if (!e4_blocks_ok(in, ptr, 1))
             return e4_corrupt(fs, "block pointer out of range", in->ino);
         err = e4_bread(fs, ptr, &p->b[l + 1]);
         if (err)

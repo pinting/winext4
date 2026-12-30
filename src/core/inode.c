@@ -74,7 +74,7 @@ static int check_inode(struct e4_fs *fs, struct e4_inode *in, bool orphan) {
         return E4_ERR_NOENT; /* it was deleted or never allocated, so the reference is out of date */
     if (in->mode == 0 && in->ino >= fs->first_ino)
         return E4_ERR_NOENT;
-    if (in->file_acl && (in->file_acl < fs->first_data_block || in->file_acl >= fs->blocks))
+    if (in->file_acl && !e4_blocks_ok(in, in->file_acl, 1))
         return e4_corrupt(fs, "inode xattr block out of range", in->ino);
     if ((in->flags & E4_INLINE_DATA_FL) && !(fs->incompat & E4_INCOMPAT_INLINE_DATA))
         return e4_corrupt(fs, "inline data without the feature", in->ino);

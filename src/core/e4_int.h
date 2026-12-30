@@ -90,6 +90,10 @@ struct e4_jwriter;
 
 #define E4_ISEQ 64
 
+struct e4_range {
+    uint64_t start, count;
+};
+
 struct e4_fs {
     void *dev;
     uint64_t dev_size;
@@ -121,6 +125,8 @@ struct e4_fs {
     uint32_t gdt_blocks;
     struct e4_buf **gdt;        /* descriptor blocks, which are pinned */
     uint64_t *gdt_loc;          /* their block numbers */
+    struct e4_range *meta;      /* superblocks, descriptors, bitmaps and inode tables, sorted */
+    uint32_t meta_count;
 
     bool readonly;
     bool discard;               /* whether to discard freed clusters once they can be reused */
@@ -239,6 +245,8 @@ uint64_t e4_sb_free_blocks(const struct e4_super *sb);
 uint64_t e4_sb_r_blocks(const struct e4_super *sb);
 uint64_t e4_group_first_block(struct e4_fs *fs, uint32_t group);
 bool e4_group_has_super(struct e4_fs *fs, uint32_t group);
+int e4_meta_ranges(struct e4_fs *fs, uint64_t *overlap);
+bool e4_blocks_ok(struct e4_inode *in, uint64_t blk, uint64_t count);
 
 /* Copies the counters and error records to fs->sb. Called with sb_lock held. */
 void e4_super_update(struct e4_fs *fs);

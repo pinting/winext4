@@ -113,6 +113,112 @@ static uint32_t base_meta_blocks(struct e4_fs *fs, uint32_t group) {
     return n;
 }
 
+static bool range_before(const struct e4_range *a, const struct e4_range *b) { return a->start < b->start; }
+
+static void range_sift(struct e4_range *a, uint32_t n, uint32_t i) {
+    for (;;) {
+        uint32_t c = 2 * i + 1;
+        if (c >= n)
+            return;
+        if (c + 1 < n && range_before(&a[c], &a[c + 1]))
+            c++;
+        if (!range_before(&a[i], &a[c]))
+            return;
+        struct e4_range t = a[i];
+        a[i] = a[c];
+        a[c] = t;
+        i = c;
+    }
+}
+
+/* Lists the metadata that has a fixed place, for e4_blocks_ok. The bitmaps of neighbouring groups
+ * usually follow each other, and so do their inode tables, so the list stays short. If two of them
+ * are in the same place, *overlap is set to the block. */
+int e4_meta_ranges(struct e4_fs *fs, uint64_t *overlap) {
+    struct e4_range *a = NULL;
+    uint32_t n = 0;
+
+    /* the first pass only counts */
+    for (int pass = 0; pass < 2; pass++) {
+        struct e4_range last[4] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
+        n = 0;
+        for (uint32_t g = 0; g < fs->groups; g++) {
+            struct e4_group_desc *gd = e4_gd(fs, g);
+            const struct e4_range r[4] = {
+                {e4_group_first_block(fs, g), base_meta_blocks(fs, g)},
+                {e4_gd_block_bitmap(fs, gd), 1},
+                {e4_gd_inode_bitmap(fs, gd), 1},
+                {e4_gd_inode_table(fs, gd), fs->inode_blocks_per_group},
+            };
+            for (int k = 0; k < 4; k++) {
+                if (!r[k].count)
+                    continue;
+                if (last[k].count && last[k].start + last[k].count == r[k].start) {
+                    last[k].count += r[k].count;
+                    continue;
+                }
+                if (last[k].count) {
+                    if (a)
+                        a[n] = last[k];
+                    n++;
+                }
+                last[k] = r[k];
+            }
+        }
+        for (int k = 0; k < 4; k++)
+            if (last[k].count) {
+                if (a)
+                    a[n] = last[k];
+                n++;
+            }
+        if (!a && !(a = e4_os_alloc(e4_max(n, 1u) * sizeof(*a))))
+            return E4_ERR_NOMEM;
+    }
+
+    for (uint32_t i = n / 2; i-- > 0;)
+        range_sift(a, n, i);
+    for (uint32_t end = n; end > 1; end--) {
+        struct e4_range t = a[0];
+        a[0] = a[end - 1];
+        a[end - 1] = t;
+        range_sift(a, end - 1, 0);
+    }
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        struct e4_range *l = used ? &a[used - 1] : NULL;
+        if (l && a[i].start < l->start + l->count)
+            *overlap = a[i].start;
+        if (l && a[i].start <= l->start + l->count)
+            l->count = e4_max(l->start + l->count, a[i].start + a[i].count) - l->start;
+        else
+            a[used++] = a[i];
+    }
+    fs->meta = a;
+    fs->meta_count = used;
+    return 0;
+}
+
+/* Whether a file can have these blocks, as Linux's block_validity does it. Damaged block maps
+ * could otherwise make us write a file's data over the inode tables. */
+bool e4_blocks_ok(struct e4_inode *in, uint64_t blk, uint64_t count) {
+    struct e4_fs *fs = in->fs;
+    uint32_t lo = 0, hi = fs->meta_count;
+
+    if (blk < fs->first_data_block || blk >= fs->blocks || count > fs->blocks - blk)
+        return false;
+    if (in->ino == E4_BAD_INO || in->ino == E4_RESIZE_INO) /* these do have metadata */
+        return true;
+    /* find the first range ending after blk */
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (fs->meta[mid].start + fs->meta[mid].count <= blk)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo == fs->meta_count || fs->meta[lo].start >= blk + count;
+}
+
 static void mark_blocks(struct e4_fs *fs, uint8_t *bm, uint32_t group, uint64_t blk, uint64_t count) {
     uint64_t start = e4_group_first_block(fs, group), end = start + ((uint64_t)fs->clusters_per_group << fs->cluster_bits);
     for (uint64_t b = blk; b < blk + count; b++)

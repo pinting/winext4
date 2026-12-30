@@ -33,8 +33,8 @@ int e4_ext_check_header(struct e4_inode *in, const struct e4_extent_header *eh, 
     return 0;
 }
 
-/* Checks that a node's entries are in order and within the filesystem, and that extents don't
- * overlap. */
+/* Checks that a node's entries are in order, that extents don't overlap, and that a file can have
+ * these blocks. The last block number is reserved, see EXT_MAX_BLOCKS in Linux. */
 static int check_entries(struct e4_inode *in, const struct e4_extent_header *eh) {
     struct e4_fs *fs = in->fs;
     if (eh->eh_depth == 0) {
@@ -43,8 +43,8 @@ static int check_entries(struct e4_inode *in, const struct e4_extent_header *eh)
         for (unsigned i = 0; i < eh->eh_entries; i++) {
             uint64_t p = ext_pblk(&e[i]);
             uint32_t len = ext_len(&e[i]);
-            if (len == 0 || p < fs->first_data_block || p >= fs->blocks || len > fs->blocks - p ||
-                (uint64_t)e[i].ee_block < next || (uint64_t)e[i].ee_block + len > (1ull << 32))
+            if (len == 0 || !e4_blocks_ok(in, p, len) || (uint64_t)e[i].ee_block < next ||
+                (uint64_t)e[i].ee_block + len > UINT32_MAX)
                 return e4_corrupt(fs, "extent", in->ino);
             next = (uint64_t)e[i].ee_block + len;
         }
@@ -52,7 +52,7 @@ static int check_entries(struct e4_inode *in, const struct e4_extent_header *eh)
         const struct e4_extent_idx *x = (const void *)(eh + 1);
         for (unsigned i = 0; i < eh->eh_entries; i++) {
             uint64_t p = idx_pblk(&x[i]);
-            if (p < fs->first_data_block || p >= fs->blocks || (i && x[i].ei_block <= x[i - 1].ei_block))
+            if (!e4_blocks_ok(in, p, 1) || (i && x[i].ei_block <= x[i - 1].ei_block))
                 return e4_corrupt(fs, "extent index", in->ino);
         }
     }

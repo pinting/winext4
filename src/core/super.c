@@ -129,6 +129,9 @@ static void gdt_release(struct e4_fs *fs) {
     }
     e4_os_free(fs->gdt_loc);
     fs->gdt_loc = NULL;
+    e4_os_free(fs->meta);
+    fs->meta = NULL;
+    fs->meta_count = 0;
 }
 
 static int gdt_load(struct e4_fs *fs, char *why, size_t why_len) {
@@ -170,7 +173,18 @@ static int gdt_load(struct e4_fs *fs, char *why, size_t why_len) {
         if (!flex)
             first += fs->blocks_per_group;
     }
-    return 0;
+    /* Linux doesn't mount these at all. Reading does no harm, but we mustn't write to them. */
+    uint64_t overlap = UINT64_MAX;
+    err = e4_meta_ranges(fs, &overlap);
+    if (!err && overlap != UINT64_MAX) {
+        e4_corrupt(fs, "group descriptors that overlap", overlap);
+        if (!fs->readonly) {
+            fs->readonly = true;
+            e4_snprintf(fs->ro_reason, sizeof(fs->ro_reason), "two parts of the metadata are both at block %llu",
+                        (unsigned long long)overlap);
+        }
+    }
+    return err;
 }
 
 int e4_corrupt(struct e4_fs *fs, const char *what, uint64_t where) {
