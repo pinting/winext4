@@ -129,6 +129,7 @@ NTSTATUS e4_query_volume(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (len < used)
         return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+    RtlZeroMemory(buf, used);       /* including any padding, as Windows returns all of it */
     switch (class) {
     case FileFsVolumeInformation:
         Status = about_volume(vcb, buf, len, &used);
@@ -149,7 +150,6 @@ NTSTATUS e4_query_volume(e4_vcb* vcb, PIRP Irp) {
         about_sectors(vcb, buf);
         break;
     default:    /* FileFsObjectIdInformation */
-        RtlZeroMemory(buf, used);
         RtlCopyMemory(((FILE_FS_OBJECTID_INFORMATION*)buf)->ObjectId, vcb->uuid, 16);
     }
     return e4_complete(Irp, Status, (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) ? used : 0);

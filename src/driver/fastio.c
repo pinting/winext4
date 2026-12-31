@@ -46,6 +46,7 @@ static BOOLEAN __stdcall fast_query_basic(PFILE_OBJECT fo, BOOLEAN wait, PFILE_B
         return FALSE;
     FsRtlEnterFileSystem();
     ExAcquireResourceSharedLite(&fcb->main, TRUE);
+    RtlZeroMemory(b, sizeof(*b));
     b->CreationTime.QuadPart = e4_nt_time(fcb->attr.has_crtime ? &fcb->attr.crtime : &fcb->attr.mtime);
     b->LastAccessTime.QuadPart = e4_nt_time(&fcb->attr.atime);
     b->LastWriteTime.QuadPart = e4_fcb_mtime(fcb);
@@ -89,6 +90,7 @@ static BOOLEAN __stdcall fast_query_network_open(PFILE_OBJECT fo, BOOLEAN wait, 
 
     if (!fast_query_basic(fo, wait, &b, iosb, dev) || !fast_query_standard(fo, wait, &s, iosb, dev))
         return FALSE;
+    RtlZeroMemory(n, sizeof(*n));
     n->CreationTime = b.CreationTime;
     n->LastAccessTime = b.LastAccessTime;
     n->LastWriteTime = b.LastWriteTime;

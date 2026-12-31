@@ -337,6 +337,7 @@ static void list_stream(struct listing* l, ULONG chars, uint64_t size, uint64_t 
         l->Status = STATUS_BUFFER_OVERFLOW;
         return;
     }
+    RtlZeroMemory(l->out + l->used, at - l->used);
     s->NextEntryOffset = 0;
     s->StreamNameLength = bytes;
     s->StreamSize.QuadPart = (LONGLONG)size;

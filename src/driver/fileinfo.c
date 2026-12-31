@@ -265,6 +265,8 @@ NTSTATUS e4_query_info(e4_vcb* vcb, PIRP Irp) {
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     if (len < used)
         return e4_complete(Irp, STATUS_INFO_LENGTH_MISMATCH, 0);
+    /* Windows returns the whole buffer to the program, including any padding. */
+    RtlZeroMemory(buf, used);
 
     file = e4_file_of(fcb);
     if (class == FileHardLinkInformation)
