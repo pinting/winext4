@@ -334,6 +334,8 @@ static NTSTATUS change_by_fsctl(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, ULONG code) 
             return STATUS_SUCCESS;
         if (fcb->is_dir || !fcb->inode || (inlen && (inlen < sizeof(FILE_SET_SPARSE_BUFFER) || !buf)))
             return STATUS_INVALID_PARAMETER;
+        if (ccb && !(ccb->granted & (FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)))
+            return STATUS_ACCESS_DENIED;
         if (inlen)
             sparse = ((FILE_SET_SPARSE_BUFFER*)buf)->SetSparse != FALSE;
     } else {
