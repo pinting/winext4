@@ -661,6 +661,7 @@ static NTSTATUS check_victim(struct rename* r, uint32_t ino, e4_fcb** busy) {
 static NTSTATUS check_rename(struct rename* r, e4_fcb** busy) {
     uint32_t ino;
     NTSTATUS Status;
+    int err;
 
     /* We can't move a directory if anything inside it is open. */
     if (r->fcb->is_dir) {
@@ -676,14 +677,19 @@ static NTSTATUS check_rename(struct rename* r, e4_fcb** busy) {
         return Status;
     if (ino != r->fcb->ino)
         return check_victim(r, ino, busy);
-    /* The name already belongs to this file. For a rename, this might be a change of case.
-     * Otherwise there's nothing to do. */
-    if (r->link && !r->replace)
-        return STATUS_OBJECT_NAME_COLLISION;
-    /* if it's a different link to the file which only differs in case, leave both of them alone */
-    r->nothing_to_do = r->exact || r->link || r->new_dir != r->ccb->parent || r->other8_len != r->ccb->name8_len ||
-                       !RtlEqualMemory(r->other8, r->ccb->name8, r->other8_len);
-    return STATUS_SUCCESS;
+    /* The name already belongs to this file. */
+    if (r->link) {
+        r->nothing_to_do = true;
+        return r->replace ? STATUS_SUCCESS : STATUS_OBJECT_NAME_COLLISION;
+    }
+    if (r->new_dir == r->ccb->parent && r->other8_len == r->ccb->name8_len &&
+        RtlEqualMemory(r->other8, r->ccb->name8, r->other8_len)) {
+        r->nothing_to_do = r->exact;    /* otherwise this is a change of case */
+        return STATUS_SUCCESS;
+    }
+    /* It's another hard link, so only that one is left afterwards. */
+    err = e4_iget(r->vcb->fs, ino, &r->victim);
+    return err ? core_status(err) : STATUS_SUCCESS;
 }
 
 /* If the victim's name differs in case, replace that name first, and then change the case. If

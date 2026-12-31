@@ -387,8 +387,10 @@ int e4_rename(struct e4_inode *odir, const char *oname, unsigned olen, struct e4
             return E4_ERR_EXIST;
         if (!victim || victim->ino != ino)
             return victim ? E4_ERR_NOENT : E4_ERR_EXIST;
-        if (victim == src)
-            return 0; /* POSIX says to do nothing if both names refer to the same inode */
+        /* If the file already has the new name as well, Linux does nothing. As on NTFS, we remove the
+         * old name. */
+        if (victim == src && (e4_is_dir(src) || e4_inode_links(src) < 2))
+            return E4_ERR_CORRUPT;
         if (victim->flags & (E4_IMMUTABLE_FL | E4_APPEND_FL))
             return E4_ERR_PERM;
         if (e4_is_dir(src) != e4_is_dir(victim))
@@ -423,7 +425,9 @@ retry_rename:
                 e4_dir_add(&h, odir, oname, olen, src->ino, ft); /* try to keep the old name */
         }
     } else {
-        if (victim)
+        if (victim == src)
+            ; /* this name is already there */
+        else if (victim)
             err = e4_dir_set(&h, ndir, nname, nlen, src->ino, ft);
         else
             err = e4_dir_add(&h, ndir, nname, nlen, src->ino, ft);
