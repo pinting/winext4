@@ -232,8 +232,10 @@ static int fill_one(void* ctx, const char* name, unsigned len, uint32_t ino, uns
     }
     if (append_entry(c, &e))
         return 1;
+    if (c->status == STATUS_BUFFER_OVERFLOW)
+        return 1;       /* the name got cut, so return it again when they come with a larger buffer */
     c->ccb->cookie = next;
-    return c->status == STATUS_BUFFER_OVERFLOW ? 1 : 0;
+    return 0;
 }
 
 /* The core returns 0 both at the end and if fill stops it, so we have to remember which it was. */
