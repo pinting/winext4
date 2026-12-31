@@ -448,20 +448,44 @@ static bool want_all(e4_fcb* fcb) {
 
 static bool want_closed(e4_fcb* fcb) { return fcb->handles == 0; }
 
+/* ctx is where to store the first error, or NULL. */
 static void purge_one(e4_fcb* fcb, void* ctx) {
-    UNREFERENCED_PARAMETER(ctx);
+    NTSTATUS* Status = ctx;
+    IO_STATUS_BLOCK iosb;
+
+    iosb.Status = STATUS_SUCCESS;
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     e4_fcb_async_drain(fcb);
     if (fcb->sop.ImageSectionObject)
         MmFlushImageSection(&fcb->sop, MmFlushForWrite);
     if (fcb->sop.DataSectionObject) {
-        CcFlushCache(&fcb->sop, NULL, 0, NULL);
+        CcFlushCache(&fcb->sop, NULL, 0, &iosb);
         CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE);
     }
     ExReleaseResourceLite(&fcb->main);
+    if (!NT_SUCCESS(iosb.Status)) {
+        ERR("inode %u: some of its data couldn't be written: %08lx\n", fcb->ino, iosb.Status);
+        if (Status && NT_SUCCESS(*Status))
+            *Status = iosb.Status;
+    }
 }
 
-static void purge_all(e4_vcb* vcb, bool force) { e4_fcb_each(vcb, force ? want_all : want_closed, purge_one, NULL); }
+static void purge_all(e4_vcb* vcb) { e4_fcb_each(vcb, want_all, purge_one, NULL); }
+
+/* Purges the cache for files without handles. If any data couldn't be written, *lost is set to
+ * the error, unless there already was one. */
+static void purge_closed(e4_vcb* vcb, NTSTATUS* lost) { e4_fcb_each(vcb, want_closed, purge_one, lost); }
+
+/* The same, and writes everything else to disk. */
+static void purge_and_flush(e4_vcb* vcb, NTSTATUS* lost) {
+    purge_closed(vcb, lost);
+    if (!(vcb->flags & VCB_READONLY)) {
+        NTSTATUS Status = e4_flush_volume(vcb, true);
+
+        if (NT_SUCCESS(*lost))
+            *lost = Status;
+    }
+}
 
 /* Waits for direct I/O to a file, by requests that started while the volume was writable. These
  * check VCB_READONLY while holding the inode's lock, or hold main throughout. */
@@ -484,17 +508,21 @@ static int leave_clean(e4_vcb* vcb) {
     return e4_shutdown(vcb->fs);
 }
 
+static NTSTATUS unlock_volume(e4_vcb* vcb, PFILE_OBJECT fo);
+
+/* This fails if there are open files. It also fails if any data couldn't be written. The programs
+ * have already been told that it was, and Windows drops it after the first attempt. So this is the
+ * last chance to tell somebody, for instance whoever wants to remove the disk. They can then try
+ * again. */
 static NTSTATUS lock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
-    NTSTATUS Status = STATUS_SUCCESS;
+    NTSTATUS Status = STATUS_SUCCESS, lost = STATUS_SUCCESS;
     KIRQL irql;
 
     if (fo)
         FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_LOCK);
-    purge_all(vcb, false);
     /* The disk has to be consistent while the volume is locked, as the holder can read and write
      * it directly. */
-    if (!(vcb->flags & VCB_READONLY))
-        e4_flush_volume(vcb, true);
+    purge_and_flush(vcb, &lost);
 
     /* Give programs such as Explorer and Defender some time to close their handles after
      * FSRTL_VOLUME_LOCK. */
@@ -506,7 +534,7 @@ static NTSTATUS lock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
             if (fo && tries < 10) {
                 ExReleaseResourceLite(&vcb->resource);
                 e4_sleep_ms(50);
-                purge_all(vcb, false);
+                purge_closed(vcb, &lost);
                 continue;
             }
             LOG("lock: %ld handle(s) open\n", vcb->open_handles - (fo ? 1 : 0));
@@ -530,9 +558,13 @@ static NTSTATUS lock_volume(e4_vcb* vcb, PFILE_OBJECT fo) {
     /* Whoever had files open might have written something after we flushed the volume. Now that
      * nobody can open any more files, do it again. */
     if (NT_SUCCESS(Status)) {
-        purge_all(vcb, false);
-        if (!(vcb->flags & VCB_READONLY))
-            e4_flush_volume(vcb, true);
+        purge_and_flush(vcb, &lost);
+        if (!NT_SUCCESS(lost))
+            unlock_volume(vcb, NULL);
+    }
+    if (!NT_SUCCESS(lost)) {
+        LOG("lock: refused, as data has been lost: %08lx\n", lost);
+        Status = lost;
     }
     if (!NT_SUCCESS(Status) && fo)
         FsRtlNotifyVolumeEvent(fo, FSRTL_VOLUME_LOCK_FAILED);
@@ -691,7 +723,7 @@ NTSTATUS e4_dismount(e4_vcb* vcb) {
     }
 
     FsRtlNotifyCleanupAll(vcb->notify_sync, &vcb->notify_list);
-    purge_all(vcb, true);
+    purge_all(vcb);
     /* Mark the volume as clean now, while the device is still there. The VCB can stay around for
      * a long time if there are files open, but they can't change anything any more. */
     if (!(vcb->flags & VCB_READONLY)) {
