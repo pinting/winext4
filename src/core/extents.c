@@ -379,6 +379,9 @@ static int split_node(struct e4_tx *h, struct e4_inode *in, struct xpath *p, int
         err = node_dirty(h, in, x);
     if (!err)
         err = node_dirty(h, in, up);
+    /* The inode counts the new block, even if there's no space for whatever this is done for. */
+    if (!err && up->b)
+        err = e4_inode_write(h, in);
     e4_brelse(b);
     return err;
 }
@@ -528,7 +531,6 @@ static int collapse_root(struct e4_tx *h, struct e4_inode *in) {
  * fail, for instance because there's no space for a tree block. */
 int e4_ext_convert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t len, uint32_t *done) {
     struct xpath p;
-    bool grown = false;
 
     for (;;) {
         int err = xpath_find(in, lblk, &p);
@@ -565,12 +567,8 @@ int e4_ext_convert(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t
         } else if (cnt >= leaf->eh->eh_max) {
             err = make_room(h, in, &p);
             xpath_release(&p);
-            if (err < 0) {
-                /* the inode has to include the blocks that the tree has grown by so far */
-                int e1 = grown ? e4_inode_write(h, in) : 0;
-                return e1 ? e1 : err;
-            }
-            grown = true;
+            if (err < 0)
+                return err;
             continue;
         } else if (lblk == from) {
             ext_set(x, end, pblk + n, to - end, true);
@@ -872,8 +870,13 @@ int e4_ext_alloc(struct e4_tx *h, struct e4_inode *in, uint32_t lblk, uint32_t l
     }
     err = e4_ext_insert(h, in, lblk, pblk, got, unwritten);
     if (err) {
-        if (!forced && e4_free_blocks(h, in, pblk, got))
-            e4_write_failed(fs, err, "giving back blocks that couldn't be mapped");
+        if (!forced) {
+            int e = e4_free_blocks(h, in, pblk, got);
+            if (!e)
+                e = e4_inode_write(h, in); /* the tree might have grown, which wrote the inode with these blocks */
+            if (e)
+                e4_write_failed(fs, err, "giving back blocks that couldn't be mapped");
+        }
         return err;
     }
     m->lblk = lblk;
