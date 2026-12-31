@@ -15,10 +15,6 @@
 
 An ext2, ext3 and ext4 driver for Windows 10 and 11 (x64). The tests only run on Windows 11.
 
-**NTFS vs. LUKS + ext4 on Samsung SSD 970 EVO Plus 1TB NVMe**
-
-![Samsung SSD 970 EVO 1TB WinLUKS and WinExt4](screenshot.png)
-
 ## Related projects
 
 WinExt4 is developed as part of [volume-drivers](https://github.com/pinting/volume-drivers), which
@@ -88,6 +84,12 @@ WinExt4 draws on.
   (`verity`) are read-only.
 * Volumes with `compression` or `dirdata` aren't mounted. External journals (`journal_dev`) have to be
   clean. Online resize isn't supported.
+
+## Performance
+
+**NTFS vs. LUKS + ext4 vs. LUKS + btrfs on Samsung SSD 970 EVO Plus 1TB NVMe**
+
+![NTFS vs. LUKS + ext4 vs. LUKS + btrfs](screenshot.png)
 
 ## Building
 
