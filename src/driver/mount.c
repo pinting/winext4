@@ -451,22 +451,20 @@ static bool want_closed(e4_fcb* fcb) { return fcb->handles == 0; }
 /* ctx is where to store the first error, or NULL. */
 static void purge_one(e4_fcb* fcb, void* ctx) {
     NTSTATUS* Status = ctx;
-    IO_STATUS_BLOCK iosb;
+    NTSTATUS written;
 
-    iosb.Status = STATUS_SUCCESS;
     ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
     e4_fcb_async_drain(fcb);
     if (fcb->sop.ImageSectionObject)
         MmFlushImageSection(&fcb->sop, MmFlushForWrite);
-    if (fcb->sop.DataSectionObject) {
-        CcFlushCache(&fcb->sop, NULL, 0, &iosb);
+    written = e4_flush_cache(fcb, NULL, 0);
+    if (fcb->sop.DataSectionObject)
         CcPurgeCacheSection(&fcb->sop, NULL, 0, FALSE);
-    }
     ExReleaseResourceLite(&fcb->main);
-    if (!NT_SUCCESS(iosb.Status)) {
-        ERR("inode %u: some of its data couldn't be written: %08lx\n", fcb->ino, iosb.Status);
+    if (!NT_SUCCESS(written)) {
+        ERR("inode %u: some of its data couldn't be written: %08lx\n", fcb->ino, written);
         if (Status && NT_SUCCESS(*Status))
-            *Status = iosb.Status;
+            *Status = written;
     }
 }
 

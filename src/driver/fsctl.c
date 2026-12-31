@@ -216,7 +216,6 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     FILE_ZERO_DATA_INFORMATION* z = Irp->AssociatedIrp.SystemBuffer;
     uint64_t start, end, size;
-    IO_STATUS_BLOCK iosb;
     LARGE_INTEGER off;
     NTSTATUS Status = STATUS_SUCCESS;
     int err;
@@ -245,8 +244,7 @@ static NTSTATUS zero_data(e4_fcb* fcb, PIRP Irp) {
     } else if (start < end) {
         /* First write out the cached data in the range and purge it. */
         if (fcb->sop.DataSectionObject) {
-            CcFlushCache(&fcb->sop, NULL, 0, &iosb);
-            Status = iosb.Status;
+            Status = e4_flush_cache(fcb, NULL, 0);
             if (NT_SUCCESS(Status)) {
                 uint64_t p = start;
                 ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);

@@ -338,7 +338,10 @@ typedef struct e4_async_ctx {
     UCHAR major;
     bool mark_modified;
     bool update_pos;
+    bool paging_write;
 } e4_async_ctx;
+
+static bool is_paging_write(PIRP irp, UCHAR major) { return major == IRP_MJ_WRITE && (irp->Flags & IRP_PAGING_IO); }
 
 /* Completes the request that an asynchronous transfer belongs to. */
 static void async_finish(e4_async_ctx* c, NTSTATUS st) {
@@ -351,8 +354,10 @@ static void async_finish(e4_async_ctx* c, NTSTATUS st) {
             e4_note_write(c->fo->FsContext, c->fo);
     } else {
         ERR("async %s of %lu bytes failed: 0x%08lx", c->major == IRP_MJ_READ ? "read" : "write", c->total_len, st);
+        if (c->paging_write)
+            InterlockedIncrement(&c->fcb->write_errors);
     }
-    e4_fcb_async_end(c->fcb);
+    e4_fcb_async_end(c->fcb, c->paging_write);
     c->orig_irp->IoStatus.Status = st;
     c->orig_irp->IoStatus.Information = info;
     IoCompleteRequest(c->orig_irp, NT_SUCCESS(st) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);
@@ -386,10 +391,10 @@ static NTSTATUS __stdcall async_io_done(PDEVICE_OBJECT dev, PIRP sub_irp, PVOID 
 }
 
 /* Starts an asynchronous transfer of 1 to E4_MAX_ASYNC_RUNS runs, using the caller's MDL. Before
- * this, the caller has to call e4_fcb_async_begin(fcb) and release the FCB and inode locks.
+ * this, the caller has to call e4_fcb_async_begin and release the FCB and inode locks.
  * Returns STATUS_PENDING if it was started, in which case orig_irp gets completed later. If an
  * allocation fails this returns STATUS_INSUFFICIENT_RESOURCES without touching orig_irp, and the
- * caller has to call e4_fcb_async_end(fcb). */
+ * caller has to call e4_fcb_async_end. */
 static NTSTATUS mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJECT fo, UCHAR major,
                              const e4_io_run* runs, ULONG nruns, uint64_t file_off, ULONG total_len,
                              ULONG_PTR success_info, bool mark_modified, bool update_pos) {
@@ -432,6 +437,7 @@ static NTSTATUS mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJEC
     ctx->major = major;
     ctx->mark_modified = mark_modified;
     ctx->update_pos = update_pos;
+    ctx->paging_write = is_paging_write(orig_irp, major);
 
     for (i = 0; i < nruns; i++) {
         PIRP irp = sub_irps[i];
@@ -483,7 +489,7 @@ NTSTATUS e4_kdev_mdl_io_async(e4_kdev* d, e4_fcb* fcb, PIRP orig_irp, PFILE_OBJE
     if (!d->override_verify) {
         e4_async_ctx c = { .fcb = fcb, .orig_irp = orig_irp, .fo = fo, .file_off = file_off, .total_len = total_len,
                            .success_info = success_info, .major = major, .mark_modified = mark_modified,
-                           .update_pos = update_pos };
+                           .update_pos = update_pos, .paging_write = is_paging_write(orig_irp, major) };
 
         IoMarkIrpPending(orig_irp);
         st = STATUS_SUCCESS;

@@ -115,6 +115,7 @@ static e4_fcb* fcb_alloc(e4_vcb* vcb) {
     ExInitializeFastMutex(&fcb->header_mutex);
     KeInitializeSpinLock(&fcb->async_lock);
     KeInitializeEvent(&fcb->async_done, NotificationEvent, TRUE);
+    KeInitializeEvent(&fcb->paging_done, NotificationEvent, TRUE);
     fcb->header.NodeTypeCode = (CSHORT)0x4534;
     fcb->header.NodeByteSize = sizeof(e4_fcb);
     fcb->header.Resource = &fcb->main;
@@ -220,6 +221,27 @@ NTSTATUS e4_init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
         Status = GetExceptionCode();
     }
     return Status;
+}
+
+/* Writes the file's cached data to the disk, or only the given range of it. CcFlushCache doesn't wait for
+ * pages that the lazy writer is writing at the moment, so we have to, as they aren't on the disk yet. The
+ * lazy writer needs the paging lock to start a write, but it can release the lock before the write has
+ * finished. If one of these fails, the page is still in the cache, and the next flush tries again. Call this
+ * with main held. */
+NTSTATUS e4_flush_cache(e4_fcb* fcb, PLARGE_INTEGER off, ULONG len) {
+    LONG errors = fcb->write_errors;
+    IO_STATUS_BLOCK iosb;
+
+    iosb.Status = STATUS_SUCCESS;
+    if (fcb->sop.DataSectionObject) {
+        ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
+        KeWaitForSingleObject(&fcb->paging_done, Executive, KernelMode, FALSE, NULL);
+        CcFlushCache(&fcb->sop, off, len, &iosb);
+        ExReleaseResourceLite(&fcb->paging);
+        if (NT_SUCCESS(iosb.Status) && fcb->write_errors != errors)
+            iosb.Status = STATUS_IO_DEVICE_ERROR;
+    }
+    return iosb.Status;
 }
 
 uint64_t e4_fcb_alloc_size(e4_fcb* fcb) {

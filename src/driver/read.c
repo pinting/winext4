@@ -87,13 +87,13 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
     /* Non-cached reads have to return what others have written to the cache, so flush that
      * first. */
     if (!paging && fcb->sop.DataSectionObject) {
-        IO_STATUS_BLOCK iosb;
         LARGE_INTEGER lo;
+        NTSTATUS fst;
 
         lo.QuadPart = (LONGLONG)off;
-        CcFlushCache(&fcb->sop, &lo, n, &iosb);
-        if (!NT_SUCCESS(iosb.Status))
-            return iosb.Status;
+        fst = e4_flush_cache(fcb, &lo, n);
+        if (!NT_SUCCESS(fst))
+            return fst;
     }
 
     /* Fast path for block-aligned reads of regular files. We pass on the caller's locked MDL
@@ -154,7 +154,7 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
                     return e4_status(berr);
                 }
                 if (pure_data && nruns > 0) {
-                    e4_fcb_async_begin(fcb);
+                    e4_fcb_async_begin(fcb, false);
                     e4_iunlock(fcb->inode);
                     if (*main_locked) {
                         ExReleaseResourceLite(&fcb->main);
@@ -164,7 +164,7 @@ static NTSTATUS read_direct(e4_vcb* vcb, e4_fcb* fcb, PIRP Irp, PFILE_OBJECT fo,
                                                         paging ? len : n, false, false);
                     if (ast == STATUS_PENDING)
                         return STATUS_PENDING;
-                    e4_fcb_async_end(fcb);
+                    e4_fcb_async_end(fcb, false);
                     return ast;
                 }
             }

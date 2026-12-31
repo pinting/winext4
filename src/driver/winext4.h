@@ -341,9 +341,12 @@ typedef struct e4_fcb {
     uint64_t behind, behind_from, behind_to;
     /* Time of the last write if this isn't in the inode yet, and otherwise 0, see e4_note_write. */
     volatile LONG64 wrote_mtime, wrote_ctime;
-    KSPIN_LOCK async_lock;              /* protects async_io and async_done */
+    KSPIN_LOCK async_lock;              /* protects the next four */
     LONG async_io;                      /* number of asynchronous direct and paging I/Os in progress */
     KEVENT async_done;                  /* signalled whenever async_io is 0 */
+    LONG paging_writes;                 /* how many of them write cached data */
+    KEVENT paging_done;                 /* signalled whenever paging_writes is 0 */
+    volatile LONG write_errors;         /* number of those that have failed */
     /* Only for streams, which are deleted when the last handle is closed. For the names of files
      * see names.c. */
     bool delete_pending;
@@ -460,17 +463,22 @@ void e4_ccb_set_name(e4_ccb* ccb, WCHAR* buf, USHORT len, USHORT max);
 typedef NTSTATUS (*e4_direct_fn)(e4_vcb* vcb, PIRP Irp);
 bool e4_post_direct(e4_vcb* vcb, PIRP Irp, e4_direct_fn fn);
 
-static inline void e4_fcb_async_begin(e4_fcb* fcb) {
+/* paging_write is whether this writes cached data. */
+static inline void e4_fcb_async_begin(e4_fcb* fcb, bool paging_write) {
     KIRQL irql;
     KeAcquireSpinLock(&fcb->async_lock, &irql);
     if (++fcb->async_io == 1)
         KeClearEvent(&fcb->async_done);
+    if (paging_write && ++fcb->paging_writes == 1)
+        KeClearEvent(&fcb->paging_done);
     KeReleaseSpinLock(&fcb->async_lock, irql);
 }
 
-static inline void e4_fcb_async_end(e4_fcb* fcb) {
+static inline void e4_fcb_async_end(e4_fcb* fcb, bool paging_write) {
     KIRQL irql;
     KeAcquireSpinLock(&fcb->async_lock, &irql);
+    if (paging_write && --fcb->paging_writes == 0)
+        KeSetEvent(&fcb->paging_done, IO_NO_INCREMENT, FALSE);
     if (--fcb->async_io == 0)
         KeSetEvent(&fcb->async_done, IO_NO_INCREMENT, FALSE);
     KeReleaseSpinLock(&fcb->async_lock, irql);
@@ -567,6 +575,7 @@ bool e4_is_going(const e4_fcb* fcb, const e4_ccb* ccb);
 
 bool e4_let_go(e4_vcb* vcb, e4_fcb* file, PFILE_OBJECT fo, e4_ccb* ccb);
 NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* name, unsigned len);
+NTSTATUS e4_flush_cache(e4_fcb* fcb, PLARGE_INTEGER off, ULONG len);
 NTSTATUS e4_flush_file(e4_fcb* fcb);
 void e4_count_cached(ULONG len);
 NTSTATUS e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len);

@@ -452,14 +452,7 @@ static NTSTATUS put(e4_fcb* fcb, uint64_t off, const void* data, ULONG len, bool
 }
 
 /* Writes changes made through a mapping to the xattr. Called with main held. */
-static NTSTATUS write_mapped(e4_fcb* fcb) {
-    IO_STATUS_BLOCK iosb;
-
-    iosb.Status = STATUS_SUCCESS;
-    if (fcb->sop.DataSectionObject)
-        CcFlushCache(&fcb->sop, NULL, 0, &iosb);
-    return iosb.Status;
-}
+static NTSTATUS write_mapped(e4_fcb* fcb) { return e4_flush_cache(fcb, NULL, 0); }
 
 /* Discards what's in memory so that it's read again. Returns false if a program has it mapped,
  * in which case it stays. */

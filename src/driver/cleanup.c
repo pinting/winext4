@@ -192,10 +192,9 @@ NTSTATUS e4_cleanup(e4_vcb* vcb, PIRP Irp) {
         /* For quick removal, write the data now, while the cache map still exists. */
         if (writable && vcb->quick_removal && !fcb->deleted && (fo->Flags & FO_FILE_MODIFIED) &&
             fcb->sop.DataSectionObject) {
-            IO_STATUS_BLOCK iosb;
-            CcFlushCache(&fcb->sop, NULL, 0, &iosb);
-            if (!NT_SUCCESS(iosb.Status))
-                WARN("writing inode %u at close failed: %08lx\n", fcb->ino, iosb.Status);
+            NTSTATUS written = e4_flush_cache(fcb, NULL, 0);
+            if (!NT_SUCCESS(written))
+                WARN("writing inode %u at close failed: %08lx\n", fcb->ino, written);
         }
         CcUninitializeCacheMap(fo, (fcb->deleted && fcb->handles == 0) ? &zero : NULL, NULL);
     }

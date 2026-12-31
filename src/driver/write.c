@@ -181,7 +181,6 @@ static void zero_cached_tail(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t old, uint64_
  * closed. from_page_on, for shrinking, also removes everything after that page. Returns false if
  * the page is still mapped by a program. */
 static bool drop_eof_page(e4_fcb* fcb, uint64_t eof, bool from_page_on) {
-    IO_STATUS_BLOCK iosb;
     LARGE_INTEGER s;
 
     if (!fcb->sop.DataSectionObject)
@@ -189,11 +188,8 @@ static bool drop_eof_page(e4_fcb* fcb, uint64_t eof, bool from_page_on) {
     if (!(eof & (PAGE_SIZE - 1)) && !from_page_on)
         return true;
     s.QuadPart = (LONGLONG)(eof & ~(uint64_t)(PAGE_SIZE - 1));
-    if (eof & (PAGE_SIZE - 1)) {
-        CcFlushCache(&fcb->sop, &s, PAGE_SIZE, &iosb);
-        if (!NT_SUCCESS(iosb.Status))
-            return false;
-    }
+    if ((eof & (PAGE_SIZE - 1)) && !NT_SUCCESS(e4_flush_cache(fcb, &s, PAGE_SIZE)))
+        return false;
     return CcPurgeCacheSection(&fcb->sop, &s, from_page_on ? 0 : PAGE_SIZE, FALSE) != FALSE;
 }
 
@@ -349,13 +345,13 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
         if (rst == STATUS_MORE_PROCESSING_REQUIRED)
             rst = STATUS_NOT_SUPPORTED;
         if (NT_SUCCESS(rst)) {
-            e4_fcb_async_begin(fcb);
+            e4_fcb_async_begin(fcb, true);
             e4_iunlock(fcb->inode);
             NTSTATUS ast = e4_kdev_mdl_io_async(&fcb->vcb->kdev, fcb, Irp, NULL, IRP_MJ_WRITE, runs, nruns, off, wlen,
                                                 len, false, false);
             if (ast == STATUS_PENDING)
                 return STATUS_PENDING;
-            e4_fcb_async_end(fcb);
+            e4_fcb_async_end(fcb, true);
             *info = 0;
             return ast;
         }
@@ -546,19 +542,19 @@ static NTSTATUS sync_through(e4_vcb* vcb, PIRP Irp) {
 }
 
 /* The same after a write to the cache. The cache manager only knows about write-through for the
- * handle, and has written the data in that case. If it was only asked for with this request, we
- * have to do that. */
+ * handle, and not if it was only asked for with this request. In the first case it has written the data,
+ * except for what the lazy writer might be writing at the moment, see e4_flush_cache. */
 static NTSTATUS sync_cached(e4_vcb* vcb, PIRP Irp, PLARGE_INTEGER off, ULONG len) {
-    PFILE_OBJECT fo = IoGetCurrentIrpStackLocation(Irp)->FileObject;
-    IO_STATUS_BLOCK iosb;
+    e4_fcb* fcb = IoGetCurrentIrpStackLocation(Irp)->FileObject->FsContext;
+    NTSTATUS Status;
 
-    if (e4_is_through(Irp) && !(fo->Flags & FO_WRITE_THROUGH)) {
-        /* if it was appended, off isn't an actual offset */
-        CcFlushCache(fo->SectionObjectPointer, off->QuadPart < 0 ? NULL : off, len, &iosb);
-        if (!NT_SUCCESS(iosb.Status))
-            return iosb.Status;
-    }
-    return sync_through(vcb, Irp);
+    if (!e4_is_through(Irp))
+        return STATUS_SUCCESS;
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    /* if it was appended, off isn't an actual offset */
+    Status = e4_flush_cache(fcb, off->QuadPart < 0 ? NULL : off, len);
+    ExReleaseResourceLite(&fcb->main);
+    return NT_SUCCESS(Status) ? sync_through(vcb, Irp) : Status;
 }
 
 /* Completes a write for which the caller has filled the cache's pages itself. */
@@ -632,7 +628,7 @@ static NTSTATUS overwrite_direct(write_req* w, bool may_post) {
     if (!(w->fo->Flags & FO_SYNCHRONOUS_IO) && !e4_is_through(w->Irp))
         Status = collect_write_runs(w->vcb, fcb, off, w->len, runs, E4_MAX_ASYNC_RUNS, &nruns, false, NULL);
     if (NT_SUCCESS(Status)) {
-        e4_fcb_async_begin(fcb);
+        e4_fcb_async_begin(fcb, false);
         e4_iunlock(fcb->inode);
         /* do this before sending it, as once it completes the file could be closed and its FCB
          * freed */
@@ -640,7 +636,7 @@ static NTSTATUS overwrite_direct(write_req* w, bool may_post) {
         Status = e4_kdev_mdl_io_async(&w->vcb->kdev, fcb, w->Irp, w->fo, IRP_MJ_WRITE, runs, nruns, off, w->len, w->len,
                                       true, false);
         if (Status != STATUS_PENDING)
-            e4_fcb_async_end(fcb);
+            e4_fcb_async_end(fcb, false);
         return Status;
     }
     if (Status == STATUS_MORE_PROCESSING_REQUIRED) { /* we need to allocate blocks */
@@ -755,14 +751,14 @@ static NTSTATUS purge_range(write_req* w, bool* purged) {
     bool all = fcb->handles == 1 && !w->fo->PrivateCacheMap;
     PLARGE_INTEGER from = all ? NULL : &w->off;
     ULONG len = all ? 0 : w->len;
-    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status;
 
     *purged = true;
     if (!fcb->sop.DataSectionObject)
         return STATUS_SUCCESS;
-    CcFlushCache(&fcb->sop, from, len, &iosb);
-    if (!NT_SUCCESS(iosb.Status))
-        return iosb.Status;
+    Status = e4_flush_cache(fcb, from, len);
+    if (!NT_SUCCESS(Status))
+        return Status;
     ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
     *purged = CcPurgeCacheSection(&fcb->sop, from, len, FALSE) != FALSE;
     ExReleaseResourceLite(&fcb->paging);
@@ -774,7 +770,6 @@ static NTSTATUS purge_range(write_req* w, bool* purged) {
 /* A program has the range mapped. So write through the cache and flush it straight away, to keep
  * the mapping and the disk consistent. */
 static NTSTATUS write_under_view(write_req* w, void* buf) {
-    IO_STATUS_BLOCK iosb;
     NTSTATUS Status = prealloc(w->fcb, (uint64_t)w->off.QuadPart, w->len);
 
     if (NT_SUCCESS(Status))
@@ -783,10 +778,7 @@ static NTSTATUS write_under_view(write_req* w, void* buf) {
         Status = e4_init_cache(w->fcb, w->fo);
     if (NT_SUCCESS(Status))
         Status = copy_to_cache(w, buf);
-    if (!NT_SUCCESS(Status))
-        return Status;
-    CcFlushCache(&w->fcb->sop, &w->off, w->len, &iosb);
-    return iosb.Status;
+    return NT_SUCCESS(Status) ? e4_flush_cache(w->fcb, &w->off, w->len) : Status;
 }
 
 static NTSTATUS write_to_disk(write_req* w, const uint8_t* buf) {
@@ -1115,17 +1107,15 @@ NTSTATUS e4_unlink_name(e4_vcb* vcb, e4_fcb* fcb, uint32_t parent, const char* n
  * ------------------------------------------------------------------------ */
 
 NTSTATUS e4_flush_file(e4_fcb* fcb) {
-    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status = STATUS_SUCCESS;
 
-    iosb.Status = STATUS_SUCCESS;
     if (fcb->sop.DataSectionObject || !KeReadStateEvent(&fcb->async_done)) {
         ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
         e4_fcb_async_drain(fcb);
-        if (fcb->sop.DataSectionObject)
-            CcFlushCache(&fcb->sop, NULL, 0, &iosb);
+        Status = e4_flush_cache(fcb, NULL, 0);
         ExReleaseResourceLite(&fcb->main);
     }
-    return iosb.Status;
+    return Status;
 }
 
 static bool want_flush(e4_fcb* fcb) { return fcb->sop.DataSectionObject || !KeReadStateEvent(&fcb->async_done); }
