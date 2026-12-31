@@ -308,16 +308,25 @@ int e4_quota_init(struct e4_fs *fs, char *why, size_t why_len) {
  * Inserting entries (Linux: do_insert_tree, find_free_dqentry, get_free_dqblk)
  * ------------------------------------------------------------------------ */
 
+/* Checks a block number from one of the lists of free blocks, where 0 is the end of the list. */
+static int check_free_ref(struct e4_quota *q, uint32_t blk) {
+    return blk < q->info.dqi_blocks ? 0 : e4_corrupt(q->in->fs, "quota free list reference", blk);
+}
+
 static int get_free_blk(struct e4_tx *h, struct e4_quota *q, uint8_t *buf, uint32_t *out) {
     struct e4_quota_info old = q->info;
-    uint32_t blk;
+    uint32_t blk, next;
     int err;
     if (q->info.dqi_free_blk) {
         blk = q->info.dqi_free_blk;
         err = qread(q, blk, buf);
         if (err)
             return err;
-        q->info.dqi_free_blk = ((struct e4_quota_block_header *)buf)->dqdh_next_free;
+        next = ((struct e4_quota_block_header *)buf)->dqdh_next_free;
+        err = check_free_ref(q, next);
+        if (err)
+            return err;
+        q->info.dqi_free_blk = next;
     } else {
         blk = q->info.dqi_blocks++;
     }
@@ -357,7 +366,10 @@ static int find_free_entry(struct e4_tx *h, struct e4_quota *q, uint32_t id, uin
     if (++dh->dqdh_entries == QPERBLK) {
         /* The block is now full, so remove it from the list of blocks with free entries. */
         uint8_t *nb = scratch + QBLK;
-        if (dh->dqdh_next_free) {
+        err = check_free_ref(q, dh->dqdh_next_free);
+        if (!err)
+            err = check_free_ref(q, dh->dqdh_prev_free);
+        if (!err && dh->dqdh_next_free) {
             err = qread(q, dh->dqdh_next_free, nb);
             ((struct e4_quota_block_header *)nb)->dqdh_prev_free = dh->dqdh_prev_free;
             if (!err)
