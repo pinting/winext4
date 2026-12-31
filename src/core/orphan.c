@@ -158,6 +158,7 @@ int e4_orphan_add(struct e4_tx *h, struct e4_inode *in) {
     fs->orphans = in;
     in->on_orphan = true;
     e4_os_unlock(fs->sb_lock);
+    h->dirtied++; /* the superblock is a part of this change, see e4_tx_end_err */
     return e4_inode_write(h, in);
 }
 
@@ -211,6 +212,7 @@ int e4_orphan_del(struct e4_tx *h, struct e4_inode *in) {
         fs->sb.s_last_orphan = next;
         __atomic_store_n(&fs->sb_dirty, 1, __ATOMIC_RELAXED);
         fs->orphans = in->orph_next;
+        h->dirtied++;
     } else {
         err = set_link(h, prev, next);
         if (err) {
