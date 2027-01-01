@@ -351,6 +351,7 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
                                                 len, false, false);
             if (ast == STATUS_PENDING)
                 return STATUS_PENDING;
+            InterlockedIncrement(&fcb->write_errors);
             e4_fcb_async_end(fcb, true);
             *info = 0;
             return ast;
@@ -360,20 +361,25 @@ static NTSTATUS paging_write(e4_fcb* fcb, PIRP Irp, uint64_t off, ULONG len, ULO
                            : rst;
         e4_iunlock(fcb->inode);
         if (fst != STATUS_NOT_SUPPORTED) {
-            if (!NT_SUCCESS(fst))
+            if (!NT_SUCCESS(fst)) {
+                InterlockedIncrement(&fcb->write_errors);
                 *info = 0;
+            }
             return fst;
         }
     }
 
     buf = e4_mdl_address(Irp->MdlAddress);
-    if (!buf)
+    if (!buf) {
+        InterlockedIncrement(&fcb->write_errors);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
     e4_ilock_excl(fcb->inode);
     err = write_all(fcb->inode, off, buf, wlen);
     e4_iunlock(fcb->inode);
     if (err) {
         ERR("writing inode %u at %llu failed: %s\n", fcb->ino, (unsigned long long)off, e4_strerror(err));
+        InterlockedIncrement(&fcb->write_errors);
         *info = 0;
         return core_status(err);
     }

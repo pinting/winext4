@@ -132,7 +132,12 @@ static e4_fcb* fcb_alloc(e4_vcb* vcb) {
 }
 
 static void fcb_free(e4_fcb* fcb) {
+    KIRQL irql;
+
     e4_fcb_async_drain(fcb);
+    /* Wait until the last e4_fcb_async_end has released async_lock. */
+    KeAcquireSpinLock(&fcb->async_lock, &irql);
+    KeReleaseSpinLock(&fcb->async_lock, irql);
     FsRtlUninitializeFileLock(&fcb->lock);
     FsRtlUninitializeOplock(&fcb->oplock);
     FsRtlTeardownPerStreamContexts(&fcb->header);
@@ -226,8 +231,9 @@ NTSTATUS e4_init_cache(e4_fcb* fcb, PFILE_OBJECT fo) {
 /* Writes the file's cached data to the disk, or only the given range of it. CcFlushCache doesn't wait for
  * pages that the lazy writer is writing at the moment, so we have to, as they aren't on the disk yet. The
  * lazy writer needs the paging lock to start a write, but it can release the lock before the write has
- * finished. If one of these fails, the page is still in the cache, and the next flush tries again. Call this
- * with main held. */
+ * finished. If a flush fails, purge the failed range when main is held exclusively so Windows' cache
+ * manager doesn't forget to mark the first page of a view dirty on the next write. Call this with main
+ * held. */
 NTSTATUS e4_flush_cache(e4_fcb* fcb, PLARGE_INTEGER off, ULONG len) {
     LONG errors = fcb->write_errors;
     IO_STATUS_BLOCK iosb;
@@ -237,9 +243,14 @@ NTSTATUS e4_flush_cache(e4_fcb* fcb, PLARGE_INTEGER off, ULONG len) {
         ExAcquireResourceExclusiveLite(&fcb->paging, TRUE);
         KeWaitForSingleObject(&fcb->paging_done, Executive, KernelMode, FALSE, NULL);
         CcFlushCache(&fcb->sop, off, len, &iosb);
+        KeWaitForSingleObject(&fcb->paging_done, Executive, KernelMode, FALSE, NULL);
+        if (!NT_SUCCESS(iosb.Status) || fcb->write_errors != errors) {
+            if (NT_SUCCESS(iosb.Status))
+                iosb.Status = STATUS_IO_DEVICE_ERROR;
+            if (ExIsResourceAcquiredExclusiveLite(&fcb->main))
+                CcPurgeCacheSection(&fcb->sop, off, len, FALSE);
+        }
         ExReleaseResourceLite(&fcb->paging);
-        if (NT_SUCCESS(iosb.Status) && fcb->write_errors != errors)
-            iosb.Status = STATUS_IO_DEVICE_ERROR;
     }
     return iosb.Status;
 }

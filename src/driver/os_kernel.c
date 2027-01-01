@@ -357,10 +357,10 @@ static void async_finish(e4_async_ctx* c, NTSTATUS st) {
         if (c->paging_write)
             InterlockedIncrement(&c->fcb->write_errors);
     }
-    e4_fcb_async_end(c->fcb, c->paging_write);
     c->orig_irp->IoStatus.Status = st;
     c->orig_irp->IoStatus.Information = info;
     IoCompleteRequest(c->orig_irp, NT_SUCCESS(st) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);
+    e4_fcb_async_end(c->fcb, c->paging_write);
 }
 
 static NTSTATUS __stdcall async_io_done(PDEVICE_OBJECT dev, PIRP sub_irp, PVOID Context) {
