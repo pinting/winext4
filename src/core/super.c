@@ -271,7 +271,7 @@ void e4_probe_super(const void *raw, uint64_t dev_size, struct e4_probe *p) {
 
     if (isize < E4_GOOD_OLD_INODE_SIZE || isize > bs || (isize & (isize - 1)) ||
         sb->s_inodes_per_group == 0 || sb->s_inodes_per_group > bs * 8 || sb->s_blocks_per_group == 0 ||
-        sb->s_blocks_per_group > (bs * 8) << (cbits > 30 ? 0 : cbits) || cbits > 16 ||
+        cbits > 16 || sb->s_blocks_per_group > ((uint64_t)bs * 8) << cbits ||
         blocks <= sb->s_first_data_block || sb->s_first_data_block > (bs == 1024 ? 1u : 0u) ||
         sb->s_inodes_count == 0 ||
         (sb->s_rev_level > 0 && (sb->s_first_ino < E4_GOOD_OLD_FIRST_INO || sb->s_first_ino > sb->s_inodes_count)))

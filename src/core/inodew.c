@@ -230,7 +230,7 @@ int e4_inode_new(struct e4_tx *h, struct e4_inode *dir, uint16_t mode, uint32_t 
     fs->next_generation = fs->next_generation * 1103515245u + 12345u;
     r->i_generation = fs->next_generation;
     e4_os_unlock(fs->alloc_lock);
-    in->flags = dir ? inherit_flags(dir->flags, mode) : 0;
+    in->flags = dir ? inherit_flags(dir->flags, mode) : E4_EA_INODE_FL;
     if (!fs->cf_table)
         in->flags &= ~E4_CASEFOLD_FL;
     unsigned type = mode & E4_S_IFMT;

@@ -27,7 +27,7 @@ struct jrec {
     uint32_t first, last;   /* the log area is [first, last) */
     uint32_t fc_end;        /* the fast-commit area is [last, fc_end), or empty if fc_end == last */
     uint32_t bs;
-    bool csum2, csum3, is64;
+    bool csum2, csum3, is64, async_commit;
     uint32_t csum_seed;
     uint32_t tag_bytes;
     struct e4_map run;      /* cached mapping of the journal's blocks */
@@ -200,11 +200,12 @@ static int for_each_tag(struct jrec *j, const uint8_t *blk, tag_cb cb, void *ctx
     return 0;
 }
 
-enum { PASS_SCAN, PASS_REVOKE, PASS_REPLAY };
+enum { PASS_SCAN, PASS_REVOKE, PASS_VERIFY, PASS_REPLAY };
 
 struct replay_ctx {
     uint32_t log_block;     /* block in the journal containing the tag's data */
     uint32_t seq;
+    bool bad;
 };
 
 static int write_home(struct jrec *j, uint64_t blk, const uint8_t *data) {
@@ -226,6 +227,41 @@ static int write_home(struct jrec *j, uint64_t blk, const uint8_t *data) {
         return 0;
     }
     return e4_dev_write(fs, blk, 1, data, 0);
+}
+
+static int verify_tag_scan(struct jrec *j, const uint8_t *tag, uint64_t blk, uint32_t flags, uint32_t index, void *ctx) {
+    struct replay_ctx *rc = ctx;
+    uint32_t lb = wrap(j, rc->log_block + index);
+    (void)blk;
+    (void)flags;
+    int err = jread(j, lb, j->data);
+    if (err)
+        return err;
+    if (!tag_csum_ok(j, tag, j->data, rc->seq)) {
+        E4_WARN("journal: transaction %u has a bad data block checksum at log block %u, recovery stops before it",
+                rc->seq, lb);
+        rc->bad = true;
+        return 1;
+    }
+    return 0;
+}
+
+static int verify_tag(struct jrec *j, const uint8_t *tag, uint64_t blk, uint32_t flags, uint32_t index, void *ctx) {
+    struct replay_ctx *rc = ctx;
+    uint32_t lb = wrap(j, rc->log_block + index);
+    (void)flags;
+    if (revoked(j, blk, rc->seq))
+        return 0;
+    int err = jread(j, lb, j->data);
+    if (err)
+        return err;
+    if (!tag_csum_ok(j, tag, j->data, rc->seq)) {
+        E4_ERR("journal: bad checksum of block %llu in transaction %u", (unsigned long long)blk, rc->seq);
+        j->bad_csum++;
+        e4_corrupt(j->fs, "journal data block checksum", blk);
+        return 0;
+    }
+    return 0;
 }
 
 static int replay_tag(struct jrec *j, const uint8_t *tag, uint64_t blk, uint32_t flags, uint32_t index, void *ctx) {
@@ -283,10 +319,26 @@ static int one_pass(struct jrec *j, int pass) {
                     E4_ERR("journal: bad descriptor block checksum at %u", this_block);
                     return e4_corrupt(j->fs, "journal descriptor checksum", this_block);
                 }
+                if (j->async_commit) {
+                    E4_WARN("journal: transaction %u has a bad descriptor checksum, recovery stops before it", next_tid);
+                    break;
+                }
                 check_time = true;
             }
-            if (pass == PASS_REPLAY) {
-                struct replay_ctx rc = {next_block, next_tid};
+            if (pass == PASS_SCAN && j->async_commit) {
+                struct replay_ctx rc = {next_block, next_tid, false};
+                err = for_each_tag(j, j->buf, verify_tag_scan, &rc, &count);
+                if (rc.bad)
+                    break;
+                if (err)
+                    return err;
+            } else if (pass == PASS_VERIFY) {
+                struct replay_ctx rc = {next_block, next_tid, false};
+                err = for_each_tag(j, j->buf, verify_tag, &rc, &count);
+                if (err)
+                    return err;
+            } else if (pass == PASS_REPLAY) {
+                struct replay_ctx rc = {next_block, next_tid, false};
                 err = for_each_tag(j, j->buf, replay_tag, &rc, &count);
                 if (err)
                     return err;
@@ -313,6 +365,10 @@ static int one_pass(struct jrec *j, int pass) {
         } else if (type == JBD2_REVOKE_BLOCK) {
             if (!desc_csum_ok(j, j->buf)) {
                 if (pass == PASS_SCAN) {
+                    if (j->async_commit) {
+                        E4_WARN("journal: transaction %u has a bad revoke checksum, recovery stops before it", next_tid);
+                        break;
+                    }
                     check_time = true;
                     continue;
                 }
@@ -421,9 +477,10 @@ static int load_jsb(struct jrec *j, char *why, size_t why_len) {
         return e4_corrupt(fs, "journal geometry", 0);
     }
     uint32_t start = be32(s->s_start);
+    j->async_commit = (incompat & JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT) != 0;
     /* With this feature Linux doesn't wait for the blocks of a transaction before it writes the commit
      * block, so only checksums can tell whether they're all there. We don't support the oldest kind. */
-    if (start && (incompat & JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT) && !j->csum2 && !j->csum3) {
+    if (start && j->async_commit && !j->csum2 && !j->csum3) {
         e4_snprintf(why, why_len, "the journal has asynchronous commits: mount it in Linux or run e2fsck first");
         return E4_ERR_UNSUPP;
     }
@@ -518,6 +575,18 @@ int e4_journal_recover(struct e4_fs *fs, char *why, size_t why_len) {
     }
     if (!err)
         err = one_pass(&j, PASS_REVOKE);
+    /* Verify every non-revoked data block checksum before writing anything to disk, so a damaged
+     * journal can't partially overwrite the volume before we switch to read-only overlay mode. */
+    if (!err && !j.overlay && (j.csum2 || j.csum3)) {
+        err = one_pass(&j, PASS_VERIFY);
+        if (!err && j.bad_csum) {
+            j.overlay = true;
+            fs->readonly = true;
+            fs->discard = false;
+            e4_strlcpy(fs->ro_reason, "the journal is damaged: run e2fsck first", sizeof(fs->ro_reason));
+            j.bad_csum = 0; /* PASS_REPLAY will count the skipped blocks in overlay mode */
+        }
+    }
     if (!err)
         err = one_pass(&j, PASS_REPLAY);
     if (err) {

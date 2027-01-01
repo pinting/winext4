@@ -278,14 +278,27 @@ int e4_iget_flags(struct e4_fs *fs, uint32_t ino, bool orphan, struct e4_inode *
     }
 }
 
+static bool is_internal_inode(const struct e4_fs *fs, uint32_t ino) {
+    if (ino != E4_ROOT_INO && ino < fs->first_ino)
+        return true;
+    if (ino == fs->sb.s_journal_inum || ino == fs->sb.s_usr_quota_inum ||
+        ino == fs->sb.s_grp_quota_inum || ino == fs->sb.s_prj_quota_inum ||
+        ino == fs->sb.s_orphan_file_inum || ino == fs->sb.s_snapshot_inum)
+        return true;
+    return false;
+}
+
 int e4_iget_id(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
     const struct e4_inode_raw *r;
     struct e4_buf *b;
+    struct e4_inode *in;
     uint64_t blk;
     uint32_t off;
     bool never;
     int err;
 
+    if (is_internal_inode(fs, ino))
+        return E4_ERR_PERM;
     if (locate(fs, ino, &blk, &off))
         return E4_ERR_NOENT;
     err = e4_bread(fs, blk, &b);
@@ -295,7 +308,17 @@ int e4_iget_id(struct e4_fs *fs, uint32_t ino, struct e4_inode **out) {
     r = (const void *)(b->data + off);
     never = r->i_mode == 0 && r->i_links_count == 0;
     e4_brelse(b);
-    return never ? E4_ERR_NOENT : e4_iget(fs, ino, out);
+    if (never)
+        return E4_ERR_NOENT;
+    err = e4_iget(fs, ino, &in);
+    if (err)
+        return err;
+    if (in->flags & E4_EA_INODE_FL) {
+        e4_iput(in);
+        return E4_ERR_PERM;
+    }
+    *out = in;
+    return 0;
 }
 
 void e4_iref(struct e4_inode *in) {

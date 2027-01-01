@@ -566,8 +566,14 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
         err = e4_dir_empty(in);
         if (err)
             return err;
+        /* A multi-block empty directory can't safely free block 0 before the transaction, and
+         * freeing many blocks inside one transaction may not fit NAMEI_CREDITS. */
+        if (in->size > fs->block_size)
+            return E4_ERR_UNSUPP;
     } else if (!e4_is_reg(in) || in->size)
         return E4_ERR_INVAL;
+    else if (e4_inode_links(in) > 1)
+        return E4_ERR_UNSUPP;
     if (in->flags & (E4_INLINE_DATA_FL | E4_IMMUTABLE_FL | E4_APPEND_FL | E4_VERITY_FL | E4_ENCRYPT_FL))
         return E4_ERR_UNSUPP;
     if (!tlen || tlen >= fs->block_size || tlen >= 4096)
@@ -580,7 +586,7 @@ int e4_make_symlink(struct e4_inode *dir, const char *name, unsigned len, struct
     /* Free any blocks that fallocate left on a regular file. A directory's block is freed as
      * part of the change itself, as otherwise a crash in between would leave a directory without
      * any blocks. */
-    if (!was_dir || in->size > fs->block_size)
+    if (!was_dir)
         err = e4_free_range(in, 0, UINT32_MAX);
     if (err)
         return err;

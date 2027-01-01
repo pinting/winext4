@@ -501,7 +501,6 @@ static int ea_inode_new(struct e4_tx *h, struct e4_inode *parent, const uint8_t 
     int err = e4_inode_new(h, NULL, E4_S_IFREG | 0600, e4_inode_uid(parent), e4_inode_gid(parent), NULL, &ea);
     if (err)
         return err;
-    e4_quota_charge(ea, 0, -1); /* EA inodes count towards the quota of the inodes using them */
     ea->flags = (ea->flags & E4_EXTENTS_FL) | E4_EA_INODE_FL;
     e4_raw(ea)->i_links_count = 1;
     uint32_t bs = fs->block_size;
@@ -584,9 +583,11 @@ static int release_block(struct e4_tx *h, struct e4_inode *in, uint64_t blk) {
     return err;
 }
 
+static int64_t ea_charge(struct e4_fs *fs, const struct xlist *l, int64_t *refs);
+
 /* iv and bv need room for l->n + 1 pointers each. */
 static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uint64_t old_block, bool old_shared,
-                      struct xa **iv, struct xa **bv) {
+                      struct xa **iv, struct xa **bv, int64_t old_charge, int64_t old_refs) {
     struct e4_fs *fs = in->fs;
     uint32_t istart = E4_GOOD_OLD_INODE_SIZE + in->extra_isize;
     bool has_ibody = fs->inode_size > E4_GOOD_OLD_INODE_SIZE && istart + 8 <= fs->inode_size;
@@ -629,6 +630,23 @@ static int write_list(struct e4_tx *h, struct e4_inode *in, struct xlist *l, uin
         if (!big || !(fs->incompat & E4_INCOMPAT_EA_INODE) || big->vsize <= 64) {
             err = E4_ERR_NOSPC;
             goto out;
+        }
+        {
+            uint64_t csize = (uint64_t)fs->block_size << fs->cluster_bits;
+            int64_t cur_refs, cur_sect = ea_charge(fs, l, &cur_refs);
+            int64_t add_sect = (int64_t)(((big->vsize + csize - 1) / csize) * (csize >> 9));
+            int64_t d_sect = (cur_sect + add_sect) - old_charge;
+            int64_t d_refs = (cur_refs + 1) - old_refs;
+            if (!e4_ro_compat(fs, E4_RO_COMPAT_HUGE_FILE) && d_sect > 0 &&
+                e4_inode_iblocks(in) + (uint64_t)d_sect > 0xFFFFFFFFull) {
+                err = E4_ERR_FBIG;
+                goto out;
+            }
+            if (d_sect > 0 || d_refs > 0) {
+                err = e4_quota_check(in, d_sect > 0 ? d_sect * 512 : 0, d_refs > 0 ? d_refs : 0);
+                if (err)
+                    goto out;
+            }
         }
         uint32_t ino, hash;
         err = ea_inode_new(h, in, big->value, big->vsize, &ino, &hash);
@@ -956,7 +974,7 @@ int e4_xattr_change_apply(struct e4_tx *h, struct e4_inode *in, struct e4_xattr_
         }
     bool got_all = !err;
     if (!err)
-        err = write_list(h, in, l, old_block, shared, c->iv, c->bv);
+        err = write_list(h, in, l, old_block, shared, c->iv, c->bv, c->old_charge, c->old_refs);
     for (unsigned i = 0; !got_all && i < l->n; i++)
         if (l->a[i].fresh)
             ea_inode_put_locked(h, in, l->a[i].inum);

@@ -688,6 +688,11 @@ static NTSTATUS check_rename(struct rename* r, e4_fcb** busy) {
         return STATUS_SUCCESS;
     }
     /* It's another hard link, so only that one is left afterwards. */
+    if (!r->replace)
+        return STATUS_OBJECT_NAME_COLLISION;
+    if ((e4_is_readonly(&r->fcb->attr) && !r->ignore_readonly) ||
+        !e4_may_replace(r->Irp, r->to, r->fcb->inode))
+        return STATUS_ACCESS_DENIED;
     err = e4_iget(r->vcb->fs, ino, &r->victim);
     return err ? core_status(err) : STATUS_SUCCESS;
 }

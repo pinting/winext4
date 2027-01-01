@@ -559,6 +559,21 @@ int e4_new_blocks(struct e4_tx *h, struct e4_inode *in, uint64_t goal, uint32_t 
         goal = fs->first_data_block + in_cluster;
     uint32_t want_c = (in_cluster + want + cmask) >> cbits;
 
+    /* Without RO_COMPAT_HUGE_FILE, i_blocks is a 32-bit 512-byte sector count (2 TiB cap). */
+    if (in && !e4_ro_compat(fs, E4_RO_COMPAT_HUGE_FILE)) {
+        uint64_t csect = 1ull << (cbits + fs->block_bits - 9);
+        uint64_t cur = e4_inode_iblocks(in);
+        if (cur >= 0xFFFFFFFFull || (0xFFFFFFFFull - cur) < csect)
+            return E4_ERR_FBIG;
+        uint64_t max_c = (0xFFFFFFFFull - cur) / csect;
+        if (want_c > max_c) {
+            want_c = (uint32_t)max_c;
+            uint64_t max_blocks = ((uint64_t)want_c << cbits) - in_cluster;
+            if (want > max_blocks)
+                want = (uint32_t)max_blocks;
+        }
+    }
+
     /* Check the quota for the whole request. If that's too much, go up to the limit one cluster
      * at a time. */
     if (in && fs->quota_on) {

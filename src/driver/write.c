@@ -946,8 +946,8 @@ void e4_count_cached(ULONG len) {
 #define WRITE_BEHIND (1u << 20)
 
 NTSTATUS e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t len) {
-    IO_STATUS_BLOCK iosb;
     LARGE_INTEGER from;
+    NTSTATUS Status = STATUS_SUCCESS;
     uint64_t to;
     bool enough;
 
@@ -966,15 +966,19 @@ NTSTATUS e4_write_behind(e4_fcb* fcb, PFILE_OBJECT fo, uint64_t off, uint64_t le
         fcb->behind = 0;
     ExReleaseFastMutex(fcb->header.FastMutex);
     InterlockedExchange(&fcb->vcb->unwritten, 1);
-    if (!enough || !fcb->sop.DataSectionObject)
+    if (!enough)
         return STATUS_SUCCESS;
-    if (to - (uint64_t)from.QuadPart < 1u << 31)
-        CcFlushCache(&fcb->sop, &from, (ULONG)(to - (uint64_t)from.QuadPart), &iosb);
-    else
-        CcFlushCache(&fcb->sop, NULL, 0, &iosb);
-    if (!NT_SUCCESS(iosb.Status))
-        WARN("writing inode %u behind its writer failed: %08lx\n", fcb->ino, iosb.Status);
-    return iosb.Status;
+    ExAcquireResourceExclusiveLite(&fcb->main, TRUE);
+    if (!fcb->deleted && fcb->sop.DataSectionObject) {
+        if (to - (uint64_t)from.QuadPart < 1u << 31)
+            Status = e4_flush_cache(fcb, &from, (ULONG)(to - (uint64_t)from.QuadPart));
+        else
+            Status = e4_flush_cache(fcb, NULL, 0);
+        if (!NT_SUCCESS(Status))
+            WARN("writing inode %u behind its writer failed: %08lx\n", fcb->ino, Status);
+    }
+    ExReleaseResourceLite(&fcb->main);
+    return Status;
 }
 
 /* ------------------------------------------------------------------------

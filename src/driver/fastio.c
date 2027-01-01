@@ -168,7 +168,8 @@ static BOOLEAN __stdcall fast_write(PFILE_OBJECT fo, PLARGE_INTEGER off, ULONG l
     if (r) {
         e4_count_cached(len);
         e4_note_write(fcb, fo);
-        fo->CurrentByteOffset.QuadPart = off->QuadPart + len;
+        if (NT_SUCCESS(Status))
+            fo->CurrentByteOffset.QuadPart = off->QuadPart + len;
         iosb->Status = Status;
         iosb->Information = NT_SUCCESS(Status) ? len : 0;
     }

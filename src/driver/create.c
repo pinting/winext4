@@ -583,7 +583,9 @@ static NTSTATUS start_by_id(struct open_req* r) {
         return STATUS_ACCESS_DENIED;    /* reserved inodes, such as the journal */
     err = e4_iget_id(r->vcb->fs, (uint32_t)id, &r->cur);
     if (err)
-        return err == E4_ERR_NOENT ? STATUS_INVALID_PARAMETER : e4_status(err);
+        return err == E4_ERR_NOENT ? STATUS_INVALID_PARAMETER
+             : err == E4_ERR_PERM  ? STATUS_ACCESS_DENIED
+                                   : e4_status(err);
     r->path.max = sizeof(WCHAR);
     r->path.buf = e4_alloc(PagedPool, r->path.max);
     if (!r->path.buf)
@@ -1088,9 +1090,10 @@ static NTSTATUS make_file(struct open_req* r, const struct e4_create_args* ca, A
         Status = attach(r, r->fcb, r->ccb, granted, false);
         *attached = NT_SUCCESS(Status);
     }
-    if (*attached)
-        reserve_oplock(r, r->fcb);
-    if (NT_SUCCESS(Status) && r->stream.Length)
+    /* Keep main held exclusively until create_new finishes attributes, space reservation, EAs,
+     * and any oplock reservation, so no concurrent opener can race with setup or observe a
+     * dangling oplock on failure. */
+    if (NT_SUCCESS(Status))
         ExAcquireResourceExclusiveLite(&r->fcb->main, TRUE);
 unlock:
     e4_iunlock(r->cur);
@@ -1151,18 +1154,18 @@ static NTSTATUS create_new(struct open_req* r) {
     RtlZeroMemory(&ca, sizeof(ca));
     new_owner(&a, mkdir, attrs, &ca);
     Status = make_file(r, &ca, granted, &ino, &attached);
-    held = NT_SUCCESS(Status) && r->stream.Length;
+    held = NT_SUCCESS(Status);
     if (NT_SUCCESS(Status)) {
-        ExAcquireResourceExclusiveLite(&r->fcb->main, TRUE);
         Status = e4_keep_attributes(r->fcb, r->ccb->dot_name, e4_new_attributes(&a, mkdir, r->ccb->dot_name, attrs));
         if (NT_SUCCESS(Status) && !mkdir && !r->stream.Length)
             Status = reserve_space(r, r->fcb);
-        ExReleaseResourceLite(&r->fcb->main);
     }
     if (NT_SUCCESS(Status) && r->stream.Length)
         Status = open_stream(r, r->fcb, r->ccb, true, &r->Irp->IoStatus.Information);
     else if (NT_SUCCESS(Status) && r->ea_len)
         Status = e4_apply_eas(r->fcb, r->eas, r->ea_len);
+    if (NT_SUCCESS(Status) && attached)
+        Status = reserve_oplock(r, r->fcb);
     if (held)
         ExReleaseResourceLite(&r->fcb->main);
     if (!NT_SUCCESS(Status)) {

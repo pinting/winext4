@@ -1143,6 +1143,7 @@ static NTSTATUS answer_mountdev(PIRP Irp, const void* data, USHORT len, ULONG fi
 
     if (room < fixed)
         return e4_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    RtlZeroMemory(out, fixed);
     *(USHORT*)out = len;
     if (room < offset + len)
         return e4_complete(Irp, STATUS_BUFFER_OVERFLOW, fixed);

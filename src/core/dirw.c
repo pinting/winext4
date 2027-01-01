@@ -372,7 +372,7 @@ static void sort_sent(struct sent *a, unsigned n) {
 static int split_leaf(struct e4_tx *h, struct e4_inode *dir, struct wpath *p, struct e4_buf *leaf, int version) {
     struct e4_fs *fs = dir->fs;
     uint32_t size = leaf_size(fs), bs = fs->block_size;
-    unsigned max = size / E4_DIR_REC_LEN(1) + 1, n = 0;
+    unsigned max = bs / E4_DIR_REC_LEN(1) + 1, n = 0;
     struct sent *s = e4_os_alloc(max * sizeof(*s));
     uint8_t *copy = e4_os_alloc(bs);
     int err = 0;
@@ -382,8 +382,9 @@ static int split_leaf(struct e4_tx *h, struct e4_inode *dir, struct wpath *p, st
         goto out;
     }
     e4_memcpy(copy, leaf->data, bs);
-    for (uint32_t o = 0; o < size;) {
-        if (!e4_dirent_ok(fs, copy, o, size)) {
+    uint32_t old_size = e4_dir_leaf_size(fs, copy);
+    for (uint32_t o = 0; o < old_size;) {
+        if (!e4_dirent_ok(fs, copy, o, old_size)) {
             err = e4_corrupt(fs, "directory entry", dir->ino);
             goto out;
         }

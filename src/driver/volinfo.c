@@ -157,6 +157,7 @@ NTSTATUS e4_query_volume(e4_vcb* vcb, PIRP Irp) {
 
 NTSTATUS e4_set_volume(e4_vcb* vcb, PIRP Irp) {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    e4_fcb* fcb = sl->FileObject ? sl->FileObject->FsContext : NULL;
     FILE_FS_LABEL_INFORMATION* l = Irp->AssociatedIrp.SystemBuffer;
     ULONG len = sl->Parameters.SetVolume.Length;
     char label[64];
@@ -164,6 +165,8 @@ NTSTATUS e4_set_volume(e4_vcb* vcb, PIRP Irp) {
     ULONG i, units;
     int r;
 
+    if (!fcb || (!fcb->is_volume && fcb != vcb->root_fcb))
+        return e4_complete(Irp, STATUS_ACCESS_DENIED, 0);
     if (vcb->flags & VCB_READONLY)
         return e4_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
     if (sl->Parameters.SetVolume.FsInformationClass != FileFsLabelInformation)
